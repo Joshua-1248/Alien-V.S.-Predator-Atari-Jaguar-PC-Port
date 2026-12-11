@@ -66,6 +66,9 @@
 #include "maze.h"
 #include "hud.h"
 #include "computer.h"
+/* Used by invalidate_world_art_r891 on every platform, so it must stay outside
+ * the _WIN32 / XSHM include blocks below. */
+#include "../../game_micro_optimization/static_world_reuse_r527.h"
 #ifdef _WIN32
 #include "pc/win32_xlib_compat.h"
 #include "pc/win32_posix.h"
@@ -86,8 +89,6 @@
 #include <linux/joystick.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
-/* invalidate_world_art_r891 uses this unconditionally, not only with XSHM. */
-#include "../../game_micro_optimization/static_world_reuse_r527.h"
 #ifdef AVP_HAVE_XSHM
 #include <sys/ipc.h>
 #include <sys/shm.h>
