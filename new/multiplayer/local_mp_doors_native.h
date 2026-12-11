@@ -3,6 +3,7 @@
 
 #include "doors.h"
 #include "levels.h"
+#include "../prototype_levels/prototype_access_r878.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -36,9 +37,11 @@ typedef struct AvpMpDoorEngineState {
     int16_t saved_offsets[AVP_MAX_LEVEL];
     uint16_t saved_used;
     uint8_t access_level, lift_key, computer_panel;
+    AvpAprilAccessR878 april_access;
     uint16_t computer_offset;
     AvpMpDoorSlot door[2];
     uint8_t double_door;
+    uint8_t october_open_r881,october_value_r881;
     int8_t lift_direction;
     size_t lift_offset;
     uint8_t lift_active;

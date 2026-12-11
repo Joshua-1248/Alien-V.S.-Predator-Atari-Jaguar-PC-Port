@@ -17,9 +17,13 @@ layout(push_constant) uniform AvpSampling {
     uint region_width;
     uint region_height;
     uint scan_enabled,scan_style,scan_thickness,scan_spacing,scan_strength,scan_phase;
+    uint vignette_strength;
+    int crosshair_x,crosshair_y;
+    uint crosshair_unit;
 } avp_params;
 layout(location=0) out vec4 fragColor;
 #include "avp_scanlines.glsl"
+#include "avp_hybrid_postfx.glsl"
 #include "avp_world_opaque_integer.glsl"
 void main()
 {
@@ -58,7 +62,7 @@ void main()
      * resolved fully transparent texels before this pass. */
     uint rgb=avp_params.encoding==1u ? avp_cry_rgb(raw,shade,avp_lut) :
                                            (raw&0xffffffu);
-    rgb=avp_scan_rgb(rgb,px-avp_params.region_x,py-avp_params.region_y);
+    rgb=avp_postfx_rgb(rgb,px-avp_params.region_x,py-avp_params.region_y);
     fragColor=vec4(float((rgb>>16u)&255u),float((rgb>>8u)&255u),
                    float(rgb&255u),255.0)/255.0;
 }

@@ -9,6 +9,7 @@ void avp_dev_cheats_tracker_borrowed_restore(int borrowed);
 void avp_dev_cheats_tracker_collected(void);
 void avp_dev_cheats_tracker_restored(void);
 void avp_dev_cheats_adjust_security(int delta);
+void avp_dev_cheats_security_99(void);
 void avp_dev_cheats_restore_ammo(void);
 void avp_dev_cheats_give_weapons(void);
 void avp_dev_cheats_set_infinite_health(int enabled);

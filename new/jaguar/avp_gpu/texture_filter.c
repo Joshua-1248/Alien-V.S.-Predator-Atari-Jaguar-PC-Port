@@ -1,3 +1,4 @@
+#include "floor_rgb_af_r632.h"
 #include "jaguar/avp_gpu/texture_filter.h"
 #include "jaguar/cry.h"
 #include <math.h>
@@ -337,6 +338,47 @@ static inline uint32_t sample_opaque_cry_pow2(const uint16_t *cry,
                       (c01&255u)*w01+(c11&255u)*w11+524288u)>>20u;
     return packrgb(r,g,b);
 }
+/* R568: V is invariant across horizontal AF taps. Keep each tap's
+ * original integer rounding before averaging (never average raw sums). */
+static inline const AvpFilterWallAfRowR568 *r568_af_row(
+    const AvpFilterCryWallColumn *col,AvpFilterWallAfCacheR568 *cache,unsigned y)
+{
+    AvpFilterWallAfRowR568 *slot=&cache->slot[y&1u];
+    if(slot->row!=y){
+        const uint16_t *row=col->cry+(size_t)y*col->width;
+        for(unsigned i=0;i<col->taps;i++){
+            const uint16_t a=row[col->x0[i]],b=row[col->x1[i]];
+            const uint32_t ca=col->cry_rgb[(a&0xff00u)|col->shade_lut[a&255u]];
+            const uint32_t cb=col->cry_rgb[(b&0xff00u)|col->shade_lut[b&255u]];
+            const unsigned xb=col->ax[i],xa=1024u-xb;
+            slot->r[i]=(ca>>16u)*xa+(cb>>16u)*xb;
+            slot->g[i]=((ca>>8u)&255u)*xa+((cb>>8u)&255u)*xb;
+            slot->b[i]=(ca&255u)*xa+(cb&255u)*xb;
+        }
+        slot->row=y;
+    }
+    return slot;
+}
+uint32_t avp_filter_cry_wall_horizontal_af_r568(
+    const AvpFilterCryWallColumn *col,AvpFilterWallAfCacheR568 *cache,double v)
+{
+    const double fy=(v+col->v_offset[0])*(double)col->height-0.5;
+    const int y=(int)floor(fy);
+    unsigned ay=(unsigned)((fy-(double)y)*1024.0+0.5);
+    if(ay>1024u)ay=1024u;
+    const unsigned y0=(unsigned)(y<0?0:y>=(int)col->height?(int)col->height-1:y);
+    const unsigned y1=(unsigned)(y+1<0?0:y+1>=(int)col->height?(int)col->height-1:y+1);
+    const AvpFilterWallAfRowR568 *a=r568_af_row(col,cache,y0);
+    const AvpFilterWallAfRowR568 *b=r568_af_row(col,cache,y1);
+    const unsigned by=1024u-ay,taps=col->taps;
+    unsigned rr=0u,gg=0u,bb=0u;
+    for(unsigned i=0;i<taps;i++){
+        rr+=(a->r[i]*by+b->r[i]*ay+524288u)>>20u;
+        gg+=(a->g[i]*by+b->g[i]*ay+524288u)>>20u;
+        bb+=(a->b[i]*by+b->b[i]*ay+524288u)>>20u;
+    }
+    return packrgb((rr+taps/2u)/taps,(gg+taps/2u)/taps,(bb+taps/2u)/taps);
+}
 /* R314: identical CRY16 math for non-power-of-two replacements (notably
  * the 1254x1254 optional pack). R312's specialized floor path was limited
  * to power-of-two coordinates; this retains the original coord() wrapping,
@@ -514,8 +556,11 @@ static uint32_t sample_level(const AvpGpuRgbImage *t,const AvpFilterImage *chain
     return packrgb((unsigned)(sum_r/sum_a+0.5),(unsigned)(sum_g/sum_a+0.5),
                    (unsigned)(sum_b/sum_a+0.5));
 }
-AvpFilterPlan avp_filter_plan(const AvpGpuRgbImage *s,const AvpFilterImage *mips,
-                              AvpFilterDerivatives dd,unsigned mode,unsigned aniso)
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((always_inline))
+#endif
+static inline AvpFilterPlan avp_filter_plan_core(const AvpGpuRgbImage *s,const AvpFilterImage *mips,
+                              AvpFilterDerivatives dd,unsigned mode,unsigned aniso,int fast)
 {
     AvpFilterPlan p={0u,1u,mode==AVP_TEXFILTER_BILINEAR,0.0,0.0};
     if(!s||s->width<=0||s->height<=0)return p;
@@ -552,6 +597,10 @@ AvpFilterPlan avp_filter_plan(const AvpGpuRgbImage *s,const AvpFilterImage *mips
         const double ax=dd.dudx*s->width,ay=dd.dvdx*s->height;
         const double bx=dd.dudy*s->width,by=dd.dvdy*s->height;
         const double a2=ax*ax+ay*ay,b2=bx*bx+by*by;
+        /* R631: use the already-computed squared footprint. Both axes
+         * strictly below one texel imply one tap, level zero, even with
+         * mipmapping. Margin excludes roundoff near the threshold. */
+        if(fast && a2<0.999999999 && b2<0.999999999)return p;
         if(isfinite(a2)&&isfinite(b2)&&
            a2>=1.0e-260&&b2>=1.0e-260&&
            a2<=1.0e260&&b2<=1.0e260){
@@ -624,6 +673,16 @@ AvpFilterPlan avp_filter_plan(const AvpGpuRgbImage *s,const AvpFilterImage *mips
     }
     return p;
 }
+AvpFilterPlan avp_filter_plan(const AvpGpuRgbImage *s,const AvpFilterImage *mips,
+                             AvpFilterDerivatives dd,unsigned mode,unsigned aniso)
+{
+    return avp_filter_plan_core(s,mips,dd,mode,aniso,0);
+}
+AvpFilterPlan avp_filter_plan_r631(const AvpGpuRgbImage *s,const AvpFilterImage *mips,
+                                  AvpFilterDerivatives dd,unsigned mode,unsigned aniso)
+{
+    return avp_filter_plan_core(s,mips,dd,mode,aniso,1);
+}
 /* R310: immutable anisotropic sampling positions. R309 recalculated an
  * expensive floating-point division separately for every tap at every
  * world pixel. The same 2..16 positions are used by all filtered surfaces;
@@ -647,6 +706,27 @@ static const double avp_filter_tap_offsets[17][16]={
     {-0.46666666666666667,-0.40000000000000002,-0.33333333333333337,-0.26666666666666666,-0.20000000000000001,-0.13333333333333336,-0.066666666666666652,0,0.066666666666666652,0.1333333333333333,0.19999999999999996,0.26666666666666672,0.33333333333333337,0.40000000000000002,0.46666666666666667,0}, /* 15 */
     {-0.46875,-0.40625,-0.34375,-0.28125,-0.21875,-0.15625,-0.09375,-0.03125,0.03125,0.09375,0.15625,0.21875,0.28125,0.34375,0.40625,0.46875}, /* 16 */
 };
+/* R632: prepare the same tap positions as the generic opaque RGB sampler. */
+int avp_filter_rgb_floor_prepare_r632(AvpRgbFloorBlockR632 *b,const AvpGpuRgbImage *s,
+    const AvpFilterImage *mips,AvpFilterPlan plan)
+{
+    if(!b||!s||!s->rgb||s->alpha||!plan.bilinear||!plan.taps||plan.taps>16u||
+       s->width<=0||s->height<=0|| (plan.level&&(!mips||plan.level>=mips->levels||plan.level>=AVP_FILTER_MIP_MAX)))return 0;
+    const AvpFilterMip *m=plan.level?&mips->mip[plan.level]:NULL;
+    if(m?m->cry!=NULL:s->cry16!=NULL)return 0;
+    const unsigned w=m?m->width:(unsigned)s->width,h=m?m->height:(unsigned)s->height;
+    const uint8_t *rgb=m?m->rgba:s->rgb;
+    if(!rgb||!w||!h||w>4096u||h>4096u)return 0;
+    b->rgb=rgb;b->width=w;b->height=h;b->stride=m?4u:3u;b->taps=plan.taps;
+    b->power_of_two=!(w&(w-1u))&&!(h&(h-1u));
+    for(unsigned i=0;i<plan.taps;i++){
+        const double offs=avp_filter_tap_offsets[plan.taps][i];
+        b->u_offset[i]=plan.taps==1u?0.0:offs*plan.du;
+        b->v_offset[i]=plan.taps==1u?0.0:offs*plan.dv;
+        if(!isfinite(b->u_offset[i])||!isfinite(b->v_offset[i])||fabs(b->u_offset[i])>1024.0||fabs(b->v_offset[i])>1024.0)return 0;
+    }
+    return 1;
+}
 uint32_t avp_filter_sample_prepared(const AvpGpuRgbImage *s,const AvpFilterImage *mips,
                                    double u,double v,AvpFilterPlan p,int wrap,int shade,
                                    const uint32_t *cry_rgb,unsigned *out_alpha)
@@ -827,6 +907,42 @@ uint32_t avp_filter_cry_wall_column_sample(const AvpFilterCryWallColumn *col,dou
     }
     return packrgb((rr+taps/2u)/taps,(gg+taps/2u)/taps,(bb+taps/2u)/taps);
 }
+/* R565: horizontal sums are exact integers (0..255*1024).
+ * Do not round until the original combined 20-bit weight is applied.
+ * Adjacent source rows occupy separate slots, even when clamped at edges. */
+static inline AvpFilterWallRowSum r565_wall_row(const AvpFilterCryWallColumn *col,
+    AvpFilterWallRowCache *cache,unsigned y)
+{
+    AvpFilterWallRowSum *slot=&cache->slot[y&1u];
+    if(slot->row!=y){
+        const size_t at=(size_t)y*col->width;
+        const uint16_t a=col->cry[at+col->x0[0]],b=col->cry[at+col->x1[0]];
+        const uint32_t ca=col->cry_rgb[(a&0xff00u)|col->shade_lut[a&255u]];
+        const uint32_t cb=col->cry_rgb[(b&0xff00u)|col->shade_lut[b&255u]];
+        const unsigned xb=col->ax[0],xa=1024u-xb;
+        slot->row=y;
+        slot->r=(ca>>16u)*xa+(cb>>16u)*xb;
+        slot->g=((ca>>8u)&255u)*xa+((cb>>8u)&255u)*xb;
+        slot->b=(ca&255u)*xa+(cb&255u)*xb;
+    }
+    return *slot;
+}
+uint32_t avp_filter_cry_wall_column_cached_r565(
+    const AvpFilterCryWallColumn *col,AvpFilterWallRowCache *cache,double v)
+{
+    const double fy=(v+col->v_offset[0])*(double)col->height-0.5;
+    const int y=(int)floor(fy);
+    unsigned ay=(unsigned)((fy-(double)y)*1024.0+0.5);
+    if(ay>1024u)ay=1024u;
+    const unsigned y0=(unsigned)(y<0?0:y>=(int)col->height?(int)col->height-1:y);
+    const unsigned y1=(unsigned)(y+1<0?0:y+1>=(int)col->height?(int)col->height-1:y+1);
+    const AvpFilterWallRowSum a=r565_wall_row(col,cache,y0);
+    const AvpFilterWallRowSum b=r565_wall_row(col,cache,y1);
+    const unsigned by=1024u-ay;
+    return packrgb((a.r*by+b.r*ay+524288u)>>20u,
+                   (a.g*by+b.g*ay+524288u)>>20u,
+                   (a.b*by+b.b*ay+524288u)>>20u);
+}
 /* R314: specialize the common native CRY16 flat sampling case. The
  * prepared block contains no framebuffer state and is local to one row
  * worker, so no shared mutable state, allocations or locks are needed. */
@@ -880,6 +996,36 @@ uint32_t avp_filter_cry_floor_block_sample(
     }
     return packrgb((rr+taps/2u)/taps,(gg+taps/2u)/taps,
                    (bb+taps/2u)/taps);
+}
+/* R566: cache shaded texels, not interpolated pixels. */
+uint32_t avp_filter_floor_quad_r566(const AvpFilterCryFloorBlock *b,
+    AvpFilterFloorQuadR566 *q,double u,double v)
+{
+    const double fx=u*b->width-0.5,fy=v*b->height-0.5;
+    const int x=(int)floor(fx),y=(int)floor(fy);
+    unsigned ax=(unsigned)((fx-(double)x)*1024.0+0.5);
+    unsigned ay=(unsigned)((fy-(double)y)*1024.0+0.5);
+    if(ax>1024u)ax=1024u;
+    if(ay>1024u)ay=1024u;
+    if(!q->valid||q->x!=x||q->y!=y){
+        const unsigned w=b->width,h=b->height;
+        const unsigned x0=b->power_of_two?((unsigned)x&(w-1u)):
+            (x==-1?w-1u:x>=0&&(unsigned)x<w?(unsigned)x:coord(x,w,1));
+        const unsigned y0=b->power_of_two?((unsigned)y&(h-1u)):
+            (y==-1?h-1u:y>=0&&(unsigned)y<h?(unsigned)y:coord(y,h,1));
+        const unsigned x1=x0+1u==w?0u:x0+1u,y1=y0+1u==h?0u:y0+1u;
+        const uint16_t t[4]={b->cry[(size_t)y0*w+x0],b->cry[(size_t)y0*w+x1],
+            b->cry[(size_t)y1*w+x0],b->cry[(size_t)y1*w+x1]};
+        for(unsigned i=0;i<4;i++)q->c[i]=b->cry_rgb[(t[i]&0xff00u)|b->shade_lut[t[i]&255u]];
+        q->x=x;q->y=y;q->valid=1u;
+    }
+    const uint32_t c00=q->c[0],c10=q->c[1],c01=q->c[2],c11=q->c[3];
+    const unsigned w00=(1024u-ax)*(1024u-ay),w10=ax*(1024u-ay);
+    const unsigned w01=(1024u-ax)*ay,w11=ax*ay;
+    const unsigned r=((c00>>16u)*w00+(c10>>16u)*w10+(c01>>16u)*w01+(c11>>16u)*w11+524288u)>>20u;
+    const unsigned g=(((c00>>8u)&255u)*w00+((c10>>8u)&255u)*w10+((c01>>8u)&255u)*w01+((c11>>8u)&255u)*w11+524288u)>>20u;
+    const unsigned blue=((c00&255u)*w00+(c10&255u)*w10+(c01&255u)*w01+(c11&255u)*w11+524288u)>>20u;
+    return packrgb(r,g,blue);
 }
 uint32_t avp_filter_sample(const AvpGpuRgbImage *s,const AvpFilterImage *mips,
                             double u,double v,AvpFilterDerivatives dd,
@@ -954,7 +1100,7 @@ typedef struct HudAxis {int base;double fraction;} HudAxis;
 typedef struct HudReplaySpan {
     uint32_t *host;
     unsigned w,h,first,last,background_stride;
-    const uint32_t *after;
+    const uint32_t *after,*zero_before; /* R598: exact validated zero-backdrop results. */
     const AvpHudRmwOps *ops;
     AvpHudRmwApply apply;
     void *context;
@@ -963,12 +1109,20 @@ typedef struct HudReplaySpan {
     const uint16_t *single_ink;
     const HudAxis *xs,*ys;
     const unsigned *native_x_begin,*native_x_end; /* optional conservative HUD-row bounds */
+    const unsigned *empty_cell_end; /* R637: exclusive host X end by native base+1. */
+    int balance_rows; /* R624: pure replay callback, large host views only. */
+    int partial_ink; /* R626: specialized worker only for qualifying native cells. */
 } HudReplaySpan;
-static void hud_replay_rows(const HudReplaySpan *task)
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((always_inline)) static inline
+#else
+static inline
+#endif
+void hud_replay_rows_core(const HudReplaySpan *task,int partial_ink,int skip_empty)
 {
     uint32_t *host=task->host;
     const unsigned w=task->w,h=task->h;
-    const uint32_t *after=task->after;
+    const uint32_t *after=task->after,*zero_before=partial_ink?NULL:task->zero_before;
     const AvpHudRmwOps *ops=task->ops;
     const AvpHudRmwApply apply=task->apply;
     void *context=task->context;
@@ -1000,12 +1154,67 @@ static void hud_replay_rows(const HudReplaySpan *task)
             const size_t host_at=(size_t)y*w+x;
             if(nx>=0&&nx<319&&ny>=0&&ny<227){
                 const size_t i=(size_t)ny*320u+(unsigned)nx;
-                if(!coverage[i])continue;
+                if(!coverage[i]){
+                    /* Every output pixel sharing this native 2x2 cell is
+                     * unchanged, regardless of its fractional weights. */
+                    if(skip_empty)x=task->empty_cell_end[nx+1]-1u;
+                    continue;
+                }
                 const uint16_t ink=single_ink[i];
-                if(ink){
-                    host[host_at]=apply(context,host[host_at],ink);
+                if(ink && (!partial_ink || !(coverage[i]&4u))){
+                    const uint32_t bg=host[host_at];
+                    host[host_at]=(zero_before && !bg && !zero_before[i])?after[i]:apply(context,bg,ink);
                     if(background_mask)
                         background_mask[(size_t)y*background_stride+x]=1u;
+                    continue;
+                }
+                /* R599: all four taps are already resolved for exact black.
+                 * Preserve weight products, accumulation order and rounding.
+                 * Nonzero host pixels and unvalidated native taps fall back. */
+                if(!partial_ink && (coverage[i]&2u) && host[host_at]==0u){
+                    const double weights[4]={(1.0-fx)*(1.0-fy),fx*(1.0-fy),
+                                              (1.0-fx)*fy,fx*fy};
+                    const size_t taps[4]={i,i+1u,i+320u,i+321u};
+                    double rr=0.0,gg=0.0,bb=0.0;
+                    int changed=0;
+                    for(unsigned k=0;k<4u;k++){
+                        const double wt=weights[k];
+                        const unsigned char m=mode[taps[k]];
+                        const uint32_t c=m?after[taps[k]]:0u;
+                        rr+=wt*((c>>16)&255u);
+                        gg+=wt*((c>>8)&255u);
+                        bb+=wt*(c&255u);
+                        changed|=wt>0.0 && m!=0u;
+                    }
+                    if(changed){
+                        host[host_at]=packrgb((unsigned)(rr+0.5),(unsigned)(gg+0.5),(unsigned)(bb+0.5));
+                        if(background_mask)background_mask[(size_t)y*background_stride+x]=1u;
+                    }
+                    continue;
+                }
+                /* R626: pure native ink replay, one evaluation per backdrop.
+                 * Retain four weights, accumulation order and zero-weight coverage. */
+                if(partial_ink && (coverage[i]&4u)){
+                    const uint32_t bg=host[host_at];
+                    const unsigned bits=coverage[i]>>4;
+                    const uint32_t fg=apply(context,bg,ink);
+                    const double weights[4]={(1.0-fx)*(1.0-fy),fx*(1.0-fy),
+                                              (1.0-fx)*fy,fx*fy};
+                    double rr=0.0,gg=0.0,bb=0.0;
+                    int changed=0;
+                    for(unsigned k=0;k<4u;k++){
+                        const double wt=weights[k];
+                        const int active=(bits&(1u<<k))!=0u && wt>0.0;
+                        const uint32_t c=active?fg:bg;
+                        rr+=wt*((c>>16)&255u);
+                        gg+=wt*((c>>8)&255u);
+                        bb+=wt*(c&255u);
+                        changed|=active;
+                    }
+                    if(changed){
+                        host[host_at]=packrgb((unsigned)(rr+0.5),(unsigned)(gg+0.5),(unsigned)(bb+0.5));
+                        if(background_mask)background_mask[(size_t)y*background_stride+x]=1u;
+                    }
                     continue;
                 }
             }else{
@@ -1031,12 +1240,15 @@ static void hud_replay_rows(const HudReplaySpan *task)
                 uint32_t c=backdrop;
                 if(xx>=0&&yy>=0&&xx<320&&yy<228){
                     const size_t i=(size_t)yy*320u+(unsigned)xx;
-                    if(mode[i]==1u){
-                        const AvpHudRmwOps *p=&ops[i];
-                        for(unsigned z=0;z<p->count;z++)
-                            c=apply(context,c,p->ink[z]);
+                    if(weight>0.0 && mode[i]==1u){
+                        if(zero_before && !backdrop && !zero_before[i])c=after[i];
+                        else{
+                            const AvpHudRmwOps *p=&ops[i];
+                            for(unsigned z=0;z<p->count;z++)
+                                c=apply(context,c,p->ink[z]);
+                        }
                         changed=1;
-                    }else if(mode[i]==2u){c=after[i];changed=1;}
+                    }else if(weight>0.0 && mode[i]==2u){c=after[i];changed=1;}
                 }
                 rr+=weight*((c>>16)&255u);
                 gg+=weight*((c>>8)&255u);
@@ -1049,6 +1261,35 @@ static void hud_replay_rows(const HudReplaySpan *task)
         }
     }
 }
+static void hud_replay_rows(const HudReplaySpan *task)
+{
+#if defined(__linux__)
+    if(task->partial_ink){hud_replay_rows_core(task,1,0);return;}
+#if defined(__x86_64__)
+    if(task->empty_cell_end){hud_replay_rows_core(task,0,1);return;}
+#endif
+#endif
+    hud_replay_rows_core(task,0,0);
+}
+#if defined(__linux__)
+/* A nonzero common ink and one to three covered taps, with no fallback or
+ * multi-ink operations. Source-mode validation has already finished. */
+static inline unsigned hud_partial_ink_cell_r626(size_t i,const unsigned char *mode,
+    const AvpHudRmwOps *ops,uint16_t *out_ink)
+{
+    const size_t taps[4]={i,i+1u,i+320u,i+321u};
+    unsigned bits=0u;uint16_t ink=0u;
+    for(unsigned k=0;k<4u;k++){
+        const size_t at=taps[k];
+        if(!mode[at])continue;
+        if(mode[at]!=1u || ops[at].count!=1u || !ops[at].ink[0] ||
+           (ink && ink!=ops[at].ink[0]))return 0u;
+        ink=ops[at].ink[0];bits|=1u<<k;
+    }
+    if(bits==15u)return 0u;
+    *out_ink=ink;return bits;
+}
+#endif
 #ifndef _WIN32
 static void *hud_replay_thread(void *arg)
 {
@@ -1203,6 +1444,44 @@ static AvpHudWorkerPool *avp_hud_tls_pool(AvpHudTls *tls,unsigned n)
     tls->pool=pool;
     return pool;
 }
+/* Estimate actual row work from the existing conservative native ink bounds.
+ * Sparse upper rows should not occupy an entire worker while dense HUD rows
+ * serialize on one other worker. Integer costs only affect job boundaries. */
+static void hud_replay_partition_r624(const HudReplaySpan *base,unsigned n,unsigned cuts[5])
+{
+    for(unsigned i=0;i<=n;i++)cuts[i]=(unsigned)(((uint64_t)base->h*i)/n);
+#if defined(__linux__)
+    if(!base->balance_rows || !base->ys || !base->native_x_begin || !base->native_x_end)return;
+    uint64_t cost[228+2]={0};
+    int first=228,last=-1;
+    for(int row=-1;row<228;row++){
+        unsigned lo=base->w,hi=0;
+        for(int dy=0;dy<2;dy++){
+            const int r=row+dy;
+            if(r>=0&&r<228){
+                if(base->native_x_begin[r]<lo)lo=base->native_x_begin[r];
+                if(base->native_x_end[r]>hi)hi=base->native_x_end[r];
+            }
+        }
+        cost[row+1]=1u+(hi>lo?hi-lo:0u);
+        if(hi>lo){if(first>row)first=row;last=row;}
+    }
+    /* Full-height and split-end HUDs keep the established equal bands. */
+    if(last<first || (last-first+1)*5>229*4)return;
+    uint64_t total=0,acc=0,maximum=0;
+    for(unsigned i=0;i<n;i++){
+        uint64_t band=0;
+        for(unsigned y=cuts[i];y<cuts[i+1u];y++)band+=cost[base->ys[y].base+1];
+        total+=band;if(band>maximum)maximum=band;
+    }
+    if(maximum*n*4u<total*5u)return;
+    unsigned cut=1u;
+    for(unsigned y=0;y<base->h&&cut<n;y++){
+        acc+=cost[base->ys[y].base+1];
+        while(cut<n && acc>=total*cut/n){cuts[cut++]=y+1u;}
+    }
+#endif
+}
 static int avp_hud_tls_parallel(AvpHudTls *tls,const HudReplaySpan *base,
                                 unsigned requested)
 {
@@ -1210,14 +1489,15 @@ static int avp_hud_tls_parallel(AvpHudTls *tls,const HudReplaySpan *base,
     if(!pool)return 0;
     unsigned n=pool->count+1u;
     HudReplaySpan caller=*base;
+    unsigned cuts[5];hud_replay_partition_r624(base,n,cuts);
     pthread_mutex_lock(&pool->mutex);
     pool->done=0;
     for(unsigned i=0;i<pool->count;i++){
         pool->jobs[i]=*base;
-        pool->jobs[i].first=(unsigned)(((uint64_t)base->h*i)/n);
-        pool->jobs[i].last=(unsigned)(((uint64_t)base->h*(i+1u))/n);
+        pool->jobs[i].first=cuts[i];
+        pool->jobs[i].last=cuts[i+1u];
     }
-    caller.first=(unsigned)(((uint64_t)base->h*(n-1u))/n);
+    caller.first=cuts[n-1u];
     caller.last=base->h;
     pool->generation++;
     pthread_cond_broadcast(&pool->start);
@@ -1235,10 +1515,10 @@ static int avp_hud_tls_parallel(AvpHudTls *tls,const HudReplaySpan *base,
  * original Jaguar RMW operations are replayed against that actual host pixel,
  * before the four neighboring ink results are blended. This avoids reducing
  * the transparent scene back to 320x228 and prevents dark texture fringes. */
-void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
+void avp_filter_hud_replay_r624(uint32_t *host,unsigned w,unsigned h,
                            const uint32_t *before,const uint32_t *after,
                            const AvpHudRmwOps *ops,AvpHudRmwApply apply,void *context,
-                           uint32_t *background_mask,unsigned background_stride)
+                           uint32_t *background_mask,unsigned background_stride,int zero_reuse,int balance_rows)
 {
     if(!host||!w||!h||!before||!after||!ops||!apply)return;
     /* Validate the original native RMW command stream ONCE per source HUD
@@ -1280,6 +1560,10 @@ void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
         size_t i=(size_t)y*320u+x;
         coverage[i]=(unsigned char)(mode[i]||mode[i+1u]||
                                       mode[i+320u]||mode[i+321u]);
+        if(zero_reuse && coverage[i] &&
+           (mode[i]!=1u||!before[i]) && (mode[i+1u]!=1u||!before[i+1u]) &&
+           (mode[i+320u]!=1u||!before[i+320u]) && (mode[i+321u]!=1u||!before[i+321u]))
+            coverage[i]|=2u;
         if(mode[i]==1u&&mode[i+1u]==1u&&
            mode[i+320u]==1u&&mode[i+321u]==1u&&
            ops[i].count==1u&&ops[i+1u].count==1u&&
@@ -1289,6 +1573,39 @@ void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
                ops[i+321u].ink[0]==ink)single_ink[i]=ink;
         }
     }
+    int partial_ink=0;
+#if defined(__linux__)
+    /* Only fragmented ink layouts amortize the extra native preparation.
+     * Black-cache reuse already has its own exact fast path. Probe actual
+     * eligible cells at a non-row-aligned stride. The unmodified worker
+     * core remains a separate compile-time specialization for other jobs. */
+    unsigned partial_probe=0u,covered_probe=0u;
+    if(balance_rows && !zero_reuse && w>=1920u && h>=1080u && changed_native>=1024u){
+        for(size_t i=37u;i<227u*320u;i+=101u){
+            if(i%320u==319u || !coverage[i])continue;
+            covered_probe++;
+            if(single_ink[i])continue;
+            uint16_t ink=0u;
+            if(hud_partial_ink_cell_r626(i,mode,ops,&ink))partial_probe++;
+        }
+    }
+    if(partial_probe>=16u && partial_probe*8u>=covered_probe){
+        for(unsigned y=0;y<227u;y++){
+            unsigned lo=row_first[y]<row_first[y+1u]?row_first[y]:row_first[y+1u];
+            unsigned hi=row_last[y]>row_last[y+1u]?row_last[y]:row_last[y+1u];
+            if(lo>=hi)continue;
+            if(lo)lo--;
+            if(hi>319u)hi=319u;
+            for(unsigned x=lo;x<hi;x++){
+                const size_t i=(size_t)y*320u+x;
+                if(!coverage[i] || single_ink[i])continue;
+                uint16_t ink=0u;
+                const unsigned bits=hud_partial_ink_cell_r626(i,mode,ops,&ink);
+                if(bits){coverage[i]|=(unsigned char)(4u|(bits<<4));single_ink[i]=ink;partial_ink=1;}
+            }
+        }
+    }
+#endif
     /* Source-coordinate floor/fraction terms depend on output COLUMN or
      * ROW, not both; calculate each only once per presentation. */
     HudAxis *xs=NULL,*ys=NULL;
@@ -1317,10 +1634,13 @@ void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
      * is touched by the worker threads. */
     HudReplaySpan base={0};
     base.host=host;base.w=w;base.h=h;base.after=after;base.ops=ops;
+    base.zero_before=zero_reuse?before:NULL;
     base.apply=apply;base.context=context;
     base.background_mask=background_mask;base.background_stride=background_stride;
     base.mode=mode;base.coverage=coverage;base.single_ink=single_ink;
     base.xs=xs;base.ys=ys;
+    base.balance_rows=balance_rows && w>=1280u && h>=1080u;
+    base.partial_ink=partial_ink;
     /* The original inner loop tests every host pixel, even when that native
      * HUD row has no ink. Build an exact conservative host-X span for each
      * changed source row. A source pixel can affect the destination where it
@@ -1328,13 +1648,25 @@ void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
      * never enter the expensive sample/ink loop. The developer reference
      * switch leaves the original full scan available for differential tests.
      * Low-resolution input retains that original path as well. */
-    unsigned native_x_begin[228],native_x_end[228];
+    unsigned native_x_begin[228],native_x_end[228],cell_end[321];
+    int skip_empty=0;
+#if defined(__linux__) && defined(__x86_64__)
+    if(balance_rows && !partial_ink && w>=1920u && h>=1080u){
+        unsigned envelope=0;
+        for(unsigned y=0;y<228u;y++)if(row_first[y]<row_last[y])
+            envelope+=row_last[y]-row_first[y];
+        /* Only very sparse, widely separated ink benefits. Keep the old
+         * worker specialization for dense and ordinary fragmented HUDs. */
+        skip_empty=changed_native*8u<=envelope;
+    }
+#endif
     if(w>320u && h>228u && !getenv("AVP_HUD_REPLAY_FULL_SCAN")){
         unsigned first[320],last[320];
         for(unsigned k=0;k<320u;k++){first[k]=w;last[k]=0u;}
         for(unsigned x=0;x<w;x++){
             const double tx=xs?0.0:((double)x+0.5)*320.0/w-0.5;
             const int nx=xs?xs[x].base:(int)floor(tx);
+            if(skip_empty && nx>=-1&&nx<320)cell_end[nx+1]=x+1u;
             for(int dx=0;dx<2;dx++){
                 const int source_x=nx+dx;
                 if(source_x>=0 && source_x<320){
@@ -1354,6 +1686,7 @@ void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
         }
         base.native_x_begin=native_x_begin;
         base.native_x_end=native_x_end;
+        if(skip_empty)base.empty_cell_end=cell_end;
     }
     unsigned n=(w>=1280u&&h>=720u)?4u:1u;
 #ifndef _WIN32
@@ -1406,4 +1739,25 @@ void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
         }
     }
     if(owns_axes){free(xs);free(ys);}
+}
+
+/* Preserve the existing public contract and equal-band scheduling. */
+void avp_filter_hud_replay_r598(uint32_t *host,unsigned w,unsigned h,
+                           const uint32_t *before,const uint32_t *after,
+                           const AvpHudRmwOps *ops,AvpHudRmwApply apply,void *context,
+                           uint32_t *background_mask,unsigned background_stride,int zero_reuse)
+{
+    avp_filter_hud_replay_r624(host,w,h,before,after,ops,apply,context,
+        background_mask,background_stride,zero_reuse,0);
+}
+
+/* Retain the original general callback contract. Only the renderer's pure
+ * HUD ink callback opts into exact zero-backdrop reuse. */
+void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
+                           const uint32_t *before,const uint32_t *after,
+                           const AvpHudRmwOps *ops,AvpHudRmwApply apply,void *context,
+                           uint32_t *background_mask,unsigned background_stride)
+{
+    avp_filter_hud_replay_r598(host,w,h,before,after,ops,apply,context,
+        background_mask,background_stride,0);
 }

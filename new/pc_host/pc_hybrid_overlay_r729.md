@@ -1,0 +1,5 @@
+# R729 — parallel hybrid foreground extraction
+
+Independently authored Linux optimization of the existing binary-opacity foreground extraction shared by OpenGL and Vulkan. No original Jaguar source, shader, simulation, coverage threshold or third-party license changes. Four disjoint row bands at >=1,048,576 pixels and height >=4; AVP_HYBRID_SOURCE_THREADS=1 or 4 overrides this for diagnostics, as in source geometry. Workers produce private counts and bounds; the caller combines them in row order before determining eligibility. If pthread creation fails, run the corresponding band inline. Overlapping input/output ranges retain the serial path. Windows remains serial; other platforms unverified. SIMD and scalar paths maintain the same exact RGB comparison and alpha convention.
+
+See bundle AUDIT/R729 for differential cases, timings, source comparison, tests, and reproduction script. Benchmarks compare the new one-worker and four-worker paths, not overall game FPS. GPU sprite rendering and removal of the CPU world pass remain separate tasks.

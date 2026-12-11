@@ -46,7 +46,11 @@ int main(void)
     CHECK(!avp_mp_corpse_claim_at(c,14,32u,0x12340000,0x56780000));
     CHECK(avp_mp_corpse_claim_at(c,14,35u,0x12340000,0x56780000));
     CHECK(!avp_mp_corpse_claim_at(c,14,35u,0x12340000,0x56780000));
-    CHECK(!avp_mp_corpse_claim_at(c,14,36u,0x12340000,0x56780000));
+    for(unsigned slot=36u;slot<68u;slot++){
+        CHECK(avp_mp_corpse_claim_at(c,14,slot,0x12340000,0x56780000));
+        CHECK(!avp_mp_corpse_claim_at(c,14,slot,0x12340000,0x56780000));
+    }
+    CHECK(!avp_mp_corpse_claim_at(c,14,68u,0x12340000,0x56780000));
     CHECK(!avp_mp_corpse_claim_at(c,15,0u,0x12340000,0x56780000));
     CHECK(avp_mp_corpses_for_level(c,14,10,draw,AVP_GPU_OTHER_PLAYERS_MAX)==2);
     CHECK(draw[0].creature==AC_HUMAN && draw[0].animation==AS_DEATH && draw[0].frame==0);

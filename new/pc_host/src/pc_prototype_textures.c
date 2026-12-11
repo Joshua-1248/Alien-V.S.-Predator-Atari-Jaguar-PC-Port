@@ -1,4 +1,5 @@
 #include "pc/pc_prototype_textures.h"
+#include "../../game_micro_optimization/static_world_reuse_r527.h"
 #include "jaguar/avp_gpu/bridge.h"
 #include "jaguar/avp_gpu/notice_composite.h"
 #include <stdio.h>
@@ -102,6 +103,7 @@ unsigned avp_pc_prototype_textures_apply(AvpPcPrototypeTextures *swap,AvpAvpGpuS
     uint8_t *pixels;
     unsigned i,applied=0u;
     if(!swap||!state)return 0;
+    avp_static_world_invalidate(state->host_static_world);
     pixels=(uint8_t*)malloc(AVP_PC_PROTOTYPE_RGB_BYTES);
     for(i=0;i<AVP_PC_PROTOTYPE_SLOTS;i++){
         AvpGpuRgbImage *im=&state->panel_tex[i];

@@ -30,18 +30,20 @@ static void free_store(AvpMpRetailMaps *store)
 
 int avp_mp_retail_maps_init(AvpMpRetailMaps *store,
                             const AvpMpRetailMapSource *sources, unsigned count)
+{return avp_mp_retail_maps_init_count_r877(store,sources,count,AVP_MP_RETAIL_LEVELS);}
+int avp_mp_retail_maps_init_count_r877(AvpMpRetailMaps *store,const AvpMpRetailMapSource *sources,unsigned count,unsigned level_count)
 {
     unsigned i;
     unsigned found[AVP_MP_RETAIL_LEVELS] = {0};
-    if (!store || !sources || count != AVP_MP_RETAIL_LEVELS || store->ready) return 0;
+    if (!store || !sources || (level_count!=1u&&level_count!=12u&&level_count!=15u) || count!=level_count || store->ready) return 0;
     /* A fresh store is zeroed. A failed prior initialization cleans itself. */
-    for (i = 0; i < AVP_MP_RETAIL_LEVELS; ++i) {
+    for (i = 0; i < level_count; ++i) {
         unsigned file, idx;
         const AvpMpRetailMapSource *src = &sources[i];
         if (!valid_source(src)) goto fail;
         file = src->file_index;
         if (file < AVP_MP_RETAIL_MAZE_FIRST_FILE ||
-            file >= AVP_MP_RETAIL_MAZE_FIRST_FILE + AVP_MP_RETAIL_LEVELS)
+            file >= AVP_MP_RETAIL_MAZE_FIRST_FILE + level_count)
             goto fail;
         idx = file - AVP_MP_RETAIL_MAZE_FIRST_FILE;
         if (found[idx]) goto fail;
@@ -53,6 +55,7 @@ int avp_mp_retail_maps_init(AvpMpRetailMaps *store,
         store->width[idx] = src->width;
         store->height[idx] = src->height;
     }
+    store->level_count=level_count;
     store->ready = 1;
     return 1;
 fail:
@@ -66,7 +69,7 @@ AvpMpRetailMap *avp_mp_retail_maps_acquire(AvpMpRetailMaps *store,
     AvpMpRetailMap *map;
     unsigned idx;
     if (!store || !store->ready || campaign >= AVP_MP_RETAIL_CAMPAIGNS ||
-        level < 1u || level > AVP_MP_RETAIL_LEVELS) return NULL;
+        level < 1u || level > store->level_count) return NULL;
     idx = level - 1u;
     map = &store->saved[campaign][idx];
     if (!map->bytes) {
@@ -88,7 +91,7 @@ int avp_mp_retail_maps_release(AvpMpRetailMaps *store, unsigned campaign,
 {
     AvpMpRetailMap *slot;
     if (!store || !store->ready || campaign >= AVP_MP_RETAIL_CAMPAIGNS ||
-        level < 1u || level > AVP_MP_RETAIL_LEVELS || !map) return 0;
+        level < 1u || level > store->level_count || !map) return 0;
     slot = &store->saved[campaign][level - 1u];
     if (map != slot || !slot->leases) return 0;
     --slot->leases;

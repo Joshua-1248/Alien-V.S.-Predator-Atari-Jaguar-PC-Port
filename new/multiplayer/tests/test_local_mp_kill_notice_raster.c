@@ -42,14 +42,14 @@ int main(void)
     memset(fb.pixels,0,(size_t)fb.width*fb.height*sizeof(*fb.pixels));
     avp_gpu_draw_dm_kill_notice(gpu,&fb,1u,17u,PT_HUMAN); /* player 17 must display */
     assert(pixel(&fb,121u,64u)==0x0000ff00u);
-    for(unsigned player=17u;player<=36u;player++){
+    for(unsigned player=17u;player<=68u;player++){
         memset(fb.pixels,0,(size_t)fb.width*fb.height*sizeof(*fb.pixels));
         avp_gpu_draw_dm_kill_notice(gpu,&fb,1u,player,PT_HUMAN);
         assert(pixel(&fb,121u,64u)==0x0000ff00u);
         assert(pixel(&fb,101u,87u)==0x0000ff00u);
     }
     memset(fb.pixels,0,(size_t)fb.width*fb.height*sizeof(*fb.pixels));
-    avp_gpu_draw_dm_kill_notice(gpu,&fb,1u,37u,PT_HUMAN);
+    avp_gpu_draw_dm_kill_notice(gpu,&fb,1u,69u,PT_HUMAN);
     assert(pixel(&fb,121u,64u)==0u); /* out-of-range stays rejected */
     /* Explicit viewer species must win even when global player_type is P1. */
     memset(fb.pixels,0,(size_t)fb.width*fb.height*sizeof(*fb.pixels));

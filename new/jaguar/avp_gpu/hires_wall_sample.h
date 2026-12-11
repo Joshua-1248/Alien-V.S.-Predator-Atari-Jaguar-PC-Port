@@ -7,21 +7,30 @@
 /* The retail clipping/door/window tests use a 128-column source index.
  * Only the PC image sampler recovers the sub-column fraction, so external
  * high-resolution artwork is not quantized back to 128 virtual texels. */
+/* Singles (type 13) undo reflection only when bit 7 was set.
+ * Fractional phase must follow the same transform as the integer column. */
+static inline double avp_gpu_hires_wall_subcolumn(double ray_fraction,int reflected,int unreflect)
+{
+    if(ray_fraction<0.0)ray_fraction=0.0;
+    if(ray_fraction>1.0)ray_fraction=1.0;
+    const double p=ray_fraction*128.0;
+    double sub=ray_fraction>=1.0?0.999999999999:p-floor(p);
+    if(reflected && !unreflect)sub=1.0-sub;
+    return sub;
+}
+static inline double avp_gpu_hires_wall_u(int source_col,double ray_fraction,int reflected,int unreflect)
+{
+    if(source_col<0)source_col=0;
+    if(source_col>127)source_col=127;
+    const double sub=avp_gpu_hires_wall_subcolumn(ray_fraction,reflected,unreflect);
+    return ((double)source_col+sub)/128.0;
+}
 static inline int avp_gpu_hires_wall_x(int source_col,double ray_fraction,
                                        int reflected,int unreflect,unsigned width)
 {
-    double p,sub;
     int x;
     if(width==0u)return 0;
-    if(source_col<0)source_col=0;
-    if(source_col>127)source_col=127;
-    if(ray_fraction<0.0)ray_fraction=0.0;
-    if(ray_fraction>1.0)ray_fraction=1.0;
-    p=ray_fraction*128.0;
-    sub=ray_fraction>=1.0?0.999999999999: p-floor(p);
-    if(reflected)sub=1.0-sub;
-    if(unreflect)sub=1.0-sub;
-    x=(int)(((double)source_col+sub)*(double)width/128.0);
+    x=(int)(avp_gpu_hires_wall_u(source_col,ray_fraction,reflected,unreflect)*(double)width);
     if(x<0)x=0;
     if(x>=(int)width)x=(int)width-1;
     return x;

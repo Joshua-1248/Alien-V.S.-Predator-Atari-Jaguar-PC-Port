@@ -9,7 +9,15 @@ static inline void avp_micro_maze_interp(uint8_t *dst,const uint8_t *cur,
     const uint8_t *prev,size_t bytes,double alpha)
 {
     memcpy(dst,cur,bytes);
-    for(size_t o=0;o+8u<=bytes;o+=8u){
+    /* Door motion is usually sparse. Compare complete 32-cell blocks
+     * first; a changed non-door byte merely selects the slow block. */
+    size_t block=0;
+    while(block<bytes){
+        const size_t remaining=bytes-block;
+        const size_t len=remaining<256u?remaining:256u;
+        if(memcmp(cur+block,prev+block,len)==0){block+=len;continue;}
+        const size_t end=block+len;
+        for(size_t o=block;o+8u<=end;o+=8u){
         uint16_t a,b;
         memcpy(&a,cur+o+6u,sizeof a);memcpy(&b,prev+o+6u,sizeof b);
         if(a==b)continue;
@@ -19,6 +27,17 @@ static inline void avp_micro_maze_interp(uint8_t *dst,const uint8_t *cur,
             if(q>255.0)q=255.0;
             dst[o+k]=(uint8_t)(q+0.5);
         }
+        }
+        block=end;
     }
+}
+/* Return the read-only source directly if the interpolation cannot change
+ * any byte. Callers consume the view synchronously during rendering. */
+static inline const uint8_t *avp_micro_maze_view(uint8_t *scratch,
+    const uint8_t *cur,const uint8_t *prev,size_t bytes,double alpha)
+{
+    if(alpha==1.0 || memcmp(cur,prev,bytes)==0)return cur;
+    avp_micro_maze_interp(scratch,cur,prev,bytes,alpha);
+    return scratch;
 }
 #endif

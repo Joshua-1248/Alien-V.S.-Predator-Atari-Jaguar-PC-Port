@@ -63,7 +63,7 @@ static void reopen_output(void);
 static void write_alsa_block(const int16_t *buf,unsigned frames)
 {
     unsigned written=0u,stalls=0u;
-    while(D.run&&written<frames){
+    while(__atomic_load_n(&D.run,__ATOMIC_ACQUIRE)&&written<frames){
         snd_pcm_sframes_t n=D.writei(D.pcm,buf+written*D.output_channels,frames-written);
         if(n>0){
             written+=(unsigned)n;
@@ -77,14 +77,14 @@ static void write_alsa_block(const int16_t *buf,unsigned frames)
     /* A PCM that continuously rejects blocks may have been disconnected.
      * Retire its handle and let the worker try PulseAudio rather than staying
      * attached to a dead sink for the remainder of the session. */
-    if(D.run&&written<frames&&stalls>=4u&&D.close){
+    if(__atomic_load_n(&D.run,__ATOMIC_ACQUIRE)&&written<frames&&stalls>=4u&&D.close){
         D.close(D.pcm);
         D.pcm=NULL;
         __atomic_store_n(&D.active_channels,0u,__ATOMIC_RELEASE);
     }
     /* With a permanently failing PCM sink, FullSynth must still advance at
      * its nominal rate rather than busy-looping on undeliverable buffers. */
-    if(D.run&&written<frames){
+    if(__atomic_load_n(&D.run,__ATOMIC_ACQUIRE)&&written<frames){
         uint64_t ns=(uint64_t)(frames-written)*1000000000ull/20774ull;
         struct timespec ts={(time_t)(ns/1000000000ull),(long)(ns%1000000000ull)};
         (void)nanosleep(&ts,NULL);
@@ -109,7 +109,7 @@ static void write_pulse_block(const int16_t *buf,unsigned frames)
     if(D.pulse_free)D.pulse_free(D.pulse);
     D.pulse=NULL;
     __atomic_store_n(&D.active_channels,0u,__ATOMIC_RELEASE);
-    if(!D.run)return;
+    if(!__atomic_load_n(&D.run,__ATOMIC_ACQUIRE))return;
     (void)clock_gettime(CLOCK_MONOTONIC,&finished);
     block_ns=(uint64_t)frames*1000000000ull/20774ull;
     elapsed=(uint64_t)(finished.tv_sec-started.tv_sec)*1000000000ull;
@@ -173,7 +173,7 @@ static void *audio_thread(void *unused)
     unsigned current_mode=~0u,current_subs=~0u;
     uint64_t next_retry_ns=0ull;
     (void)unused;
-    while(D.run){
+    while(__atomic_load_n(&D.run,__ATOMIC_ACQUIRE)){
         unsigned req_mode=__atomic_load_n(&D.requested_mode,__ATOMIC_ACQUIRE);
         unsigned req_subs=__atomic_load_n(&D.requested_subs,__ATOMIC_ACQUIRE);
         /* Do not repeatedly reopen an unavailable sink for every 25 ms audio
@@ -235,10 +235,10 @@ int avp_pc_audio_init(const AvpRomImage *rom)
     }
     D.requested_mode=1u;D.requested_subs=0u;
     D.opened_mode=1u;D.output_channels=2u;
-    D.run=1;
+    __atomic_store_n(&D.run,1,__ATOMIC_RELEASE);
     D.ok=pthread_create(&D.thread,NULL,audio_thread,NULL)==0;
     if(!D.ok){
-        D.run=0;
+        __atomic_store_n(&D.run,0,__ATOMIC_RELEASE);
         if(D.pcm&&D.close){D.close(D.pcm);D.pcm=NULL;}
         if(D.pulse&&D.pulse_free){D.pulse_free(D.pulse);D.pulse=NULL;}
         return 0;
@@ -248,7 +248,7 @@ int avp_pc_audio_init(const AvpRomImage *rom)
 
 void avp_pc_audio_shutdown(void)
 {
-    if(D.run){D.run=0;if(D.ok)pthread_join(D.thread,NULL);}
+    if(__atomic_load_n(&D.run,__ATOMIC_ACQUIRE)){__atomic_store_n(&D.run,0,__ATOMIC_RELEASE);if(D.ok)pthread_join(D.thread,NULL);}
     if(D.pcm&&D.close)D.close(D.pcm);
     if(D.pulse&&D.pulse_free)D.pulse_free(D.pulse);
     if(D.so)dlclose(D.so);

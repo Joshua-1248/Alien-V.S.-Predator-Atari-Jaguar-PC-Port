@@ -5,6 +5,8 @@ int avp_amp_acid_contact_player(const AvpAmp *puddle);
 int avp_amp_is_acid_puddle(const AvpAmp *puddle);
 /* PC-only developer option: suspend hostile AMP state-machine updates. */
 /* PC development cheats, inactive by default. All normal Jaguar paths are retained. */
+void avp_amp_set_queen_kill_score(int enabled);
+void avp_amp_set_queen_score_hook(void (*hook)(void *,AvpAmp *),void *user);
 void avp_amp_set_attacks_disabled(int enabled);
 int avp_amp_attacks_disabled(void);
 /* Optional PC-only Marine pulse-rifle final-frame line-of-sight damage gate. */
@@ -42,3 +44,6 @@ void avp_amp_set_facehug_attach_disabled(int enabled);
 int avp_amp_facehug_attach_disabled(void);
 void avp_amp_set_enemies_frozen(int enabled);
 int avp_amp_enemies_frozen(void);
+unsigned avp_amp_dev_activate_eggs(void);
+int avp_amp_dev_spawn_cell_r898(unsigned choice,u32 x,u32 y,u32 heading,int *cx,int *cy);
+unsigned avp_amp_dev_spawn_enemy_r898(unsigned choice,u32 x,u32 y,u32 heading);

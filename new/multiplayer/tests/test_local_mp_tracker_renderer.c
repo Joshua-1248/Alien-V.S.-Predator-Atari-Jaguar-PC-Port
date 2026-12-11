@@ -65,6 +65,18 @@ int main(void)
         CHECK(v1.map_teammate_count==0u);
         CHECK(avp_gpu_set_map_teammates_draw(&v1,NULL,0u));
     }
+    {AvpGpuMapTeammate all[AVP_GPU_MAP_TEAMMATES];
+     AvpGpuOtherPlayer sprites[AVP_GPU_OTHER_PLAYERS_MAX]={0};
+     CHECK(AVP_GPU_MAP_TEAMMATES==67u && AVP_GPU_OTHER_PLAYERS_MAX==195u);
+     for(unsigned i=0;i<67u;i++)all[i]=(AvpGpuMapTeammate){6u<<16,0u};
+     all[66]=(AvpGpuMapTeammate){1u<<16,0u};
+     CHECK(avp_gpu_set_map_teammates(&v1,all,67u));
+     CHECK(avp_gpu_tracker_nearest_contact_for_view(&v1,0u,0u,0u)==3u<<16);
+     CHECK(!avp_gpu_set_map_teammates(&v1,all,68u));
+     sprites[194].x=123456;
+     CHECK(avp_gpu_set_other_players(&v1,sprites,195u));
+     CHECK(v1.other_player_count==195u && v1.other_players[194].x==123456);
+     CHECK(!avp_gpu_set_other_players(&v1,sprites,196u));}
     puts("R49 real scanner preserved; independent visual map-dot positions and reset PASS");
     return 0;
 }

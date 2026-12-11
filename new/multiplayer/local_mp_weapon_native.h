@@ -78,6 +78,34 @@ typedef struct AvpMpWeaponEngineState {
     unsigned pred_unlock_index;
 } AvpMpWeaponEngineState;
 
+/* Read only the active native melee action up to its next FIRE. A pointer
+ * in move_in/move_out, idle, or the post-strike recovery cannot qualify.
+ * Equality (not ordering) is used for pointers into different scripts. */
+static inline unsigned avp_mp_melee_pending_fire(const AvpMpWeaponEngineState *w,
+    s16 type)
+{
+    if(!w || !w->wep_animptr || w->wep_desel || w->mp_equip_phase ||
+       w->hugkill || w->wait_state ||
+       !((type==4 && w->cur_wepno>=1 && w->cur_wepno<=3) ||
+         (type==8 && (w->cur_wepno==1 || w->cur_wepno==4))))return 0;
+    const AvpWeaponDef *d=avp_weapon_def(type,w->cur_wepno);
+    if(!d || w->cur_def!=d)return 0;
+    for(unsigned a=0;a<d->action_count;a++){
+        const AvpWepCmd *c=d->actions[a];
+        if(!c)continue;
+        unsigned found=0,ticks=w->a1st_time>1?w->a1st_time:1,delay=1;
+        for(;c->op!=AVP_WC_END_ANIM;c++){
+            if(c==w->wep_animptr)found=1;
+            if(!found)continue;
+            if(c->op==AVP_WC_FIRE)return ticks<=4?ticks:0;
+            if(c->op==AVP_WC_WAIT_FIRE)return 0;
+            if(c->op==AVP_WC_SET_TIME)delay=c->a>1?(unsigned)c->a:1;
+            if(c->op==AVP_WC_END_FRAME){ticks+=delay;delay=1;}
+        }
+    }
+    return 0;
+}
+
 /* These use the REAL original engine in this one process, serialized only.
  * Capture/restore never run weapon scripts or dispatch audio themselves.
  */

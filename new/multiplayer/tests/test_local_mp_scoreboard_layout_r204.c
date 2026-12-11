@@ -36,6 +36,10 @@ int main(void)
     verify_pages(2560,1440,92,36);
     verify_pages(320,228,150,36); /* long scores -> all pages accessible */
     verify_pages(160,120,92,36); /* tiny window -> rotate */
+    verify_pages(320,228,92,68);
+    verify_pages(640,480,92,68);
+    verify_pages(2560,1440,92,68);
+    verify_pages(160,120,150,68);
     verify_pages(320,228,92,1);
     verify_pages(320,228,92,4);
     a=avp_mp_dm_score_layout(320,228,92,36,50u);

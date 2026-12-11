@@ -1,3 +1,5 @@
+#include "../../prototype_levels/prototype_runtime_r875.h"
+#include "../../prototype_levels/level_selection_r877.h"
 #include "pc/pc_platform.h"
 #include "pc/pc_resources.h"
 #include "pc/pc_runtime.h"
@@ -35,6 +37,7 @@
 #include "hud.h"
 #include "hud_message.h"
 #include "computer.h"
+#include "files.h"
 #include "font.h"
 #include "savegame.h"
 #include "main_game.h"
@@ -171,7 +174,8 @@ static const char *auto_find_rom(const char *argv0)
     return NULL;
 }
 
-static void logmsg(const char *fmt,...){va_list ap;va_start(ap,fmt);vfprintf(stderr,fmt,ap);va_end(ap);fflush(stderr);if(pc_log){va_start(ap,fmt);vfprintf(pc_log,fmt,ap);va_end(ap);fflush(pc_log);}}
+extern void avp_pc_diag_vlog_r840(const char *fmt,va_list ap);
+static void logmsg(const char *fmt,...){va_list ap;va_start(ap,fmt);vfprintf(stderr,fmt,ap);va_end(ap);fflush(stderr);va_start(ap,fmt);avp_pc_diag_vlog_r840(fmt,ap);va_end(ap);if(pc_log){va_start(ap,fmt);vfprintf(pc_log,fmt,ap);va_end(ap);fflush(pc_log);}}
 static int choose_safe_spawn(const u8 *maze,u16 w,u16 h,u32 *xo,u32 *yo)
 {
     /* Do not infer walkability from panel bytes alone.  A PC test spawn must
@@ -217,9 +221,14 @@ static void pc_finish_visible_gameplay_fade(AvpPcVideo *v,u64 started_ns,int sna
         /* Fallback if no framebuffer can be captured.  Preserve the CPU
          * fade state even without a hosted visual snapshot. */
         while(!faded){VSync();MazeList();}
+        /* VSync presents before MazeList advances the last fade step. */
+        avp_pc_video_present_gameplay(v);
         return;
     }
     unsigned ticks=0u;
+    /* LoadLevel may already have completed the fade on VBlank callbacks.
+     * Publish the black endpoint even if there are no remaining ticks. */
+    if(faded)avp_pc_video_present_gameplay(v);
     while(!faded){
         u64 now=avp_pc_now_ns();
         unsigned due=avp_pc_fade_ticks_due(now>=started_ns?now-started_ns:0u);
@@ -233,7 +242,7 @@ static void pc_finish_visible_gameplay_fade(AvpPcVideo *v,u64 started_ns,int sna
         {
             u32 pad=0xffffffffu;int quit=0;
             avp_pc_video_poll(v,&pad,&quit);
-            if(quit){avp_pc_video_end_gameplay_fade(v);avp_pc_video_destroy(v);exit(0);}
+            if(quit){avp_pc_video_end_gameplay_fade(v);avp_pc_audio_shutdown();avp_pc_eeprom_close();avp_pc_video_destroy(v);exit(0);}
             avp_pc_pad_set(pad);
         }
     }
@@ -249,8 +258,8 @@ static int enter_retail_level(const AvpRomImage *rom,AvpMazeCandidate *mazes,uns
     u64 duct_fade_start=0u;
     int duct_snapshot_saved=0;
     if(from_gameplay){
-        int newduct=(target>=AVP_FIRST_DUCT&&target<=AVP_LAST_DUCT);
-        int oldduct=(cur_level>=AVP_FIRST_DUCT&&cur_level<=AVP_LAST_DUCT);
+        int newduct=(target>=AVP_FIRST_DUCT&&target<=(april_r875.active?10:AVP_LAST_DUCT));
+        int oldduct=(cur_level>=AVP_FIRST_DUCT&&cur_level<=(april_r875.active?10:AVP_LAST_DUCT));
         if(newduct||oldduct){
             DoEffect(AVP_FX_DUCT1);
             FadeDown();
@@ -290,10 +299,16 @@ static int enter_retail_level(const AvpRomImage *rom,AvpMazeCandidate *mazes,uns
     maze_width=lm->width;maze_height=lm->height;
     avp_collision_bind_maze(lm->decoded+8,maze_width,maze_height);
     avp_doors_bind_maze((u8*)avp_collision_maze_data(),maze_width,maze_height);
-    if(rom){AvpDoorPanelIds ids;(void)avp_resources_bind_retail_panel_info(rom,target,&ids);}
+    if(april_r875.active)april_panels_r875(target);
+    else if(rom){AvpDoorPanelIds ids;(void)avp_resources_bind_retail_panel_info(rom,target,&ids);}
 
     /* LEVELS.S::LoadLevel after TransMaze/GetPanels. */
     ResetScale();
+    /* April ships occupy slots 11/12, not retail duct slots. */
+    if(april_r875.active && cur_level>=11 && cur_level<=12){
+        sprite_rescale=AVP_NORMAL_SCALE;true_width=AVP_NORMAL_WIDTH;
+        centre_offset=(s16)(((64u*128u)/(u16)sprite_rescale)-64u);
+    }
     ResetSprites();
     SetStart();
     restore_level();
@@ -348,7 +363,10 @@ static void enter_retail_computer(AvpPcVideo *v)
         u64 start=avp_pc_now_ns();
         pc_finish_visible_gameplay_fade(v,start,captured);
     }
-    Computer();
+    if(avp_pc_runtime_run_interruptible(Computer)){
+        if(avp_computer_active())RestoreCDisplay();
+        comp_panel=0;
+    }
     if(o->play_sfx)o->play_sfx(o->user,AVP_FX_COMPD);
     if(!launch_flag){fade_level=0x80;fade_lim=0;fade_rate=-2;}
 }
@@ -454,7 +472,7 @@ static int pc_begin_campaign(const AvpRomImage *rom,AvpMazeCandidate *mazes,
         /* A new campaign starts with the ROM's original maze doors, not
          * the writable decoded map left by the previous dead player.
          * InitDoors below resets the saved-door table separately. */
-        if(rom && rom->data && !avp_pc_restore_new_campaign_mazes(
+        if(!april_r875.active && rom && rom->data && !avp_pc_restore_new_campaign_mazes(
                 rom,mazes,maze_count<64u?maze_count:64u)){
             logmsg("New campaign cannot restore original maze bytes.\n");
             return 0;
@@ -507,7 +525,8 @@ static int pc_begin_campaign(const AvpRomImage *rom,AvpMazeCandidate *mazes,
     maze_width=lm->width;maze_height=lm->height;
     avp_collision_bind_maze(lm->decoded+8,maze_width,maze_height);
     avp_doors_bind_maze((u8*)avp_collision_maze_data(),maze_width,maze_height);
-    if(rom){AvpDoorPanelIds ids;
+    if(april_r875.active)april_panels_r875(*logical_level);
+    else if(rom){AvpDoorPanelIds ids;
         if(!avp_resources_bind_retail_panel_info(rom,*logical_level,&ids))
             logmsg("WARNING: level %u panel interaction IDs unavailable.\n",*logical_level);
     }
@@ -516,6 +535,7 @@ static int pc_begin_campaign(const AvpRomImage *rom,AvpMazeCandidate *mazes,
     avp_amp_set_persistent_enemy_health(avp_pc_video_persistent_enemy_health(v));
     avp_amp_set_persistent_hazard_health(avp_pc_video_persistent_hazard_health(v));
     avp_amp_set_generator_blast_radius(avp_pc_video_generator_blast_radius(v));
+    avp_amp_set_queen_kill_score(avp_pc_video_queen_kill_score(v));
     avp_amp_set_crawl_death_interrupt(avp_pc_video_crawl_death_interrupt(v));
     avp_amp_set_enemy_number_multiplier(avp_pc_video_enemy_number_multiplier(v));
     avp_amp_set_vent_facehuggers(avp_pc_video_vent_facehuggers(v));
@@ -523,6 +543,11 @@ static int pc_begin_campaign(const AvpRomImage *rom,AvpMazeCandidate *mazes,
     InitAMPs();  /* A new campaign must NOT inherit levels_visit from the last. */
     InitComp();
     ResetScale();
+    /* April ships occupy slots 11/12, not retail duct slots. */
+    if(april_r875.active && cur_level>=11 && cur_level<=12){
+        sprite_rescale=AVP_NORMAL_SCALE;true_width=AVP_NORMAL_WIDTH;
+        centre_offset=(s16)(((64u*128u)/(u16)sprite_rescale)-64u);
+    }
     /* LEVELS.S::LoadLevel resets the per-level expanded sprite records
      * after scaling and resource transfer, including on the first level.
      * InitSprites above is a distinct whole-campaign initialization. */
@@ -612,13 +637,12 @@ static int pc_begin_campaign(const AvpRomImage *rom,AvpMazeCandidate *mazes,
 #else
 #define AVP_MP_OPTION_HELP ""
 #endif
-static void usage(const char*exe){fprintf(stderr,"Usage: %s [--rom AVP.jag] [--maze-candidate N] [--diagnostic] [--log FILE]%s\n",exe,AVP_MP_OPTION_HELP);}
+static void usage(const char*exe){fprintf(stderr,"Usage: %s [--prototype-april ROOT LEVEL marine|alien|predator] [--rom AVP.jag] [--maze-candidate N] [--diagnostic] [--log FILE]%s\n",exe,AVP_MP_OPTION_HELP);}
 /* RE34: A custom map has PC session ID 16.  Its AVPM header still names
  * the Jaguar artwork/script resource bank (1..15), since those tables
  * physically contain only 15 entries.  Never pass ID 16 to native LEVELS,
  * AMP, or texture-array code.  Validate and stage the whole map before the
  * game can advance, and keep a selected map separate from editor RAM. */
-#ifdef AVP_LOCAL_MULTIPLAYER
 static int pc_custom_ee_active;
 static void pc_custom_eeprom_enter(void)
 {
@@ -633,6 +657,7 @@ static void pc_custom_eeprom_leave(void)
     avp_eeprom_bind(avp_pc_eeprom_read_word,avp_pc_eeprom_write_word,NULL);
     Init_EE();pc_custom_ee_active=0;
 }
+#ifdef AVP_LOCAL_MULTIPLAYER
 static int pc_custom_map_session_prepare(AvpPcVideo *v,
     const AvpMazeCandidate *mazes,unsigned maze_count,
     AvpLocalMpSetup *setup,unsigned *resource_level)
@@ -693,15 +718,148 @@ static void pc_custom_map_session_finish(void)
     if(g_map_test){avp_mm_destroy(g_map_test);free(g_map_test);g_map_test=NULL;}
 }
 #endif
+/* Session-level quickload readiness is checked without touching live CPU or
+ * maze state. A missing/incompatible archive must not abandon a live match. */
+typedef struct PcQuickCheck {
+    AvpPcQuickState **state;
+    const AvpRomImage *rom;
+    const AvpMazeCandidate *mazes;
+    unsigned count;
+    int standalone;
+} PcQuickCheck;
+static int pc_quickload_available(void *opaque)
+{
+    PcQuickCheck *c=opaque;
+    unsigned level;s16 species;
+    if(avp_pc_quickstate_valid(*c->state))return 1;
+    return !c->standalone && avp_pc_quickstate_disk_probe(c->rom,c->mazes,c->count,&level,&species);
+}
+static void pc_clear_for_title(AvpPcVideo *v)
+{
+    avp_pc_runtime_set_gameplay_vblank(0);
+    avp_pc_runtime_set_mp_terminal(-1,0);
+    KillAlar();KillAll();KillAmbi();StopMusi();InitSynt();
+    avp_pc_title_session_reset();
+    avp_pc_video_audio_apply_settings(v);
+    player_dead=0;game_over=0;launch_flag=0;savegame=0;
+    score=0;new_level=0;end_count=0;comp_panel=0;cheat=0;
+    key_lock=0;destruct_flag=0;
+    in_title=0;in_select=0;pc_original_god_last=0;
+    avp_pc_video_clear_session(v);
+    avp_pc_runtime_set_noclip(0);
+    avp_dev_cheats_set_health_mode(AVP_NEW_HEALTH_OFF);
+    avp_dev_cheats_set_infinite_ammo(0);avp_dev_cheats_set_tracker(0);avp_mazescrn_set_rapid_fire(0);
+    avp_amp_set_enemies_frozen(0);avp_amp_set_attacks_disabled(0);
+    avp_pc_pad_set(UINT32_MAX);readpad();
+}
+/* R877: Selection changes the active session's data namespace, not native
+ * level numbering. Staging keeps the live retail/prototype map intact on
+ * invalid pack data or missing prototype artwork. */
+static int pc_april_root_r877(char *out,size_t cap){
+    char exe[PATH_MAX];ssize_t n=readlink("/proc/self/exe",exe,sizeof(exe)-1);
+    if(n<=0||(size_t)n>=sizeof(exe))return 0;
+    exe[n]=0;char *slash=strrchr(exe,'/');if(!slash)return 0;*slash=0;
+    int z=snprintf(out,cap,"%s/prototype_levels",exe);return z>=0&&(size_t)z<cap;
+}
+static int pc_april_available_r877(const char *root){
+    if(!root)return 0;
+    AvpProtoLevelR873 *p=malloc(sizeof(*p));if(!p)return 0;
+    for(unsigned i=1;i<=12;i++)if(!avp_proto_load_april_r873(root,i,p)){free(p);return 0;}
+    free(p);return 1;
+}
+static int pc_prototypes_available_r880(const char *root){
+    int mask=pc_april_available_r877(root)?1:0;unsigned char *maze=malloc(AVP_PROTO_MAZE_BYTES),lut[512];unsigned dim;uint32_t start[3];
+    if(maze){for(int g=2;g<=3;g++)if(avp_early_load_r880(root,g,maze,lut,&dim,start))mask|=1<<(g-1);free(maze);}return mask;
+}
+static int pc_retail_bind_r877(const AvpRomImage *rom){
+    avp_doors_set_april_prototype_r876(0);avp_doors_bind_retail_meta();
+    avp_amp_bind_retail_source_templates_and_random();
+    return avp_resources_bind_retail_level_info(rom)&&avp_resources_bind_retail_amp_placements(rom,NULL,NULL);
+}
+static int pc_mount_april_r877(const AvpRomImage *rom,AvpPcVideo *v,const char *root,
+    unsigned species,AvpMazeCandidate *maps,unsigned *count,int group,int available){
+    AvpMazeCandidate next[64]={0};unsigned n=0;
+    AvpAprilRuntimeR877 *old=malloc(sizeof(*old));if(!old)return 0;
+    *old=april_r875;memset(&april_r875,0,sizeof(april_r875));
+    if(!(group==1?april_stage_r875(root,species,next,&n):early_stage_r880(root,group,next,&n))||
+       !avp_pc_video_bind_april_r875(v,root,april_r875.materials,group)){
+        avp_resources_free_mazes(next,n);free(april_r875.raw);april_r875=*old;free(old);
+        if(april_r875.active)april_bind_r877();else (void)pc_retail_bind_r877(rom);
+        return 0;
+    }
+    free(old->raw);free(old);avp_resources_free_mazes(maps,*count);
+    memcpy(maps,next,n*sizeof(*maps));*count=n;
+    pc_custom_eeprom_enter();avp_pc_video_level_catalog_r877(v,available,group);
+    logmsg("Level catalog mounted: %s (%u native maps).\n",avp_early_directory_r880(group),n);
+    return 1;
+}
+static int pc_unmount_april_r877(const AvpRomImage *rom,AvpPcVideo *v,
+    AvpMazeCandidate *maps,unsigned *count,int available){
+    if(!april_r875.active)return 1;
+    AvpMazeCandidate next[64]={0};unsigned n=avp_resources_find_mazes(rom,next,64);
+    for(unsigned i=1;i<=15;i++)if(!find_level_maze(next,n,i)){avp_resources_free_mazes(next,n);return 0;}
+    if(!pc_retail_bind_r877(rom)||!avp_pc_video_load_retail_textures(v,rom)){
+        avp_resources_free_mazes(next,n);return 0;
+    }
+    avp_resources_free_mazes(maps,*count);memcpy(maps,next,n*sizeof(*maps));*count=n;
+    free(april_r875.raw);memset(&april_r875,0,sizeof(april_r875));
+    pc_custom_eeprom_leave();avp_pc_video_level_catalog_r877(v,available,0);
+    for(unsigned i=0;i<n;i++)if(maps[i].file_index>=87u&&maps[i].file_index<=101u)
+        avp_pc_video_map_maker_bind(v,maps[i].file_index-86u,maps[i].decoded,maps[i].decoded_size);
+    logmsg("Level catalog restored: Retail.\n");return 1;
+}
+static void pc_reset_quick_catalog_r877(AvpPcQuickState **state,PcQuickCheck *check,unsigned n,int active){
+    avp_pc_quickstate_destroy(*state);*state=avp_pc_quickstate_create();
+    check->count=n;check->standalone=active;
+}
+static int pc_restore_quick(AvpPcQuickState *q,AvpGpuAutomapSnapshot *map,
+    AvpPcVideo *v,const AvpRomImage *rom,AvpMazeCandidate *mazes,unsigned count,
+    unsigned *logical_level,u64 *ticks)
+{
+    u64 restored_ticks=0;
+    if(!g_map_test&&q&&!avp_pc_quickstate_valid(q)&&rom&&rom->exact_retail_sha256){
+        if(avp_pc_quickstate_disk_load(q,rom,mazes,count,map,sizeof(*map)))
+            logmsg("Verified compatible disk quicksave for restore.\n");
+        else logmsg("No compatible, safe disk quicksave found.\n");
+    }
+    if(!avp_pc_quickstate_load(q,&restored_ticks)){
+        logmsg("No valid session quicksave to load.\n");return 0;
+    }
+    avp_pc_video_prepare_title_return(v);
+    avp_pc_video_original_reset(v);
+    pc_original_god_last=0;cheat=0;
+    in_title=0;in_select=0;
+    *ticks=restored_ticks;
+    avp_dev_cheats_tracker_restored();
+    *logical_level=(unsigned)(cur_level>0?cur_level:1);
+    maze_width=avp_pc_quickstate_width(q);maze_height=avp_pc_quickstate_height(q);
+    avp_pc_video_automap_load(v,map);
+    avp_doors_bind_maze((u8*)avp_collision_maze_data(),maze_width,maze_height);
+    if(rom&&rom->exact_retail_sha256){AvpDoorPanelIds ids;
+        (void)avp_resources_bind_retail_panel_info(rom,*logical_level,&ids);}
+    avp_pc_bind_runtime(v);avp_pc_runtime_set_gameplay_vblank(1);
+    avp_pc_pad_set(UINT32_MAX);readpad();
+    avp_pc_audio_stop_all();avp_pc_video_audio_apply_settings(v);
+    if(current_music)avp_pc_audio_start_music(current_music);
+    avp_pc_audio_start_ambient(*logical_level);
+    avp_pc_video_reset_presentation(v);
+    avp_pc_video_snapshot_sim(v,avp_collision_maze_data(),maze_width,maze_height);
+    logmsg("Quickload restored game CPU/maze state: level %d, tick %llu.\n",(int)cur_level,(unsigned long long)*ticks);
+    return 1;
+}
 int main(int argc,char**argv)
 {
-    const char*rom_path=NULL,*log_path=NULL;int diagnostic=0,quit=0,rom_ok=0,debug_immediate=0;const char *map_test_path=NULL,*map_objects_path=NULL;unsigned map_test_level=0;int map_test_no_enemies=0;unsigned maze_pick=0,logical_level=1;AvpRomImage rom={0};AvpMazeCandidate mazes[64];unsigned maze_count=0;AvpPcVideo*v;AvpPcQuickState *quickstate=NULL;AvpGpuAutomapSnapshot quick_map={0};u64 next_sim,next_display,next_render,ticks=0;unsigned simulation_hz=10u;u32 prev_x=0,prev_y=0,prev_angle=0;double last_enhanced_delta=0.0;int last_enhanced_tick=0;AvpPcLiveHeading live_heading={0};AvpPcQuickTurn quick_turn={0};u32 live_last_game_angle=0;int i;
+    const char *april_root=NULL;unsigned april_start=0,april_species=PT_HUMAN;
+    char april_default_root[PATH_MAX];int april_available=0;
+    const char*rom_path=NULL,*log_path=NULL;int diagnostic=0,quit=0,rom_ok=0,debug_immediate=0;const char *map_test_path=NULL,*map_objects_path=NULL;unsigned map_test_level=0;int map_test_no_enemies=0,map_test_retail_session=0;unsigned maze_pick=0,logical_level=1;AvpRomImage rom={0};AvpMazeCandidate mazes[64];unsigned maze_count=0;AvpPcVideo*v;AvpPcQuickState *quickstate=NULL;AvpGpuAutomapSnapshot quick_map={0};u64 next_sim,next_display,next_render,ticks=0;unsigned simulation_hz=10u;u32 prev_x=0,prev_y=0,prev_angle=0;double last_enhanced_delta=0.0;int last_enhanced_tick=0,presentation_speed_step=0;AvpPcLiveHeading live_heading={0};AvpPcQuickTurn quick_turn={0};u32 live_last_game_angle=0;int i;
 #ifdef AVP_LOCAL_MULTIPLAYER
     int mp_walktest=0,mp_combat=0;unsigned mp_players=2u;
     AvpLocalMpSetup mp_menu_setup;
     int mp_from_f2=0;
     unsigned mp_custom_resource_level=0u;
 #endif
+    int session_from_title=0,quickload_from_title=0,quick_custom=0,direct_title_return=0;
+    PcQuickCheck quick_check={0};
     for(i=1;i<argc;i++){if(!strcmp(argv[i],"--help")||!strcmp(argv[i],"-h")){usage(argv[0]);return 0;}if(!strcmp(argv[i],"--rom")&&i+1<argc)rom_path=argv[++i];else if(!strcmp(argv[i],"--diagnostic"))diagnostic=1;
 #ifdef AVP_LOCAL_MULTIPLAYER
     else if(!strcmp(argv[i],"--mp-walktest-2")||!strcmp(argv[i],"--mp-walktest-3")||!strcmp(argv[i],"--mp-walktest-4")){
@@ -711,9 +869,17 @@ int main(int argc,char**argv)
         mp_walktest=1;mp_combat=1;mp_players=(unsigned)(argv[i][strlen(argv[i])-1]-'0');
     }
 #endif
+else if(!strcmp(argv[i],"--prototype-april")&&i+3<argc){
+    april_root=argv[++i];char *end=NULL;unsigned long l=strtoul(argv[++i],&end,10);
+    if(!end||*end||l<1||l>12){usage(argv[0]);return 2;}april_start=(unsigned)l;
+    const char *species=argv[++i];if(!strcmp(species,"marine"))april_species=PT_HUMAN;
+    else if(!strcmp(species,"alien"))april_species=PT_ALIEN;
+    else if(!strcmp(species,"predator"))april_species=PT_PREDATOR;else{usage(argv[0]);return 2;}
+}
 else if(!strcmp(argv[i],"--map-test")&&i+1<argc)map_test_path=argv[++i];
 else if(!strcmp(argv[i],"--map-test-objects")&&i+1<argc)map_objects_path=argv[++i];
 else if(!strcmp(argv[i],"--map-test-no-enemies"))map_test_no_enemies=1;
+else if(!strcmp(argv[i],"--map-test-retail-session"))map_test_retail_session=1;
 else if(!strcmp(argv[i],"--map-test-level")&&i+1<argc)map_test_level=(unsigned)strtoul(argv[++i],NULL,10);
 else if(!strcmp(argv[i],"--map-test-x")&&i+1<argc)g_test_x=strtod(argv[++i],NULL);
 else if(!strcmp(argv[i],"--map-test-y")&&i+1<argc)g_test_y=strtod(argv[++i],NULL);
@@ -729,7 +895,12 @@ else if(!strcmp(argv[i],"--maze-candidate")&&i+1<argc)maze_pick=(unsigned)strtou
     logmsg("avp_pc M4.4 fidelity closure startup\n");
     debug_immediate=read_debug_immediate_setting();
     logmsg("Debug immediate-in-game setting: %d.\n",debug_immediate);
-    if(diagnostic||map_test_path)debug_immediate=1;
+    if(diagnostic||map_test_path||april_root)debug_immediate=1;
+    if(april_root&&(map_test_path||diagnostic
+#ifdef AVP_LOCAL_MULTIPLAYER
+        ||mp_walktest
+#endif
+        )){logmsg("April campaign cannot be combined with diagnostic, editor or MP launch.\n");return 2;}
     if(map_test_path && (map_test_level<1u||map_test_level>AVP_MM_LEVELS||
        !isfinite(g_test_x)||!isfinite(g_test_y)||!isfinite(g_test_heading))){
         logmsg("Invalid map playtest launch coordinates / level.\n");return 2;
@@ -746,6 +917,13 @@ else if(!strcmp(argv[i],"--maze-candidate")&&i+1<argc)maze_pick=(unsigned)strtou
     if(!rom_path&&!diagnostic){logmsg("No retail ROM supplied; starting diagnostic geometry. Use --rom /path/to/AVP.jag for verified retail data.\n");diagnostic=1;}
     crash_stage=1;make_diag_maze();
     if(rom_ok){size_t files_off=0;unsigned files_records=0;if(avp_resources_find_files_archive(&rom,&files_off,&files_records))logmsg("Discovered FILES.DAT record stream at ROM offset 0x%zx (%u records).\n",files_off,files_records);else logmsg("Could not discover a valid FILES.DAT record stream.\n");maze_count=avp_resources_find_mazes(&rom,mazes,64);logmsg("Detected %u maze-shaped retail file records.\n",maze_count);if(maze_count&&maze_pick<maze_count){u8 *m=mazes[maze_pick].decoded+8;maze_width=mazes[maze_pick].width;maze_height=mazes[maze_pick].height;avp_collision_bind_maze(m,maze_width,maze_height);logical_level=(mazes[maze_pick].file_index>=87u&&mazes[maze_pick].file_index<=101u)?mazes[maze_pick].file_index-86u:1u;logmsg("Using maze candidate %u: file index %u, logical level %u, %ux%u.\n",maze_pick,mazes[maze_pick].file_index,logical_level,maze_width,maze_height);}else{logmsg("Requested maze candidate unavailable; using diagnostic geometry.\n");avp_collision_bind_maze(diag_maze,DIAG_W,DIAG_H);maze_width=DIAG_W;maze_height=DIAG_H;}}else{avp_collision_bind_maze(diag_maze,DIAG_W,DIAG_H);maze_width=DIAG_W;maze_height=DIAG_H;}
+    if(april_root){
+        if(!rom_ok||!april_stage_r875(april_root,april_species,mazes,&maze_count)){
+            logmsg("April campaign rejected: verified retail ROM and all twelve valid prototype maps are required.\n");return 2;
+        }
+        logical_level=april_start;
+        logmsg("April native campaign mounted: 12 levels, %u compatible actor placements, %u unresolved records.\n",april_r875.imported,april_r875.unresolved);
+    }
     if(map_test_path){
         AvpMazeCandidate *retail=find_level_maze(mazes,maze_count,map_test_level);
         if(!rom_ok||!retail || !(g_map_test=malloc(sizeof(*g_map_test)))){
@@ -775,7 +953,15 @@ else if(!strcmp(argv[i],"--maze-candidate")&&i+1<argc)maze_pick=(unsigned)strtou
 #endif
         }
         g_map_test->playtest_no_enemies=map_test_no_enemies;
-        g_map_test->standalone_runtime=1;
+        /* Developer transition fixture: keep authored retail exit tables
+         * only for a byte-identical retail map. Normal Map Maker launches
+         * remain standalone and cannot escape into the campaign. */
+        if(map_test_retail_session && (g_map_test->custom_map || g_map_test->script_modified ||
+           memcmp(g_map_test->cells,retail->decoded+8,(size_t)retail->width*retail->height*8u))){
+            logmsg("Retail-session playtest requires unchanged retail geometry and scripts.\n");return 2;
+        }
+        g_map_test->standalone_runtime=!map_test_retail_session;
+        if(map_test_retail_session)logmsg("Retail-session playtest: authored exit tables retained.\n");
         if(!avp_mm_playtest_bind_amp(g_map_test)){
             logmsg("Playtest rejected: invalid or excessive AMP object placements.\n");return 2;
         }
@@ -789,7 +975,7 @@ else if(!strcmp(argv[i],"--maze-candidate")&&i+1<argc)maze_pick=(unsigned)strtou
     v=avp_pc_video_create(640,456,"Alien vs Predator - Atari Jaguar PC port");
     if(!v){logmsg("Could not open native video window.\n");avp_pc_rom_free(&rom);if(pc_log)fclose(pc_log);return 1;}
     if(rom_ok)avp_pc_video_map_maker_rom_path(v,rom_path);
-    if(rom_ok){
+    if(rom_ok&&!april_r875.active){
         for(unsigned mm_i=0;mm_i<maze_count && mm_i<64u;mm_i++){
             unsigned file=mazes[mm_i].file_index;
             if(file>=87u && file<=101u)
@@ -800,9 +986,12 @@ else if(!strcmp(argv[i],"--maze-candidate")&&i+1<argc)maze_pick=(unsigned)strtou
     quickstate=avp_pc_quickstate_create();
     if(quickstate)logmsg("Session quicksave state range: %zu bytes (F5 save / F9 load).\n",avp_pc_quickstate_core_bytes());
     else logmsg("WARNING: session quicksave state could not be initialized.\n");
+    quick_check=(PcQuickCheck){&quickstate,rom_ok?&rom:NULL,mazes,maze_count<64u?maze_count:64u,map_test_path!=NULL||april_r875.active};
+    avp_pc_runtime_set_quickload_check(pc_quickload_available,&quick_check);
     avp_pc_runtime_set_rom(rom_ok?&rom:NULL);avp_pc_bind_runtime(v);
     {char ee_path[PATH_MAX];
-        if(g_map_test){
+        if(g_map_test||april_r875.active){
+            if(april_r875.active){(void)avp_pc_eeprom_open_for_executable(argv[0],ee_path,sizeof(ee_path));pc_custom_ee_active=1;}
             for(unsigned n=0;n<AVP_EE_SIZE/2u;n++)g_test_eeprom[n]=0xffffu;
             avp_eeprom_bind(map_test_ee_read,map_test_ee_write,NULL);
             Init_EE();
@@ -813,12 +1002,20 @@ else if(!strcmp(argv[i],"--maze-candidate")&&i+1<argc)maze_pick=(unsigned)strtou
             logmsg("Jaguar EEPROM save backing ready: %s\n",ee_path);
         }else logmsg("WARNING: EEPROM backing could not be opened; original save slots will be volatile.\n");
     }
+    if(!april_root&&pc_april_root_r877(april_default_root,sizeof(april_default_root)))april_root=april_default_root;
+    april_available=rom_ok?pc_prototypes_available_r880(april_root):0;
+    avp_pc_video_level_catalog_r877(v,april_available,april_r875.active);
     avp_computer_bind_retail_terminals();
     logmsg("InitJaguar...\n");InitJaguar();logmsg("InitVideo...\n");InitVideo();
     if(rom_ok){
         int nt=avp_pc_video_load_retail_textures(v,&rom);
         const u8 *fa=NULL,*fb=NULL,*fc=NULL;size_t fan=0,fbn=0,fcn=0,fn=0;
         logmsg("Decoded %d retail JagPEG panel textures for PC presentation.\n",nt);
+        if(april_r875.active){
+            int count=avp_pc_video_bind_april_r875(v,april_root,april_r875.materials,april_r875.active);
+            if(!count){logmsg("April artwork mount failed; refusing retail fallback.\n");avp_pc_video_destroy(v);return 2;}
+            logmsg("Mounted %d April textures in shared gameplay renderer.\n",count);
+        }
         if(avp_resources_rom_descriptor(&rom,0x815c1cu,&fa,&fan)&&
            avp_resources_rom_descriptor(&rom,0x815c24u,&fb,&fbn)&&
            avp_resources_rom_descriptor(&rom,0x815c2cu,&fc,&fcn)){
@@ -873,13 +1070,63 @@ avp_hud_set_countdown_callbacks(pc_countdown_cue,pc_alarm);
                 if(pc_log)fclose(pc_log);
                 return 0;
             }
+            if(avp_pc_video_take_quickload(v)){
+                if(pc_quickload_available(&quick_check)){quickload_from_title=1;break;}
+                logmsg("No compatible, safe quicksave found; cold boot continues.\n");
+            }
             avp_pc_video_title_native_boot_field(v);
             boot_deadline_ns=avp_pc_title_next_deadline(boot_deadline_ns,avp_pc_now_ns());
             {u64 current=avp_pc_now_ns();if(current<boot_deadline_ns)
                 avp_pc_sleep_ns(boot_deadline_ns-current);}
         }
-        logmsg("Retail frontend: translated NewTitle/MJP campaign selection.\n");
-        NewTitle();
+        goto title_entry;
+return_to_title_session:
+        if(!rom_ok){quit=1;goto pc_shutdown;}
+        if(april_r875.active){
+            if(!pc_unmount_april_r877(&rom,v,mazes,&maze_count,april_available)){quit=1;goto pc_shutdown;}
+            pc_reset_quick_catalog_r877(&quickstate,&quick_check,maze_count,0);
+        }
+#ifdef AVP_LOCAL_MULTIPLAYER
+        if(mp_custom_resource_level){
+            pc_custom_map_session_finish();mp_custom_resource_level=0u;pc_custom_eeprom_leave();
+        }
+        mp_walktest=0;mp_from_f2=0;mp_combat=0;
+#endif
+        if(quick_custom){
+            avp_pc_quickstate_destroy(quickstate);quickstate=avp_pc_quickstate_create();quick_custom=0;
+        }
+        ticks=0;last_enhanced_tick=0;last_enhanced_delta=0.0;
+        avp_pc_quick_turn_cancel(&quick_turn);avp_player_host_quick_turn_reset();
+        avp_pc_live_heading_reset(&live_heading);live_last_game_angle=0;
+        pc_clear_for_title(v);
+        if(direct_title_return){avp_pc_title_request_main_menu();direct_title_return=0;}
+        logmsg("Session ended; gameplay and host presentation cleared.\n");
+title_entry:
+        session_from_title=1;
+        if(!quickload_from_title){
+            logmsg("Retail frontend: translated NewTitle/MJP campaign selection.\n");
+            if(avp_pc_runtime_run_interruptible(NewTitle)){
+                if(avp_pc_video_take_restart_title(v)){direct_title_return=1;goto return_to_title_session;}
+                quickload_from_title=avp_pc_video_take_quickload(v);
+            }
+        }
+        if(quickload_from_title){
+            unsigned level=0;s16 species=PT_HUMAN;
+            quickload_from_title=0;
+#ifdef AVP_LOCAL_MULTIPLAYER
+            mp_walktest=0;mp_from_f2=0;mp_combat=0;
+#endif
+            pc_clear_for_title(v);
+            /* A cold disk quickload needs the same runtime/resource bindings
+             * as a normal campaign before relocating native snapshot pointers. */
+            if(!avp_pc_quickstate_valid(quickstate)){
+                if(!avp_pc_quickstate_disk_probe(&rom,mazes,quick_check.count,&level,&species))goto return_to_title_session;
+                player_type=species;savegame=0;InitFile();avp_doors_bind_retail_meta();
+                if(!pc_begin_campaign(&rom,mazes,maze_count,v,&logical_level,1,level))goto return_to_title_session;
+            }
+            if(pc_restore_quick(quickstate,&quick_map,v,&rom,mazes,quick_check.count,&logical_level,&ticks))goto campaign_ready;
+            goto return_to_title_session;
+        }
 #ifdef AVP_LOCAL_MULTIPLAYER
         if(avp_pc_video_take_local_mp_launch(v,&mp_menu_setup)){
             mp_from_f2=1;mp_walktest=1;mp_combat=1;
@@ -895,6 +1142,14 @@ avp_hud_set_countdown_callbacks(pc_countdown_cue,pc_alarm);
 #endif
     }
 #ifdef AVP_LOCAL_MULTIPLAYER
+    if(mp_from_f2 && avp_select_group_r880(mp_menu_setup.dm_level)){
+        unsigned selected=avp_select_native_r877(mp_menu_setup.dm_level);
+        if(!avp_select_available_r880(mp_menu_setup.dm_level,april_available)||!pc_mount_april_r877(&rom,v,april_root,(unsigned)player_type,mazes,&maze_count,avp_select_group_r880(mp_menu_setup.dm_level),april_available)){
+            logmsg("April multiplayer selection rejected: invalid prototype pack.\n");goto return_to_title_session;
+        }
+        mp_menu_setup.prototype_april_r877=(unsigned)april_r875.active;mp_menu_setup.dm_level=selected;april_start=selected;april_species=(unsigned)player_type;
+        pc_reset_quick_catalog_r877(&quickstate,&quick_check,maze_count,1);
+    }
     if(mp_from_f2 && mp_menu_setup.dm_level==AVP_MP_CUSTOM_LEVEL){
         if(!pc_custom_map_session_prepare(v,mazes,maze_count,
             &mp_menu_setup,&mp_custom_resource_level)){
@@ -909,7 +1164,8 @@ avp_hud_set_countdown_callbacks(pc_countdown_cue,pc_alarm);
     if(mp_custom_resource_level)pc_custom_eeprom_enter();
 #endif
     if(rom_ok){
-        avp_doors_bind_retail_meta();
+        if(april_r875.active){avp_doors_bind_level_meta(april_r875.meta,prototype_count_r880());player_type=(s16)april_species;savegame=0;}
+        else avp_doors_bind_retail_meta();
         /* The child Map Maker process owns a PRIVATE offset-only copy of
          * LEVDOOR.S metadata. Retail campaign globals and source tables are
          * never rewritten. Every other level keeps identical retail records. */
@@ -922,12 +1178,12 @@ avp_hud_set_countdown_callbacks(pc_countdown_cue,pc_alarm);
         if(g_map_test && g_map_test->script_modified)
             logmsg("Map playtest: isolated relocated LEVDOOR metadata bound for level %u.\n",g_map_test->level);
         if(!pc_begin_campaign(&rom,mazes,maze_count,v,&logical_level,
-                g_map_test?1:!debug_immediate,
+                (g_map_test||april_r875.active)?1:session_from_title,
 #ifdef AVP_LOCAL_MULTIPLAYER
-                g_map_test?(mp_custom_resource_level?mp_custom_resource_level:map_test_level):
+                april_r875.active?april_start:g_map_test?(mp_custom_resource_level?mp_custom_resource_level:map_test_level):
                 (mp_from_f2 && (mp_menu_setup.game_mode==AVP_MP_DEATHMATCH || mp_menu_setup.level_explicit)?mp_menu_setup.dm_level:0u)
 #else
-                g_map_test?map_test_level:0u
+                april_r875.active?april_start:g_map_test?map_test_level:0u
 #endif
                 )){
             avp_pc_video_destroy(v);avp_pc_rom_free(&rom);if(pc_log)fclose(pc_log);return 1;
@@ -945,10 +1201,15 @@ avp_hud_set_countdown_callbacks(pc_countdown_cue,pc_alarm);
         y_pos=((u32)(maze_height/2u)<<16)|0x8000u;
         (void)choose_safe_spawn(avp_collision_maze_data(),maze_width,maze_height,&x_pos,&y_pos);
     }
+campaign_ready:
+    in_title=0;in_select=0;
     prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;avp_pc_video_snapshot_sim(v,avp_collision_maze_data(),maze_width,maze_height);
     avp_pc_video_automap_observe(v,avp_collision_maze_data(),maze_width,maze_height,x_pos,y_pos,centre_angle,logical_level);
     avp_pc_video_set_render_alpha(v,1.0);
-    crash_stage=4;logmsg("Presenting first frame before simulation...\n");avp_pc_video_render_maze(v,avp_collision_maze_data(),maze_width,maze_height,x_pos,y_pos,centre_angle,rom_ok,logical_level,ticks,simulation_hz);
+    crash_stage=4;logmsg("Presenting first frame before simulation...\n");
+    {const u64 first_frame_start=avp_pc_now_ns();
+    avp_pc_video_render_maze(v,avp_collision_maze_data(),maze_width,maze_height,x_pos,y_pos,centre_angle,rom_ok,logical_level,ticks,simulation_hz);
+    logmsg("[Campaign first-frame timing] %.3f ms, fade=%d.\n",(avp_pc_now_ns()-first_frame_start)/1e6,(int)fade_level);}
     avp_pc_runtime_set_gameplay_vblank(1);
     next_sim=avp_pc_now_ns()+(1000000000ull/simulation_hz);
     next_display=avp_pc_now_ns()+(1000000000ull/60u);
@@ -971,9 +1232,9 @@ multiplayer_dispatch:
             avp_mp_walktest_run(v,logical_level,mp_retail,
                                  rom_ok?mazes:NULL,rom_ok?maze_count:0u,
                                  rom_ok?&rom:NULL,mp_combat,mp_players,
-                                 mp_from_f2?&mp_menu_setup:NULL) : 1;
+                                 mp_from_f2?&mp_menu_setup:NULL,april_r875.active?april_r875.materials:NULL) : 1;
         if(mp_error==AVP_MP_RUN_COMPLETED || mp_error==AVP_MP_RUN_TITLE ||
-           mp_error==AVP_MP_RUN_RESTART || mp_error==AVP_MP_RUN_CUSTOM_MAP){
+           mp_error==AVP_MP_RUN_RESTART || mp_error==AVP_MP_RUN_CUSTOM_MAP || mp_error==AVP_MP_RUN_QUICKLOAD){
             /* The source MP backend has already waited out the original
              * FadeDown before freeing the level/actor snapshots. Only a
              * successful campaign-ending game_over reaches this branch.
@@ -998,22 +1259,13 @@ multiplayer_dispatch:
             launch_flag=mp_error==AVP_MP_RUN_COMPLETED ?
                 avp_mp_walktest_last_campaign_launch():0;
             score=0;savegame=0;new_level=0;
-            if(mp_error==AVP_MP_RUN_COMPLETED)avp_post_game_frontend_multiplayer();
+            if(mp_error==AVP_MP_RUN_COMPLETED&&!april_r875.active)
+                (void)avp_pc_runtime_run_interruptible(avp_post_game_frontend_multiplayer);
             score=0;
             if(mp_error!=AVP_MP_RUN_RESTART && mp_error!=AVP_MP_RUN_CUSTOM_MAP){
-                /* Restore retail settings and actor-placement registrations
-                 * before the original title frontend can run. */
-                if(mp_custom_resource_level){
-                    pc_custom_map_session_finish();mp_custom_resource_level=0u;
-                    pc_custom_eeprom_leave();
-                }
-                /* Multiplayer F12 Return to Title has the same held-accept
-                 * suppression as single-player. Otherwise the last input
-                 * can immediately choose NEW GAME on the title screen. */
-                if(mp_error==AVP_MP_RUN_TITLE)
-                    avp_pc_video_prepare_title_return(v);
-                NewTitle();
-                mp_walktest=0;mp_from_f2=0;
+                quickload_from_title=avp_pc_video_take_quickload(v);
+                direct_title_return=(mp_error==AVP_MP_RUN_TITLE)||avp_pc_video_take_restart_title(v);
+                goto return_to_title_session;
             }
             /* A live F2 Start Game request is already pending. Its setup
              * must be consumed before fresh InitLevels/InitPlayer, without
@@ -1049,6 +1301,17 @@ multiplayer_dispatch:
             if(mp_custom_resource_level){
                 pc_custom_map_session_finish();mp_custom_resource_level=0u;
             }
+            if(mp_from_f2&&avp_select_group_r880(mp_menu_setup.dm_level)){
+                unsigned selected=avp_select_native_r877(mp_menu_setup.dm_level);
+                if(!avp_select_available_r880(mp_menu_setup.dm_level,april_available)||!pc_mount_april_r877(&rom,v,april_root,(unsigned)player_type,mazes,&maze_count,avp_select_group_r880(mp_menu_setup.dm_level),april_available)){
+                    logmsg("April multiplayer restart rejected.\n");goto return_to_title_session;
+                }
+                mp_menu_setup.prototype_april_r877=(unsigned)april_r875.active;mp_menu_setup.dm_level=selected;
+                pc_reset_quick_catalog_r877(&quickstate,&quick_check,maze_count,1);
+            }else if(april_r875.active){
+                if(!pc_unmount_april_r877(&rom,v,mazes,&maze_count,april_available)){quit=1;goto pc_shutdown;}
+                pc_reset_quick_catalog_r877(&quickstate,&quick_check,maze_count,0);
+            }
             if(mp_from_f2 && mp_menu_setup.dm_level==AVP_MP_CUSTOM_LEVEL){
                 if(!pc_custom_map_session_prepare(v,mazes,maze_count,
                     &mp_menu_setup,&mp_custom_resource_level)){
@@ -1060,8 +1323,8 @@ multiplayer_dispatch:
                 pc_custom_eeprom_enter();
                 if(mp_error==AVP_MP_RUN_CUSTOM_MAP)
                     avp_pc_video_local_mp_select_custom(v,mp_menu_setup.custom_map_stem);
-            }else pc_custom_eeprom_leave();
-            avp_doors_bind_retail_meta();
+            }else if(!april_r875.active)pc_custom_eeprom_leave();
+            if(april_r875.active)april_bind_r877();else avp_doors_bind_retail_meta();
             if(g_map_test && !avp_mm_playtest_bind_scripts(g_map_test)){
                 logmsg("Cannot bind custom map scripts after F2 restart.\n");
                 quit=1;goto pc_shutdown;
@@ -1114,9 +1377,13 @@ multiplayer_dispatch:
 #endif
     {u32 last_pad=0xffffffffu;
     while(!quit){u32 pad;u64 now=avp_pc_now_ns();unsigned catchup=0;crash_stage=5;crash_tick=ticks;avp_pc_video_poll(v,&pad,&quit);
+        if(quit)break; /* Never simulate or present after window close. */
         if(avp_pc_video_take_restart_title(v))goto manual_return_to_title;
+#ifdef AVP_LOCAL_MULTIPLAYER
+        if(april_r875.active&&avp_pc_video_take_local_mp_launch(v,&mp_menu_setup))logmsg("Prototype multiplayer not yet bound; current native session retained.\n");
+#endif
         if(avp_pc_video_take_refresh_level(v)){
-            if(pc_debug_refresh_current_level(&rom,mazes,maze_count,v,logical_level)){
+            if(!april_r875.active&&pc_debug_refresh_current_level(&rom,mazes,maze_count,v,logical_level)){
                 logmsg("F12 Debug: refreshed original doors and fresh AMP population for level %u.\n",logical_level);
                 prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
                 next_sim=avp_pc_now_ns()+(1000000000ull/simulation_hz);
@@ -1152,8 +1419,40 @@ multiplayer_dispatch:
          live_last_game_angle=centre_angle;
         }
         {unsigned actions=avp_pc_video_take_actions(v);
+            if(actions&AVP_PC_ACTION_SELECT_LEVEL_R877){
+                unsigned selection=avp_pc_video_selected_level_r877(v),target=avp_select_native_r877(selection);
+                int want_april=avp_select_group_r880(selection);
+                if(!rom_ok||!target||g_map_test||!avp_select_available_r880(selection,april_available)){
+                    logmsg("Level Select: unavailable level or standalone editor session.\n");
+                }else if(want_april==april_r875.active){
+                    if(target!=logical_level){
+                        new_level=(s16)target;new_x=-1;new_y=-1;
+                        if(!enter_retail_level(&rom,mazes,maze_count,target,1,v,&logical_level)){quit=1;goto pc_shutdown;}
+                        avp_pc_quick_turn_cancel(&quick_turn);avp_player_host_quick_turn_reset();
+                        avp_pc_live_heading_reset(&live_heading);prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
+                        avp_pc_video_snapshot_sim(v,avp_collision_maze_data(),maze_width,maze_height);
+                        next_sim=avp_pc_now_ns()+(1000000000ull/simulation_hz);
+                        logmsg("Level Select: native level %u (%s).\n",target,want_april==1?"April":want_april==2?"Alpha":want_april==3?"October":"Retail");
+                        goto campaign_frame_complete;
+                    }
+                }else{
+                    s16 species=player_type;
+                    int ok=want_april?pc_mount_april_r877(&rom,v,april_root,(unsigned)species,mazes,&maze_count,want_april,april_available):
+                        pc_unmount_april_r877(&rom,v,mazes,&maze_count,april_available);
+                    if(!ok){logmsg("Level Select: namespace mount failed.\n");if(!want_april){quit=1;goto pc_shutdown;}}
+                    else{
+                        pc_clear_for_title(v);player_type=species;savegame=0;
+                        pc_reset_quick_catalog_r877(&quickstate,&quick_check,maze_count,want_april);
+                        if(!pc_begin_campaign(&rom,mazes,maze_count,v,&logical_level,1,target)){quit=1;goto pc_shutdown;}
+                        ticks=0;last_enhanced_tick=0;last_enhanced_delta=0.0;
+                        avp_pc_quick_turn_cancel(&quick_turn);avp_player_host_quick_turn_reset();avp_pc_live_heading_reset(&live_heading);
+                        logmsg("Level Select: native namespace switch to %s level %u.\n",want_april==1?"April":want_april==2?"Alpha":want_april==3?"October":"Retail",target);
+                        goto campaign_ready;
+                    }
+                }
+            }
 #ifdef AVP_LOCAL_MULTIPLAYER
-            if(actions & AVP_PC_ACTION_CUSTOM_MAP_START){
+            if(!april_r875.active&&(actions & AVP_PC_ACTION_CUSTOM_MAP_START)){
                 AvpLocalMpSetup requested;char stem[96]={0};
                 unsigned target_resource=0;
                 if(!rom_ok || !avp_pc_video_cheat_custom_map(v,stem,sizeof stem)){
@@ -1196,7 +1495,7 @@ multiplayer_dispatch:
                          centre_angle=(u32)(int64_t)(-g_test_heading*
                               (4294967296.0/6.2831853071795864769));}
                         avp_pc_quickstate_destroy(quickstate);
-                        quickstate=avp_pc_quickstate_create();
+                        quickstate=avp_pc_quickstate_create();quick_custom=0;
                         ticks=0;last_enhanced_tick=0;last_enhanced_delta=0.0;
                         prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
                         avp_pc_live_heading_reset(&live_heading);
@@ -1216,11 +1515,15 @@ multiplayer_dispatch:
             if(actions&AVP_PC_ACTION_KILL_ALL){unsigned killed=avp_amp_dev_kill_enemies(-1);logmsg("Cheat: killed %u enemies in current level.\n",killed);}
             if(actions&AVP_PC_ACTION_CLEAR_ENEMIES){unsigned removed=avp_amp_dev_clear_enemies();logmsg("Cheat: removed %u enemies from current level.\n",removed);}
             if(actions&AVP_PC_ACTION_CLEAR_HAZARDS){unsigned removed=avp_amp_dev_clear_hazards();logmsg("Cheat: removed %u hazards from current level.\n",removed);}
+            if(actions&AVP_PC_ACTION_OPEN_ALL_DOORS)logmsg("Cheat: opened %u doors in current level.\n",avp_doors_dev_open_all());
+            if(actions&AVP_PC_ACTION_SPAWN_ENEMY_R898)logmsg("Cheat: spawn enemy %s.\n",avp_amp_dev_spawn_enemy_r898(avp_pc_video_spawn_enemy_choice_r898(v,0),x_pos,y_pos,centre_angle)?"successful":"refused (blocked or no free slot)");
+            if(actions&AVP_PC_ACTION_ACTIVATE_EGGS)logmsg("Cheat: activated %u eggs in current level.\n",avp_amp_dev_activate_eggs());
             if(actions&AVP_PC_ACTION_RESTORE_HEALTH)avp_dev_cheats_restore_health();
             if(actions&AVP_PC_ACTION_RESTORE_AMMO)avp_dev_cheats_restore_ammo();
             if(actions&AVP_PC_ACTION_GIVE_WEAPONS)avp_dev_cheats_give_weapons();
             if(actions&AVP_PC_ACTION_SECURITY_UP)avp_dev_cheats_adjust_security(1);
             if(actions&AVP_PC_ACTION_SECURITY_DOWN)avp_dev_cheats_adjust_security(-1);
+            if(actions&AVP_PC_ACTION_SECURITY_99)avp_dev_cheats_security_99();
 #ifdef AVP_LOCAL_MULTIPLAYER
             if(mp_custom_resource_level &&
                (actions&(AVP_PC_ACTION_ORIG_LEVEL_NEXT|AVP_PC_ACTION_ORIG_LEVEL_PREVIOUS))){
@@ -1229,8 +1532,9 @@ multiplayer_dispatch:
             }
 #endif
             avp_pc_original_cheat_apply(actions);
-            if(actions&AVP_PC_ACTION_QUICKSAVE){
+            if(!april_r875.active&&(actions&AVP_PC_ACTION_QUICKSAVE)){
                 if(quickstate&&avp_pc_quickstate_save(quickstate,avp_collision_maze_data(),maze_width,maze_height,ticks)){
+                    quick_custom=g_map_test!=NULL;
                     avp_pc_video_automap_save(v,&quick_map);
                     if(!g_map_test && rom_ok && avp_pc_quickstate_disk_save(quickstate,&rom,
                         (unsigned)cur_level,&quick_map,sizeof(quick_map)))
@@ -1239,47 +1543,18 @@ multiplayer_dispatch:
                     else logmsg("Session quicksave captured; durable save not available.\n");
                 }else logmsg("Quicksave failed.\n");
             }
-            if(actions&AVP_PC_ACTION_QUICKLOAD){u64 restored_ticks=0;
-                if(!g_map_test&&quickstate&&!avp_pc_quickstate_valid(quickstate)&&rom_ok){
-                    if(avp_pc_quickstate_disk_load(quickstate,&rom,mazes,
-                        maze_count<64u?maze_count:64u,&quick_map,sizeof(quick_map)))
-                        logmsg("Verified compatible disk quicksave for restore.\n");
-                    else logmsg("No compatible, safe disk quicksave found.\n");
-                }
-                if(quickstate&&avp_pc_quickstate_load(quickstate,&restored_ticks)){
-                    /* As on original hardware, a restored save does not
-                     * re-enter Banana Stops. A saved zero-health actor must
-                     * therefore face the original death check after load. */
-                    avp_pc_video_original_reset(v);
-                    pc_original_god_last=0;
-                    cheat=0;
-                    avp_pc_quick_turn_cancel(&quick_turn);
-                    avp_player_host_quick_turn_reset();
-                    ticks=restored_ticks;
-                    avp_dev_cheats_tracker_restored();
-                    logical_level=(unsigned)(cur_level>0?cur_level:1);
-                    /* Quicksave is a full session snapshot, so restore the host's
-                       level-view dimensions too.  The collision maze pointer itself
-                       lives in the captured core state and still points into the
-                       stable decoded retail-level allocation. */
-                    maze_width=avp_pc_quickstate_width(quickstate);
-                    maze_height=avp_pc_quickstate_height(quickstate);
-                    avp_pc_video_automap_load(v,&quick_map);
-                    avp_doors_bind_maze((u8*)avp_collision_maze_data(),maze_width,maze_height);
-                    if(rom_ok){AvpDoorPanelIds ids;(void)avp_resources_bind_retail_panel_info(&rom,logical_level,&ids);}
-                    /* Runtime callbacks contain host pointers; rebind them after the CPU snapshot. */
-                    avp_pc_bind_runtime(v);avp_pc_runtime_set_gameplay_vblank(1);
-                    avp_pc_pad_set(0xffffffffu);readpad();
-                    avp_pc_audio_stop_all();
-                    /* The user setting is not part of the quicksave's game state. */
-                    avp_pc_video_audio_apply_settings(v);
-                    if(current_music)avp_pc_audio_start_music(current_music);
-                    avp_pc_audio_start_ambient(logical_level);
-                    prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;avp_pc_video_reset_presentation(v);avp_pc_video_snapshot_sim(v,avp_collision_maze_data(),maze_width,maze_height);
+            if(!april_r875.active&&(actions&AVP_PC_ACTION_QUICKLOAD)){
+                if(pc_restore_quick(quickstate,&quick_map,v,rom_ok?&rom:NULL,mazes,quick_check.count,&logical_level,&ticks)){
+                    avp_pc_quick_turn_cancel(&quick_turn);avp_player_host_quick_turn_reset();
+                    avp_pc_live_heading_reset(&live_heading);live_last_game_angle=centre_angle;
+                    last_enhanced_tick=0;last_enhanced_delta=0.0;
+                    prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
+                    last_pad=UINT32_MAX;
                     next_sim=avp_pc_now_ns()+(1000000000ull/simulation_hz);
                     next_display=avp_pc_now_ns()+(1000000000ull/60u);
-                    logmsg("Quickload restored game CPU/maze state: level %d, tick %llu.\n",(int)cur_level,(unsigned long long)ticks);
-                }else logmsg("No valid session quicksave to load.\n");
+                    next_render=avp_pc_now_ns();
+                    continue;
+                }
             }
         }
         /* On Jaguar MazeList executes in the display interrupt, independently
@@ -1294,6 +1569,7 @@ multiplayer_dispatch:
         }
         avp_dev_cheats_set_health_mode(avp_pc_video_new_health_mode(v,0u));
         avp_dev_cheats_set_infinite_ammo(avp_pc_video_infinite_ammo(v));
+        avp_mazescrn_set_rapid_fire(avp_pc_video_rapid_fire(v,0u));
         avp_dev_cheats_set_tracker(avp_pc_video_tracker_cheat(v));
         avp_amp_set_enemies_frozen(avp_pc_video_freeze_enemies(v));
         avp_amp_set_attacks_disabled(avp_pc_video_attacks_disabled(v));
@@ -1314,6 +1590,7 @@ multiplayer_dispatch:
         avp_amp_set_persistent_enemy_health(avp_pc_video_persistent_enemy_health(v));
         avp_amp_set_persistent_hazard_health(avp_pc_video_persistent_hazard_health(v));
         avp_amp_set_generator_blast_radius(avp_pc_video_generator_blast_radius(v));
+        avp_amp_set_queen_kill_score(avp_pc_video_queen_kill_score(v));
         avp_amp_set_crawl_death_interrupt(avp_pc_video_crawl_death_interrupt(v));
         avp_amp_set_enemy_number_multiplier(avp_pc_video_enemy_number_multiplier(v));
         avp_amp_set_vent_facehuggers(avp_pc_video_vent_facehuggers(v));
@@ -1329,8 +1606,8 @@ multiplayer_dispatch:
         {int hd=avp_pc_video_take_hz_delta(v);if(hd){int nh=(int)simulation_hz+hd;if(nh<1)nh=1;if(nh>60)nh=60;simulation_hz=(unsigned)nh;next_sim=now+(1000000000ull/simulation_hz);logmsg("Simulation rate -> %u Hz.\n",simulation_hz);}}
         {int sd=avp_pc_video_take_stage_delta(v);if(sd&&rom_ok){avp_pc_quick_turn_cancel(&quick_turn);avp_player_host_quick_turn_reset();
             int nl=(int)logical_level+sd;
-            if(nl<1)nl=15;
-            if(nl>15)nl=1;
+            if(nl<1)nl=(int)prototype_count_r880();
+            if(nl>((int)prototype_count_r880()))nl=1;
             AvpMazeCandidate *lm=find_level_maze(mazes,maze_count<64u?maze_count:64u,(unsigned)nl);
             if(lm){
                 /* The old developer-only shortcut skipped LEVELS.S's
@@ -1338,9 +1615,10 @@ multiplayer_dispatch:
                  * stale airlock and door state into the target maze. */
                 new_level=(s16)nl;new_x=-1;
                 if(enter_retail_level(&rom,mazes,maze_count,(unsigned)nl,1,v,&logical_level)){
+                    if(!april_r875.active){
                     x_pos=((u32)(maze_width/2u)<<16)|0x8000u;
                     y_pos=((u32)(maze_height/2u)<<16)|0x8000u;
-                    (void)choose_safe_spawn(avp_collision_maze_data(),maze_width,maze_height,&x_pos,&y_pos);
+                    (void)choose_safe_spawn(avp_collision_maze_data(),maze_width,maze_height,&x_pos,&y_pos);}
                     KillBastards();InitMove();Ambient();
                     prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
                     avp_pc_video_reset_presentation(v);
@@ -1348,7 +1626,7 @@ multiplayer_dispatch:
                 }
             }else logmsg("Stage %d map unavailable.\n",nl);
         }}
-        {int sr=avp_pc_video_take_species_request(v);s16 want=sr==1?PT_ALIEN:(sr==2?PT_PREDATOR:PT_HUMAN);if(sr>=0&&want!=player_type){avp_pc_quick_turn_cancel(&quick_turn);avp_player_host_quick_turn_reset();save_level();player_type=want;InitPlayer();Init1stOvers();
+        {int sr=avp_pc_video_take_species_request(v);s16 want=sr==1?PT_ALIEN:(sr==2?PT_PREDATOR:PT_HUMAN);if(!april_r875.active&&sr>=0&&want!=player_type){avp_pc_quick_turn_cancel(&quick_turn);avp_player_host_quick_turn_reset();save_level();player_type=want;InitPlayer();Init1stOvers();
             avp_pc_marine_start_shotgun_apply(
                 avp_pc_video_marine_start_shotgun(v),0,player_type,
                 &cur_weps,&new_wepno,ammo_info);
@@ -1391,7 +1669,8 @@ multiplayer_dispatch:
                 float forward=0.0f,strafe=0.0f;
                 avp_pc_video_analog_motion(v,&forward,&strafe);
                 avp_player_host_analog_motion(avp_pc_video_analog_enabled(v),forward,strafe);
-                avp_player_host_double_movement(avp_pc_video_double_movement(v,0u));
+                presentation_speed_step=avp_pc_video_double_movement(v,0u);
+                avp_player_host_double_movement(presentation_speed_step);
                 avp_player_host_keyboard_strafe_during_turn(
                     avp_pc_video_keyboard_strafe_during_turn(v));
                 /* Evaluate mouse movement before its dedicated sensitivity: C
@@ -1438,7 +1717,7 @@ multiplayer_dispatch:
 #ifdef AVP_LOCAL_MULTIPLAYER
             /* The 2x cheat can traverse more distance in one native tick.
              * Reuse the DM collision sweep only for this movement tick. */
-            avp_pc_runtime_set_mp_fast_sweep_guard(avp_pc_video_double_movement(v,0u));
+            avp_pc_runtime_set_mp_fast_sweep_guard(presentation_speed_step);
 #endif
             if(avp_pc_video_full_cpu_systems(v)){
                 /* CPU-side equivalent of the active NextFrame update domain.
@@ -1512,7 +1791,12 @@ multiplayer_dispatch:
                 UpdtHUD();
                 if(msg_status==AVP_HUDMSG_STOP)
                     avp_pc_video_hud_message_clear(v);
-                {int pause_edge=((joy_edge&(1u<<PAUSE))==0u);DoPause();if(pause_edge){
+                {int pause_edge=((joy_edge&(1u<<PAUSE))==0u);
+                 if(avp_pc_runtime_run_interruptible(DoPause)){
+                    pause_off();
+                    goto campaign_frame_complete;
+                 }
+                 if(pause_edge){
                     prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
                     avp_pc_video_reset_presentation(v);
                     next_sim=avp_pc_now_ns()+(1000000000ull/simulation_hz);
@@ -1523,6 +1807,7 @@ multiplayer_dispatch:
                  * enemy/HUD bookkeeping. No extra simulation tick is run. */
                 if(comp_panel){
                     enter_retail_computer(v);
+                    if(avp_pc_video_session_actions(v))goto campaign_frame_complete;
                     prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
                     avp_pc_video_reset_presentation(v);
                     next_sim=avp_pc_now_ns()+(1000000000ull/simulation_hz);
@@ -1553,6 +1838,12 @@ multiplayer_dispatch:
             live_last_game_angle=centre_angle;
             if(new_level>0&&(new_level!=cur_level||use_cocoon)&&rom_ok){
                 unsigned nl=(unsigned)new_level;
+                if(april_r875.active&&nl>prototype_count_r880())nl=1u;
+                if(april_r875.active){
+                    new_level=(s16)nl;
+                    /* Native SetStart (ROM 0x8714) changes only integer words. */
+                    if(new_x>=0){new_x=(s32)(((u32)new_x&0xffff0000u)|(x_pos&0xffffu));new_y=(s32)(((u32)new_y&0xffff0000u)|(y_pos&0xffffu));}
+                }
                 const int duct_crossing=(nl>=AVP_FIRST_DUCT&&nl<=AVP_LAST_DUCT)||
                     (cur_level>=AVP_FIRST_DUCT&&cur_level<=AVP_LAST_DUCT);
                 if(enter_retail_level(&rom,mazes,maze_count,nl,1,v,&logical_level)){
@@ -1577,19 +1868,12 @@ multiplayer_dispatch:
             crash_stage=8;next_sim+=(1000000000ull/simulation_hz);++ticks;++catchup;if(ticks==1)logmsg("First simulation tick complete.\n");if(ticks<=10 || (ticks%600u)==0u)logmsg("tick %llu x=%08x y=%08x pad=%08x\n",(unsigned long long)ticks,x_pos,y_pos,(unsigned)pad);}
         goto campaign_frame_complete;
 manual_return_to_title:
+        direct_title_return=1;
         logmsg("Manual Restart Game: return to Jaguar title.\n");
-        /* Host-only F12 action. Skip death/victory/High Scores and release
-         * gameplay voices, then enter MAIN.S NewTitle like a clean start. */
-        avp_pc_quick_turn_cancel(&quick_turn);
-        avp_player_host_quick_turn_reset();
-        avp_pc_runtime_set_gameplay_vblank(0);
-        KillAlar();KillAll();KillAmbi();
-        player_dead=0;game_over=0;launch_flag=0;savegame=0;
-        score=0;new_level=0;end_count=0;
-        /* Suppress only the initiating F12 accept until released on title. */
-        avp_pc_video_prepare_title_return(v);
-        goto restart_title_from_game;
+        quickload_from_title=0;
+        goto return_to_title_session;
 campaign_completed:
+        if(april_r875.active){direct_title_return=1;goto return_to_title_session;}
         avp_pc_quick_turn_cancel(&quick_turn);
         avp_player_host_quick_turn_reset();
         /* PlayAvP has returned: hand death or victory to MAIN.S's authored
@@ -1613,32 +1897,10 @@ campaign_completed:
         KillAlar();
         KillAll();
         KillAmbi();
-        avp_post_game_frontend();
-restart_title_from_game:
-#ifdef AVP_LOCAL_MULTIPLAYER
-        if(mp_custom_resource_level){
-            pc_custom_map_session_finish();mp_custom_resource_level=0u;
-            pc_custom_eeprom_leave();
-        }
-#endif
-        NewTitle();
-        if(!pc_begin_campaign(&rom,mazes,maze_count,v,&logical_level,1,0u)){
-            logmsg("Next campaign cannot start: missing level resources.\n");
-            quit=1;
-        }
-        /* Never load a previous campaign's in-memory quickstate as if it
-         * belonged to the newly selected game. */
-        avp_pc_quickstate_destroy(quickstate);
-        quickstate=avp_pc_quickstate_create();
-        ticks=0;
-        avp_pc_video_reset_presentation(v);
-        prev_x=x_pos;prev_y=y_pos;prev_angle=centre_angle;
-        avp_pc_video_snapshot_sim(v,avp_collision_maze_data(),maze_width,maze_height);
-        avp_pc_runtime_set_gameplay_vblank(1);
-        next_sim=avp_pc_now_ns()+(1000000000ull/simulation_hz);
-        next_display=avp_pc_now_ns()+(1000000000ull/60u);
-        next_render=avp_pc_now_ns();
-        continue;
+        (void)avp_pc_runtime_run_interruptible(avp_post_game_frontend);
+        quickload_from_title=avp_pc_video_take_quickload(v);
+        direct_title_return=avp_pc_video_take_restart_title(v);
+        goto return_to_title_session;
 campaign_frame_complete:
         /* If the process was suspended for a long time, resynchronise without
            trying to replay an unbounded backlog. */
@@ -1651,10 +1913,8 @@ campaign_frame_complete:
          * unconditional redraw loop repeatedly rasterized the full 1440p
          * world at the X11 event-polling rate, wasting many framebuffers. */
         if(now>=next_render){
-            /* Preserve the original 60-Hz host frame-grid phase when late.
-             * Neither next_sim nor the Jaguar update cadence is affected. */
-            next_render=avp_presentation_next_display_deadline(next_render,now,
-                               avp_presentation_host_frame_period(avp_pc_video_presentation_hz(v)));
+            const u64 render_start=now;
+            const u64 render_period=avp_presentation_host_frame_period(avp_pc_video_presentation_hz(v));
             crash_stage=9;{u32 rx=x_pos,ry=y_pos,ra=centre_angle;double alpha=1.0;
              const int smooth=avp_pc_video_smooth_presentation(v);
              if(ticks>0&&(smooth||quick_turn.active)){
@@ -1665,9 +1925,8 @@ campaign_frame_complete:
                 if(alpha<0.0)alpha=0.0;
                 if(alpha>1.0)alpha=1.0;
                 if(smooth){
-                    if((avp_pc_video_enhanced_analog_enabled(v)
-                        ? avp_presentation_interpolate_pose_continuous(&pp,&cp,alpha,&rp)
-                        : avp_presentation_interpolate_pose(&pp,&cp,alpha,&rp))){
+                    if(avp_presentation_interpolate_player_pose(&pp,&cp,alpha,&rp,
+                          avp_pc_video_enhanced_analog_enabled(v),presentation_speed_step)){
                         rx=rp.x;ry=rp.y;ra=rp.angle;
                     }else{rx=x_pos;ry=y_pos;ra=centre_angle;}
                 }
@@ -1694,7 +1953,10 @@ campaign_frame_complete:
                     ra=avp_pc_live_heading_word(&live_heading);
                 if(quick_turn.active)
                     ra=avp_pc_quick_turn_angle(&quick_turn,render_now);
-            }avp_pc_video_set_render_alpha(v,alpha);avp_pc_video_render_maze(v,avp_collision_maze_data(),maze_width,maze_height,rx,ry,ra,rom_ok,logical_level,ticks,simulation_hz);}        }
+            }avp_pc_video_set_render_alpha(v,alpha);avp_pc_video_render_maze(v,avp_collision_maze_data(),maze_width,maze_height,rx,ry,ra,rom_ok,logical_level,ticks,simulation_hz);}
+            next_render=avp_presentation_render_complete_r596(next_render,render_start,
+                                                               avp_pc_now_ns(),render_period);
+        }
         /* The legacy unconditional 2-ms polling sleep could cross a nearer
          * 60-Hz rendering/VBL deadline.  Sleep no longer than the closest
          * pending event; keep the same 2-ms event-poll upper bound. */
@@ -1705,11 +1967,15 @@ campaign_frame_complete:
          if(budget)avp_pc_sleep_ns(budget);
         }
     }}
-#ifdef AVP_LOCAL_MULTIPLAYER
 pc_shutdown:
-#endif
 #ifdef AVP_LOCAL_MULTIPLAYER
     if(mp_custom_resource_level){pc_custom_map_session_finish();pc_custom_eeprom_leave();}
 #endif
-    logmsg("Shutting down normally at tick %llu.\n",(unsigned long long)ticks);avp_pc_runtime_set_gameplay_vblank(0);avp_pc_audio_shutdown();avp_pc_eeprom_close();avp_pc_quickstate_destroy(quickstate);avp_pc_video_destroy(v);avp_resources_free_mazes(mazes,maze_count<64?maze_count:64);avp_pc_rom_free(&rom);avp_runtime_reset_ops();if(pc_log)fclose(pc_log);return 0;
+    logmsg("Shutting down normally at tick %llu.\n",(unsigned long long)ticks);
+    avp_pc_runtime_set_gameplay_vblank(0);
+    crash_stage=90;logmsg("[Shutdown] stopping audio worker.\n");avp_pc_audio_shutdown();
+    crash_stage=91;logmsg("[Shutdown] closing EEPROM and quickstate.\n");avp_pc_eeprom_close();avp_pc_quickstate_destroy(quickstate);
+    crash_stage=92;logmsg("[Shutdown] releasing video.\n");avp_pc_video_destroy(v);
+    crash_stage=93;logmsg("[Shutdown] releasing maps and ROM.\n");avp_resources_free_mazes(mazes,maze_count<64?maze_count:64);free(april_r875.raw);avp_pc_rom_free(&rom);avp_runtime_reset_ops();
+    logmsg("[Shutdown] complete.\n");if(pc_log){fclose(pc_log);pc_log=NULL;}return 0;
 }

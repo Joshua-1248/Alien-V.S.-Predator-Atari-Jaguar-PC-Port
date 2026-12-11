@@ -9,8 +9,7 @@ AvpHybridFrameBlock avp_hybrid_frame_gate(const AvpHybridFrameConditions *c)
     if(c->computer)return AVP_HYBRID_FRAME_COMPUTER;
     if(c->debug_overlay)return AVP_HYBRID_FRAME_DEBUG_OVERLAY;
     if(c->vr_preview)return AVP_HYBRID_FRAME_VR_PREVIEW;
-    /* Host crosshair is composited above Vulkan via a shaped X11 child. */
-    if(c->vignette)return AVP_HYBRID_FRAME_VIGNETTE;
+    if(c->vignette&&!c->gpu_vignette)return AVP_HYBRID_FRAME_VIGNETTE;
     if(!c->viewport_width||!c->viewport_height||!c->window_width||
        !c->window_height||c->viewport_width>c->window_width||
        c->viewport_height>c->window_height)

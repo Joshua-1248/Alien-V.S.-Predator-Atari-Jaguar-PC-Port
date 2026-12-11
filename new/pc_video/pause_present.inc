@@ -7,6 +7,9 @@ static void avp_new_pause_event(AvpPcVideo *v,unsigned event,u32 a,u32 b,u32 c)
     if(event==0x5053564fu){ /* SaveOvers */
         p->hires=v->presenting_world_hires && v->world_fb.pixels;
         target=p->hires?&v->world_fb:&v->fb;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+        if(v->gl_last_modal_valid_r835)avp_pc_gl_modal_source_r835(v,target,0);
+#endif
         p->width=target->width;p->height=target->height;p->brightness=hud_bright;
     }else if(p->hires && v->world_fb.pixels){
         target=&v->world_fb;
@@ -14,6 +17,9 @@ static void avp_new_pause_event(AvpPcVideo *v,unsigned event,u32 a,u32 b,u32 c)
     avp_jaguar_pause_op_event(&v->gpu.pause_op,event,a,b,c,target->pixels,target->width,target->height);
     if(event==0x5052564fu||event==0x534d4c30u||event==0x524d4c30u){
         p->hires=0;p->valid=0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+        v->gl_last_modal_valid_r835=0;
+#endif
     }
 }
 void avp_pc_video_present_pause(AvpPcVideo *v)
@@ -47,6 +53,12 @@ void avp_pc_video_present_pause(AvpPcVideo *v)
     }
     v->presenting_world_hires=target==&v->world_fb;
     avp_jaguar_pause_op_prepare_frame(op,target->pixels,target->width,target->height);
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(avp_pc_gl_modal_rgb_r835(v,target->pixels,target->width,target->height)){
+        if(!v->gl_modal_pauses_r835++)diag_video_printf_r840("[OpenGL modal R835] pause surface scaled on GPU.\n");
+        return;
+    }
+#endif
     present_framebuffer(v,0,1);
     XFlush(v->dpy);
 }

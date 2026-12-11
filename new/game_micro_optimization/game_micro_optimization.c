@@ -88,9 +88,15 @@ int __wrap_LineOfSight(const AvpXY *from,const AvpXY *to)
 }
 
 #include "safe_pos_corner.inc"
+#include "safe_pos_enemy_r519.inc"
 u8 __wrap_SafePos(u8 height,s32 xpos,s32 ypos,u16 width)
 {
     if (enabled) {
+        if(width==46u && micro_width==64u && micro_height==64u && micro_maze){
+            const unsigned x=(u32)xpos>>16,y=(u32)ypos>>16;
+            if(x-1u<62u && y-1u<62u)
+                return safe_pos_enemy46(micro_maze,x,y,(u16)xpos,(u16)ypos,height);
+        }
         /* Original COLLIDE.S: all tests check only wall proximity. If both
          * 16.16 fractions lie between the exact original near/far limits,
          * no wall test runs and the result is always AVP_COLL_SAFE.

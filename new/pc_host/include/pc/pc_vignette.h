@@ -21,4 +21,20 @@ void avp_pc_vignette_apply(AvpPcVignetteMask *cache,
     uint32_t *pixels,unsigned pitch,unsigned frame_width,unsigned frame_height,
     unsigned x,unsigned y,unsigned width,unsigned height,unsigned strength);
 
+/* PC-only opt-in path; unsupported targets retain the original scalar loop. */
+void avp_pc_vignette_apply_micro(AvpPcVignetteMask *cache,
+    uint32_t *pixels,unsigned pitch,unsigned frame_width,unsigned frame_height,
+    unsigned x,unsigned y,unsigned width,unsigned height,unsigned strength,int enabled);
+
+/* Synchronous caller-owned row dispatch: returns only after all rows finish. */
+typedef void (*AvpVignetteRowsFn)(void *,unsigned,unsigned);
+typedef void (*AvpVignetteDispatchFn)(AvpVignetteRowsFn,void *,unsigned,unsigned);
+void avp_pc_vignette_apply_dispatch_r615(AvpPcVignetteMask *cache,
+    uint32_t *pixels,unsigned pitch,unsigned frame_width,unsigned frame_height,
+    unsigned x,unsigned y,unsigned width,unsigned height,unsigned strength,
+    AvpVignetteDispatchFn dispatch);
+#if defined(__linux__) && defined(__SSE2__) && defined(__x86_64__)
+void avp_vignette_dispatch_r615(AvpVignetteRowsFn fn,void *context,unsigned rows,unsigned pixels);
+#endif
+
 #endif

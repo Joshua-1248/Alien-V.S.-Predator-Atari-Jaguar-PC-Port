@@ -1,7 +1,7 @@
 {
   "path": "src/game/amp.c",
   "base_sha256": "3c1787ceef98493fc78f72e6a2147700928ae1a609bb43105fb27377417c7bbf",
-  "output_sha256": "6d8a871a0e8e4319d5404a2ca01017e006cb3a70aa141cf958bf38dfb554cf3e",
+  "output_sha256": "b253276afdc3beec3c2d61eac9bc8a8a5e995267b2ac237f1444fbfa328565eb",
   "edits": [
     {
       "start": 10,
@@ -554,6 +554,16 @@
       "replacement": "        if(a->creature==AC_FACEHUG && !host_facehug_attach_disabled){a->animseq=AS_FIGHT1;a->animframe=0;amp_sfx(AVP_FX_FACEH);amp_closehug(a);return;}\n"
     },
     {
+      "start": 1039,
+      "end": 1039,
+      "replacement": "/* Scoped by the opt-in Queen death enhancement only. */\nstatic int host_queen_score_half;\n"
+    },
+    {
+      "start": 1055,
+      "end": 1055,
+      "replacement": "    if(host_queen_score_half && creature==AC_AQUEEN)add >>= 1;\n"
+    },
+    {
       "start": 1060,
       "end": 1062,
       "replacement": "            /* Original AMP_INVHIT records a cloaked hit and persists until\n             * this AMP is scored; querying current invisflag would be wrong\n             * for projectiles that kill after the player decloaks.\n             * Apply the opt-ins in Predator campaign only (SP or co-op),\n             * never in Deathmatch scoring. */\n            if((mp_campaign_type<0 || host_predator_honor_mp_coop) &&\n               host_predator_cloak_half_honor){\n                /* R177: half of the equivalent UNcloaked kill award. A\n                 * ranged kill already gets half retail honor, so cloaked\n                 * ranged kills with this option receive one quarter. */\n                if(!(flags&(1u<<AMP_CLOSEHIT)))add >>= 1;\n                add >>= 1;\n            }else if((mp_campaign_type<0 || host_predator_honor_mp_coop) &&\n                     host_predator_cloak_no_honor_loss){\n                /* R177: neither subtract nor add honor. No threshold change. */\n                return;\n            }else{\n                /* Original Jaguar cloaked-kill penalty, untouched. */\n                add=-add;\n                if(!(flags&(1u<<AMP_CLOSEHIT)))add=(s32)((u32)add<<1);\n            }\n"
@@ -572,6 +582,11 @@
       "start": 1098,
       "end": 1098,
       "replacement": "    /* Original AMP.S start_hug Alien branch clears the mode only. It does\n     * not call amp_release or clear the collision grid. Releasing here used\n     * to recycle this slot and shift subsequent actor allocation order. */\n"
+    },
+    {
+      "start": 1108,
+      "end": 1108,
+      "replacement": "    if(mp_explosion_spawn)mp_explosion_spawn(mp_projectile_user,a,e);\n"
     },
     {
       "start": 1176,
@@ -666,7 +681,7 @@
     {
       "start": 1377,
       "end": 1379,
-      "replacement": "static void egg_open_mode(AvpAmp *a){const AvpRuntimeOps*o=avp_runtime_ops();if(o->play_sfx)o->play_sfx(o->user,AVP_FX_EGGX1);a->mode=egg_open2_mode;egg_open2_mode(a);}\nstatic void fire_hug_mode(AvpAmp *a){AvpAmp*h;if(!bound_templates||4u>=bound_template_count){set_static(a);return;}amp_sfx(AVP_FX_FACEH);h=amp_req();*h=(AvpAmp){0};h->xpos=a->xpos;h->ypos=a->ypos;{AvpAmpPlacement p={amp_word_signed((u16)((u32)a->xpos>>8)),\n                            amp_word_signed((u16)((u32)a->ypos>>8)),4};apply_template(h,&p);h->xpos=a->xpos;h->ypos=a->ypos;}h->yoffset=-30;h->mode=amp_fallhug;a->mode=amp_used_egg;}\n"
+      "replacement": "static void egg_open_mode(AvpAmp *a){const AvpRuntimeOps*o=avp_runtime_ops();if(o->play_sfx)o->play_sfx(o->user,AVP_FX_EGGX1);a->mode=egg_open2_mode;egg_open2_mode(a);}\nstatic void fire_hug_mode(AvpAmp *a){AvpAmp*h;if(!bound_templates||4u>=bound_template_count){set_static(a);return;}if(!free_count && (a->flags&(1u<<AMP_EGGOPEN)))return; /* PC mass-hatch safety: wait for a free slot. */ amp_sfx(AVP_FX_FACEH);h=amp_req();*h=(AvpAmp){0};h->xpos=a->xpos;h->ypos=a->ypos;{AvpAmpPlacement p={amp_word_signed((u16)((u32)a->xpos>>8)),\n                            amp_word_signed((u16)((u32)a->ypos>>8)),4};apply_template(h,&p);h->xpos=a->xpos;h->ypos=a->ypos;}h->yoffset=-30;h->mode=amp_fallhug;a->mode=amp_used_egg;}\n"
     },
     {
       "start": 1411,
@@ -689,9 +704,14 @@
       "replacement": "static void queen_delay_mode(AvpAmp *a)\n{\n    a->timer=amp_projectile_add(a->timer,-1);\n    if(a->timer==0)lockxxx(a);\n}\n"
     },
     {
+      "start": 1489,
+      "end": 1489,
+      "replacement": "#include \"../../new/gameplay_enhancements/queen_score.inc\"\n"
+    },
+    {
       "start": 1498,
       "end": 1499,
-      "replacement": "    /* Queen death advances the selected CAMPAIGN's authored ending path,\n     * not the species of the last player targeted by its enemy AI. This\n     * extra override is unset in the original single-player game. */\n    if(avp_amp_mp_queen_predator_ending(player_type)){\n"
+      "replacement": "    host_queen_death_score(a);\n    /* Queen death advances the selected CAMPAIGN's authored ending path,\n     * not the species of the last player targeted by its enemy AI. This\n     * extra override is unset in the original single-player game. */\n    if(avp_amp_mp_queen_predator_ending(player_type)){\n"
     },
     {
       "start": 1508,

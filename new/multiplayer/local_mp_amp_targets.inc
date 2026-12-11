@@ -2,6 +2,33 @@
  * multiplayer library.  The normal UpdateAMPs entry is unchanged.  Keeping
  * the callback implementation outside amp.c avoids cross-archive link order
  * dependencies and preserves single-player when multiplayer is disabled. */
+/* These are the exact native death modes whose final invocation only
+ * calculates score, clears the grid and changes the AMP to static/acid.
+ * Earlier animation frames, initial death pain and all AI remain scoped
+ * to the normal target. */
+int avp_mp_amp_native_barrel_score_due(const AvpAmp *a)
+{
+    return a->energy<=0 && (a->mode==amp_drum_start_mode || a->mode==amp_drum_live_mode);
+}
+int avp_mp_amp_native_egg_score_due(const AvpAmp *a)
+{
+    if(a->creature!=AC_EGG || a->energy>0)return 0;
+    /* eggwait only destroys on its non-opening branch. wait_hug can
+     * instead release a facehugger when EGGOPEN is set. Do not consume
+     * credit on those earlier/alternate native frames. */
+    if(a->mode==eggwait)return avp_prototype_actor_group_r884()==1||a->energy>=a->ldir;
+    if(a->mode==wait_hug_mode)return !(a->flags&(1u<<AMP_EGGOPEN));
+    return a->mode==egg_open_mode || a->mode==egg_open2_mode || a->mode==amp_used_egg;
+}
+int avp_mp_amp_native_death_score_due(const AvpAmp *a)
+{
+    if(avp_mp_amp_native_barrel_score_due(a) || avp_mp_amp_native_egg_score_due(a))return 1;
+    if(a->mode!=amp_alien_dead && a->mode!=amp_pred_dead)return 0;
+    if(a->mode==amp_pred_dead && april_death_active_r893(a))return april_death_score_due_r893(a);
+    if(a->mode==amp_pred_dead && !(a->flags&(1u<<AMP_ALTFRAME)))return 0;
+    const s16 *frames=(const s16*)a->aux_ptr;
+    return !frames || frames[(unsigned)a->timer]<0;
+}
 int avp_mp_amp_native_update_scoped(void *ctx,
             int (*enter)(void *, const AvpAmp *, unsigned),
             int (*leave)(void *),
@@ -53,9 +80,11 @@ int avp_mp_amp_native_update_scoped(void *ctx,
         if(target_state==2)continue;
         if(target_state!=1){ok=0;break;}
         /* These two instructions are the original AMP.S per-actor body. */
-        if(entime!=0)a->oldenergy=a->energy;
+        const int april=avp_prototype_actor_group_r884()==1 && a->creature<=AC_ACRAWL && !(a->flags&(1u<<AMP_PLAYER));
+        if(!april && entime!=0)a->oldenergy=a->energy;
         AvpAmpModeFn fn=a->mode;
         fn(a);
+        if(april)a->oldenergy=a->energy;
         if(!leave(ctx)){ok=0;break;}
     }
     amp_update_active=0;

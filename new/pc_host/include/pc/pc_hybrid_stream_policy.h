@@ -20,6 +20,11 @@ int avp_hybrid_stream_capacity(size_t required, size_t current,
 int avp_hybrid_stream_foreground_size(uint32_t width,uint32_t height,
     size_t *bytes);
 
+/* Equal nonzero identity is valid only for the same immutable tape, after
+ * the caller has proven exact scene/art equality. Never derive it from a pointer. */
+int avp_hybrid_stream_geometry_identity(uint64_t resident,uint64_t incoming,
+    size_t resident_bytes,size_t incoming_bytes);
+
 /* R367: exact foreground-content reuse decision. The GPU image may be
  * reused only after a completed, shader-readable upload. Compare every
  * source byte, never a hash or the address of the caller's pixel buffer.

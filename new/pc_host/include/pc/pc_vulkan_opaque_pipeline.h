@@ -3,6 +3,7 @@
 /* R327 experimental GPU opaque-sampling graphics pipeline; not game renderer. */
 #include "pc/pc_vulkan_descriptors.h"
 #include "pc_scanlines.h"
+#include "pc_hybrid_postfx_r779.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,6 +26,7 @@ typedef struct AvpVkHybridPush {
     uint32_t source_width,source_height;
     uint32_t region_x,region_y,region_width,region_height;
     AvpPcScanlines scanlines;
+    AvpHybridPostFx effects;
 } AvpVkHybridPush;
 
 

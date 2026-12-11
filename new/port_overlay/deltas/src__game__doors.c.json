@@ -1,7 +1,7 @@
 {
   "path": "src/game/doors.c",
   "base_sha256": "832029be1025d63f30d091fffcb9db4b92cda51fa66534886c9a332a31e30bbb",
-  "output_sha256": "3e547160bf2ad4e7e456aa92becd34b1b006a1b83bc4faccf022ebf3c32bbed4",
+  "output_sha256": "b2e62e5312bdf7b7882bf19990133f8889b1e6080d788e0159fb611cb5382b2f",
   "edits": [
     {
       "start": 16,
@@ -26,12 +26,22 @@
     {
       "start": 74,
       "end": 74,
-      "replacement": "#include \"../../new/multiplayer/door_exit_kind.inc\"\n"
+      "replacement": "#include \"../../new/multiplayer/door_exit_kind.inc\"\n\n#include \"../../new/prototype_levels/prototype_door_mode_r876.inc\"\n"
+    },
+    {
+      "start": 113,
+      "end": 114,
+      "replacement": "void InitAccess(void){avp_april_access_reset_r878();acs_level=(u8)(april_door_mode_r876?0:player_type==PT_HUMAN?0:10);}\n"
     },
     {
       "start": 130,
       "end": 131,
-      "replacement": "    for(n=0;n<AVP_MAX_LEVEL;++n){l2l_off[n]=-1;l2l_store_length(n,0);}\n"
+      "replacement": "    /* October 1993 collision ignores native 0x20/0x30 window faces. */\n    if(april_door_mode_r876==3){fullbits[24]=fullbits[32]=0;fullbits[152]=fullbits[160]=0;}\n    for(n=0;n<AVP_MAX_LEVEL;++n){l2l_off[n]=-1;l2l_store_length(n,0);}\n"
+    },
+    {
+      "start": 132,
+      "end": 132,
+      "replacement": "    october_open_r881=october_value_r881=0;\n"
     },
     {
       "start": 151,
@@ -44,9 +54,19 @@
       "replacement": "    /* Never apply saved bytes to a map with a different number of doors.\n     * Otherwise ResetDoors reads into another level's stored state. */\n    if(maze_data&&cur_level>=1&&cur_level<=AVP_MAX_LEVEL&&\n       l2l_off[cur_level-1]>=0 && l2l_span_length((unsigned)cur_level-1u)==door_byte_count())\n        in=l2l_area+(unsigned)l2l_off[cur_level-1];\n"
     },
     {
+      "start": 186,
+      "end": 187,
+      "replacement": "    if(!april_door_mode_r876&&cur_level>=1&&cur_level<=5&&maze_data){u8 *p=cell_at(10u,21u);if(p)p[LEFT_DOOR]=0;p=cell_at(34u,21u);if(p)p[LEFT_DOOR]=0;}\n"
+    },
+    {
       "start": 194,
       "end": 194,
       "replacement": "#include \"../../new/multiplayer/door_lift_input_query.inc\"\n\n"
+    },
+    {
+      "start": 223,
+      "end": 223,
+      "replacement": "    if(april_door_mode_r876){new_x=(s32)x_pos;new_y=(s32)y_pos;}\n"
     },
     {
       "start": 230,
@@ -71,7 +91,7 @@
     {
       "start": 249,
       "end": 250,
-      "replacement": "    /* Numeric security cards gate Marines only. The retail species profiles\n     * start Alien/Predator at access 10; use the species rule here as well so\n     * host save/MP state cannot manufacture a security-denied non-Marine.\n     * Authored JAMMED/UNUSED/EXIT interlocks above remain unchanged. */\n    if(code>0 && player_type==PT_HUMAN && (u16)code>acs_level){avp_hudmsg_set_access_code((unsigned)code);avp_hudmsg_queue(avp_msg_access_denied);play(DSFX_ACCD);return 0;}\n"
+      "replacement": "    if(code>0 && (april_door_mode_r876 ? !avp_april_access_allows_r878(avp_april_access_get_r878(),(unsigned)code) : (player_type==PT_HUMAN && (u16)code>acs_level))){\n        avp_hudmsg_set_access_code(april_door_mode_r876?avp_april_access_need_r878((unsigned)code):(unsigned)code);avp_hudmsg_queue(avp_msg_access_denied);play(DSFX_ACCD);return 0;\n    }\n"
     },
     {
       "start": 260,
@@ -87,6 +107,11 @@
       "start": 273,
       "end": 273,
       "replacement": "/* 68000 SUB/NEG are modulo-2^32.  Interpret the wrapped sign bit\n * without a C signed subtraction/negation overflow at INT32_MIN. */\n"
+    },
+    {
+      "start": 275,
+      "end": 275,
+      "replacement": "    /* August Alpha ROM 0x30282..0x302CA steps both door bytes without an obstruction reversal. Shared predicate also covers multiplayer. */\n    if(april_door_mode_r876==2)return 0;\n"
     },
     {
       "start": 277,
@@ -136,7 +161,7 @@
     {
       "start": 329,
       "end": 332,
-      "replacement": "    if(door2.ptr==door){if(force_jammed)return 0;door2.dir=(s8)-door2.dir;play(DSFX_RISE2);return 1;}\n    if(door1.ptr==door){if(force_jammed)return 0;door1.dir=(s8)-door1.dir;play(DSFX_RISE2);return 1;}\n    {DoorState *slot=!door1.ptr?&door1:(!door2.ptr?&door2:NULL);if(!slot)return 0;if(!force_jammed && !access_ok(door,panel_off))return 0;install_door(slot,door,clean,side,0,0);if(force_jammed)slot->dir=DOOR_STEP;play(DSFX_RISE2);}\n"
+      "replacement": "    if(door2.ptr==door){if(force_jammed)return 0;door2.dir=(s8)-door2.dir;play(DSFX_RISE2);return 1;}\n    if(door1.ptr==door){if(force_jammed)return 0;door1.dir=(s8)-door1.dir;play(DSFX_RISE2);return 1;}\n    {DoorState *slot=april_door_mode_r876==2?(!door2.ptr?&door2:(!door1.ptr?&door1:NULL)):(!door1.ptr?&door1:(!door2.ptr?&door2:NULL));if(!slot)return 0;if(!force_jammed && !access_ok(door,panel_off))return 0;install_door(slot,door,clean,side,0,0);if(force_jammed)slot->dir=DOOR_STEP;play(DSFX_RISE2);}\n"
     },
     {
       "start": 334,
@@ -161,7 +186,17 @@
     {
       "start": 372,
       "end": 374,
-      "replacement": "    /* In Jaguar mode keep retail B. In Alien PC-action mode, host Use is\n       independent of B so biting cannot operate a door or terminal. */\n    if(!do_use){if(lift_key)lift_key=0;return;}\n"
+      "replacement": "    /* In Jaguar mode keep retail B. In Alien PC-action mode, host Use is\n       independent of B so biting cannot operate a door or terminal. */\n    if(!do_use){if(lift_key)lift_key=0;return;}\n    if(april_door_mode_r876==3){october_open_r881^=1u;lift_key=0;return;}\n"
+    },
+    {
+      "start": 374,
+      "end": 375,
+      "replacement": "    if(april_door_mode_r876)cell=cell_at((unsigned)(x_pos>>16),(unsigned)(y_pos>>16));\n    else if(new_pos<(u32)((size_t)maze_w*maze_h*CELL))cell=maze_data+new_pos;else cell=cell_at((unsigned)(x_pos>>16),(unsigned)(y_pos>>16));\n"
+    },
+    {
+      "start": 379,
+      "end": 379,
+      "replacement": "    #include \"../../new/prototype_levels/prototype_door_dispatch_r876.inc\"\n"
     },
     {
       "start": 379,
@@ -182,6 +217,11 @@
       "start": 385,
       "end": 386,
       "replacement": "    if(!start_normal_or_double(cell,panelp,panel,side,0,0)&&player_type!=PT_ALIEN)play(DSFX_FLUP1);\n"
+    },
+    {
+      "start": 391,
+      "end": 391,
+      "replacement": "    if(april_door_mode_r876==3){\n        october_value_r881=(u8)avp_october_window_step_r881(october_value_r881,october_open_r881);\n        (void)avp_october_windows_publish_r881(maze_data,maze_w,maze_h,october_value_r881);return;\n    }\n"
     },
     {
       "start": 397,

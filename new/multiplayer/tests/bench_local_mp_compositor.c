@@ -22,7 +22,7 @@ int main(int argc,char **argv)
     if(players<1||players>4||!sw||!sh||!dw||!dh)return 2;
     for(p=0;p<players;p++){
         uint32_t *pix=malloc((size_t)sw*sh*sizeof(uint32_t));if(!pix)return 3;
-        frames[p]=(AvpLocalMpSourceFrame){pix,sw,sh,sw};
+        frames[p]=(AvpLocalMpSourceFrame){pix,sw,sh,sw,0};
         for(y=0;y<sh;y++)for(x=0;x<sw;x++)pix[(size_t)y*sw+x]=(p<<24)^(x<<12)^y;
     }
     output.pixels=malloc((size_t)dw*dh*sizeof(uint32_t));if(!output.pixels)return 3;

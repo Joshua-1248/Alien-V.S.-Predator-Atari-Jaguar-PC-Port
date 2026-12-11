@@ -69,9 +69,9 @@ int main(void)
     assert(avp_mp_kill_notice_active(&notices[2],635u,&other)==AVP_MP_NOTICE_NONE);
     avp_mp_kill_notice_reset(&notices[2]);
     assert(avp_mp_kill_notice_active(&notices[2],1u,&other)==AVP_MP_NOTICE_NONE);
-    /* R204: real 36-slot bot victims must not be rejected before rendering. */
-    for(unsigned victim=16u;victim<36u;victim++){
-        avp_mp_kill_notice_record(notices,4u,36u,0u,victim,650u);
+    /* R582: real 68-slot bot victims must not be rejected before rendering. */
+    for(unsigned victim=16u;victim<68u;victim++){
+        avp_mp_kill_notice_record(notices,4u,68u,0u,victim,650u);
         assert(avp_mp_kill_notice_active(&notices[0],650u,&other)==
                AVP_MP_NOTICE_KILLED && other==victim+1u);
     }

@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "jaguar/avp_gpu/bridge.h"
+#include "hires_aperture_r869.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -61,6 +62,7 @@ typedef struct AvpWorldScenePacket {
     uint8_t window_pairs[13][256];
     uint8_t window_pair_loaded[13];
     AvpWorldImageMeta image[AVP_WORLD_SCENE_IMAGE_SLOTS];
+    const AvpHiresApertureR869 *aperture_r869[AVP_WORLD_SCENE_PANELS];
     uint8_t *maze; size_t maze_capacity;
     AvpWorldRayHit *hits;
     AvpWorldRayColumn *columns;

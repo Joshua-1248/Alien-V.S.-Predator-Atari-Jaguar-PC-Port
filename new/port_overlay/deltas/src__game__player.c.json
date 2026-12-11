@@ -1,7 +1,7 @@
 {
   "path": "src/game/player.c",
   "base_sha256": "f9dcc8bb48e66383334ec47cd927a6ad004d10b58119517192ae02b439e31a95",
-  "output_sha256": "fd7b3a8695aaa858c9b733c4df6ef8d7490b7a378957c1b94cb7e8d7bdf0164a",
+  "output_sha256": "64024f13b44a1eceec599667322579305389f3b65f6cc407e0c8ae2b65472394",
   "edits": [
     {
       "start": 8,
@@ -11,7 +11,7 @@
     {
       "start": 16,
       "end": 16,
-      "replacement": "#include \"avp_sfx_ids.h\"\n#include \"music.h\"\n"
+      "replacement": "#include \"avp_sfx_ids.h\"\n#include \"music.h\"\n\n#include \"../../new/prototype_levels/prototype_access_r878.h\"\n"
     },
     {
       "start": 43,
@@ -157,6 +157,11 @@
       "start": 310,
       "end": 313,
       "replacement": "        /* Retail keypad 5 is the Predator medpak. Keypad 7/9 are independent\n         * strafing keys, so they must never activate the medpak. */\n        if(pressed(c,KEY_5)) medpak_act=(u8)~medpak_act;\n"
+    },
+    {
+      "start": 335,
+      "end": 340,
+      "replacement": "    if(pressed(joy_cur,OPTION)){\n        if(avp_april_access_active_r878()){\n            /* Host Option chord avoids conflicts with retail weapon/map bindings.\n             * April original keypad 6/9 = lower, 5/8 = upper. */\n            avp_april_access_adjust_r878(pressed(joy_edge,KEY_6)-pressed(joy_edge,KEY_9),pressed(joy_edge,KEY_5)-pressed(joy_edge,KEY_8));\n            acs_level=(u8)avp_april_access_display_r878();\n        }else{\n            if(pressed(joy_edge,KEY_5)&&acs_level<10)++acs_level;\n            if(pressed(joy_edge,KEY_8)&&acs_level>0)--acs_level;\n        }\n    }\n"
     },
     {
       "start": 340,

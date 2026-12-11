@@ -1,5 +1,5 @@
-/* Optional PC-local Deathmatch projectile callbacks. All default to NULL
- * and are never installed for single-player or co-op. Original AMP modes,
+/* Optional PC-local multiplayer projectile callbacks. All default to NULL
+ * in single-player; co-op installs ownership callbacks only. Original AMP modes,
  * damage tables and collision handling remain the authorities for enemies. */
 typedef void (*AvpAmpMpProjectileSpawn)(void *user,const AvpAmp *projectile);
 typedef int (*AvpAmpMpProjectileHit)(void *user,const AvpAmp *projectile);

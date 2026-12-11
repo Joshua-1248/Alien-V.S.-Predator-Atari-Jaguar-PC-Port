@@ -34,12 +34,14 @@ typedef struct AvpMpRetailMaps {
     unsigned width[AVP_MP_RETAIL_LEVELS], height[AVP_MP_RETAIL_LEVELS];
     AvpMpRetailMap saved[AVP_MP_RETAIL_CAMPAIGNS][AVP_MP_RETAIL_LEVELS];
     int ready;
+    unsigned level_count; /* 15 retail, 12 April; no fabricated missing maps. */
 } AvpMpRetailMaps;
 
 /* Initialize a zeroed store by copying all 15 *unmodified* retail decoded maps.
  * Full success or no owned allocations. No ROM or filesystem access here. */
 int avp_mp_retail_maps_init(AvpMpRetailMaps *store,
                             const AvpMpRetailMapSource *sources, unsigned count);
+int avp_mp_retail_maps_init_count_r877(AvpMpRetailMaps *store,const AvpMpRetailMapSource *sources,unsigned count,unsigned level_count);
 /* Lease one persistent per-(campaign,level) map.  No frame swapping. */
 AvpMpRetailMap *avp_mp_retail_maps_acquire(AvpMpRetailMaps *store,
                                           unsigned campaign, unsigned level);

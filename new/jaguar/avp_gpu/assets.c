@@ -8,6 +8,7 @@
 #include "jaguar/cry.h"
 #include "jaguar/object_processor.h"
 #include <stdlib.h>
+#include "../../game_micro_optimization/static_world_reuse_r527.h"
 #include <string.h>
 
 static u32 rom_be32(const AvpRomImage *rom,size_t off)
@@ -68,6 +69,7 @@ int avp_gpu_assets_load_retail(AvpAvpGpuState *state,const AvpRomImage *rom)
 {
     unsigned i,ok=0;
     if(!state||!rom)return 0;
+    avp_static_world_invalidate(state->host_static_world);
     load_pause_assets(state,rom);
     /* COMPUTER.S :: InitCDisplay loads compbg_pal, compbg_cmp; cobj_tab
        chooses the FILES records 104..132 for fixed illustrations and maps.
@@ -192,7 +194,7 @@ int avp_gpu_assets_load_retail(AvpAvpGpuState *state,const AvpRomImage *rom)
         to the source-correlated palette rather than converting pixels heuristically.
         Flash3a/b files 139/140 use warm file 147; puffa/b 141/142 use gray
         file 148.  R97 had these two distinct source palettes swapped. */
-     {static const unsigned map[][2]={{133,143},{134,143},{135,144},{136,145},{137,146},{138,146},{139,147},{140,147},{141,148},{142,148},{149,153},{150,153},{151,153},{152,153},{154,156},{155,157},{158,164},{159,164},{160,164},{166,168},{167,168},{169,172},{170,172},{171,172},{173,176},{174,176},{175,176},{177,183},{178,183},{179,184},{180,184},{181,184},{182,184}};unsigned mi;for(mi=0;mi<sizeof(map)/sizeof(map[0]);mi++){unsigned img=map[mi][0],pal=map[mi][1],slot=img-133u;u8*pd=NULL;size_t pn=0;char pt[5];if(slot>=52u)continue;if(avp_resources_decode_file(rom,pal,pt,&pd,&pn)){unsigned colors=(unsigned)(pn/2u);if(colors>208u)colors=208u;for(unsigned c=0;c<colors;c++){u16 cry=(u16)(((u16)pd[c*2u]<<8)|pd[c*2u+1u]);avp_jaguar_cry16_to_rgb(cry,&state->fp_pal[slot][c][0],&state->fp_pal[slot][c][1],&state->fp_pal[slot][c][2]);}state->fp_pal_valid[slot]=(unsigned char)colors;}free(pd);}}}
+     {static const unsigned map[][2]={{133,143},{134,143},{135,144},{136,145},{137,146},{138,146},{139,147},{140,147},{141,148},{142,148},{149,153},{150,153},{151,153},{152,153},{154,156},{155,157},{158,164},{159,164},{160,164},{166,168},{167,168},{169,172},{170,172},{171,172},{173,176},{174,176},{175,176},{177,183},{178,183},{179,184},{180,184},{181,184},{182,184}};unsigned mi;for(mi=0;mi<sizeof(map)/sizeof(map[0]);mi++){unsigned img=map[mi][0],pal=map[mi][1],slot=img-133u;u8*pd=NULL;size_t pn=0;char pt[5];if(slot>=52u)continue;if(avp_resources_decode_file(rom,pal,pt,&pd,&pn)){unsigned colors=(unsigned)(pn/2u);if(colors>208u)colors=208u;for(unsigned c=0;c<colors;c++){u16 cry=(u16)(((u16)pd[c*2u]<<8)|pd[c*2u+1u]);state->fp_pal_cry[slot][c]=cry;avp_jaguar_cry16_to_rgb(cry,&state->fp_pal[slot][c][0],&state->fp_pal[slot][c][1],&state->fp_pal[slot][c][2]);}state->fp_pal_valid[slot]=(unsigned char)colors;}free(pd);}}}
     state->textures_loaded=(int)ok;
     return (int)ok;
 }

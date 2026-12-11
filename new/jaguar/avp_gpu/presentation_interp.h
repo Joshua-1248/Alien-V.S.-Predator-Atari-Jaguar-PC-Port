@@ -29,6 +29,12 @@ int avp_presentation_interpolate_pose_continuous(
     const AvpPresentationPose *previous,const AvpPresentationPose *current,
     double alpha,AvpPresentationPose *out);
 
+/* Player snapshots can move farther at 2x–4x. Use the multiplier applied
+ * to the sampled tick. Callers reanchor snapshots on loads and transfers. */
+int avp_presentation_interpolate_player_pose(
+    const AvpPresentationPose *previous,const AvpPresentationPose *current,
+    double alpha,AvpPresentationPose *out,int continuous,int speed_step);
+
 /* Same rule for fixed-point overlay coordinates.  This is used for the first-
  * person object list: ordinary per-tick weapon motion is smoothed, while a
  * script/reset jump is presented immediately instead of sliding through it. */
@@ -75,6 +81,22 @@ u64 avp_presentation_host_frame_period(unsigned hz);
 /* Rephase a late host rendering deadline onto the existing host frame grid;
  * never alter the authoritative 10 Hz gameplay deadline. */
 u64 avp_presentation_next_display_deadline(u64 deadline,u64 now,u64 frame_ns);
+/* R596: skip elapsed render slots after rendering, not before.  If a frame
+ * ran through its next slot, reserve up to 0.5 ms of host scheduling slack.
+ * This changes only overloaded presentation, never simulation/VBL deadlines.
+ * No fixed cap is imposed on frames which finish within their budget. */
+static inline u64 avp_presentation_render_complete_r596(u64 deadline,u64 start,
+                                                        u64 end,u64 period)
+{
+    const u64 first=avp_presentation_next_display_deadline(deadline,start,period);
+    u64 next=avp_presentation_next_display_deadline(first,end,period);
+    if(period && end>=first){
+        const u64 slack=period/4u<500000ull?period/4u:500000ull;
+        const u64 limit=end>UINT64_MAX-slack?UINT64_MAX:end+slack;
+        if(next<limit)next=limit;
+    }
+    return next;
+}
 /* Host event-poll pacing: never voluntarily sleep beyond the nearest
  * authoritative simulation, Jaguar-VBL or display deadline.  poll_cap_ns
  * retains the existing maximum input/event service interval. */

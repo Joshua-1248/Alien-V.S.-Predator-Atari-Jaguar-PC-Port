@@ -38,7 +38,7 @@ static int show_case(Display *display, Window window, GC gc, unsigned players, u
         for(y=0;y<SRC_H;y++)
             for(x=0;x<SRC_W;x++)
                 images[p][y][x] = y >= SRC_H-18u ? hud_color[p] : world_color[p];
-        source[p] = (AvpLocalMpSourceFrame){&images[p][0][0],SRC_W,SRC_H,SRC_W};
+        source[p] = (AvpLocalMpSourceFrame){&images[p][0][0],SRC_W,SRC_H,SRC_W,0};
     }
     pixels = calloc((size_t)OUT_W*OUT_H,sizeof *pixels);
     CHECK(pixels != NULL);

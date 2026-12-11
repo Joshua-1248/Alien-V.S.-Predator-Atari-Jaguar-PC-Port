@@ -23,4 +23,7 @@ int avp_pc_quickstate_disk_save(const AvpPcQuickState *q,
 int avp_pc_quickstate_disk_load(AvpPcQuickState *q,
     const AvpRomImage *rom,const AvpMazeCandidate *mazes,unsigned maze_count,
     void *map,size_t map_size);
+/* Validate the exact-build archive before leaving the frontend or another session. */
+int avp_pc_quickstate_disk_probe(const AvpRomImage *rom,const AvpMazeCandidate *mazes,
+    unsigned maze_count,unsigned *level,s16 *species);
 #endif

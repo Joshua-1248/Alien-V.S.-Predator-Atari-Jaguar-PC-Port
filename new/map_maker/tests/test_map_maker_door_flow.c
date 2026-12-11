@@ -182,6 +182,24 @@ int main(void)
         maze[10422]=0;face(2u,10410u,0u);DoorKeys();MoveDoors();
         CHECK(maze[10422]==4u);
     }
+    /* R869: all physical doors, canonical/noncanonical and reflected,
+     * without executing exits or modifying a solid wall. */
+    {
+        u8 isolated[4*4*8]={0};
+        InitDoors();avp_doors_bind_maze(isolated,4,4);
+        isolated[0]=0x20;isolated[1]=0x38;
+        isolated[2]=0x28;isolated[3]=0xc0;
+        isolated[8]=0x28; /* same physical door as cell 0 right */
+        isolated[8+1]=0x08;isolated[8+7]=17;
+        isolated[3*8+2]=0x20; /* out-of-bounds right face */
+        isolated[12*8+3]=0x20; /* out-of-bounds bottom face */
+        new_level=0;
+        CHECK(avp_doors_dev_open_all()==4u);
+        CHECK(isolated[6]==56u && isolated[7]==112u);
+        CHECK(isolated[8+6]==48u && isolated[4*8+7]==60u);
+        CHECK(isolated[8+7]==17u && !new_level);
+        MoveDoors();CHECK(avp_doors_dev_open_all()==0u);
+    }
     printf("R31 native door-flow integration: %u PASS\n",checks);
     return 0;
 }

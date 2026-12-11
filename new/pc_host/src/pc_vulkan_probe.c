@@ -21,6 +21,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__linux__)
+#include <X11/Xlib.h>
+#endif
 #endif
 
 /* Small, private, standard Vulkan C ABI subset; pointer/enum widths match
@@ -180,6 +183,9 @@ void avp_vk_enumerate(AvpVulkanDevices *out,void *native_display,uintptr_t nativ
     int can_surface=0;
 #ifndef _WIN32
     AvpVkCreateXlib create_surface=NULL;
+#if defined(__linux__)
+    Display *probe_display=NULL;Window probe_window=0;
+#endif
 #endif
     if(!out)return;
     memset(out,0,sizeof(*out));
@@ -205,6 +211,24 @@ void avp_vk_enumerate(AvpVulkanDevices *out,void *native_display,uintptr_t nativ
 #endif
         }
     }
+#if defined(__linux__)
+    /* Discovery previously installed ICD Xlib close hooks on the game's
+     * long-lived Display then destroyed the instance. Isolate the hooks on
+     * a private connection; close it while the discovery ICD is resident. */
+    if(can_surface){
+        XWindowAttributes wa;
+        if(XGetWindowAttributes((Display*)native_display,(Window)native_window,&wa)){
+            probe_display=XOpenDisplay(DisplayString((Display*)native_display));
+            if(probe_display){
+                int screen=XScreenNumberOfScreen(wa.screen);
+                probe_window=XCreateSimpleWindow(probe_display,RootWindow(probe_display,screen),0,0,16,16,0,0,0);
+                XSync(probe_display,False);
+            }
+        }
+        can_surface=probe_display&&probe_window;
+        if(can_surface){native_display=probe_display;native_window=(uintptr_t)probe_window;}
+    }
+#endif
     {
         const char *enabled[] = {"VK_KHR_surface","VK_KHR_xlib_surface"};
         AvpVkAppInfo app={0,NULL,"AVP Jaguar PC Port",0,"AVP independent Vulkan",0,(1u<<22)};
@@ -295,6 +319,9 @@ void avp_vk_enumerate(AvpVulkanDevices *out,void *native_display,uintptr_t nativ
         "%u Vulkan hardware GPU(s); %u with X11 presentation support",out->count,out->surface_compatible_count);
 done:
     if(surface&&destroy_surface)destroy_surface(instance,surface,NULL);
+#if defined(__linux__)
+    if(probe_display){if(probe_window)XDestroyWindow(probe_display,probe_window);XCloseDisplay(probe_display);}
+#endif
     if(instance&&destroy)destroy(instance,NULL);
     avp_vk_close(lib);
 }

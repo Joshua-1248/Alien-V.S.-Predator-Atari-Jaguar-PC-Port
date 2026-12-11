@@ -175,7 +175,8 @@ AvpJaguarOpTraceResult avp_jaguar_op_trace_scanline_at_hc(
                 result.address=pc;
                 return result;
             }
-            step.active=(vertical_count&0x7ffu)>=bitmap.ypos && bitmap.height>0u;
+            step.active=(vertical_count&0x7ffu)>=bitmap.ypos &&
+                (bitmap.height>0u||(type==1u&&bitmap.remainder>0u));
             step.next_address=bitmap.link_address;
         }else if(type==2u){
             /* TYPE=GPU always interrupts when traversed. The remaining
@@ -537,7 +538,7 @@ int avp_jaguar_op_advance_bitmap_words_at_vp(
     if(!words||!updated_words||!avp_jaguar_op_decode_bitmap_words(
             words,word_count,&h))return 0;
     count=h.type?6u:4u;
-    if(h.height==0u){
+    if(h.height==0u&&(h.type==0u||h.remainder==0u)){
         memcpy(updated_words,words,count*sizeof(*words));
         if(source_rows)*source_rows=0u;
         return 1;
@@ -550,6 +551,9 @@ int avp_jaguar_op_advance_bitmap_words_at_vp(
         if(!(vp&1u)||!avp_jaguar_op_scaled_vertical_step(&h,&vstep))return 0;
         rows=vstep.source_lines_advanced;
         new_remainder=vstep.next_remainder;
+        /* The fractional step is unbounded, but a live object must stop
+         * advancing at its final source row. See R819 retail title trace. */
+        if(rows>h.height){rows=h.height;new_remainder=0u;}
     }else{
         /* TRM Rev.8 p.18, BITOBJ HEIGHT and DATA writeback: one source
          * row per displayed line for non-interlace, two for interlace.
@@ -559,8 +563,8 @@ int avp_jaguar_op_advance_bitmap_words_at_vp(
         rows=(vp&1u)?1u:2u;
         new_remainder=0u;
     }
-    /* HEIGHT is a saturating 10-bit source-line count; the DATA pointer
-     * follows every consumed source line even if HEIGHT reaches zero.
+    /* Unscaled writeback keeps its documented physical stride count.
+     * Scaled writeback is bounded above by the remaining source-row index.
      * The 21-bit DATA phrase field wraps in Jaguar's 24-bit address space. */
     new_height=(rows>=h.height)?0u:h.height-rows;
     new_data_phrase=(unsigned)(((uint64_t)(h.data_address>>3)+

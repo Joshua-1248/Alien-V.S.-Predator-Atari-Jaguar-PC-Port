@@ -19,6 +19,8 @@ typedef struct Mock {
     unsigned created_worlds, destroyed_worlds, created_players, destroyed_players;
     unsigned enters, exits, total_ticks, total_renders;
     int duplicate_frames;
+    int gpu_only;
+    int gpu_cpu_player;
     uint32_t spy_frames[AVP_LOCAL_MP_MAX_PLAYERS][16];
     int reject_level, reject_enter_player, reject_render_player, reject_tick_level;
 } Mock;
@@ -89,6 +91,9 @@ static int render_player(void *u, void *world, unsigned player,
     if (m->reject_render_player == (int)player) return 0;
     if (!(w->joined_mask & (AVP_MP_ACTOR_BIT(player)))) abort();
     ++m->total_renders;
+    if(m->gpu_only && m->gpu_cpu_player!=(int)player){
+        out->pixels=NULL;out->width=out->height=4;out->pitch=0;out->gpu_drawn=1;return 1;
+    }
     for (y = 0; y < 4; ++y) for (x = 0; x < 4; ++x)
         p->frame[y * 4 + x] = y == 3 ? (0xB000u + p->health) :
                 (w->level * 256u + w->ai_ticks * 8u + p->number);
@@ -106,6 +111,7 @@ static int render_spy_player(void *u,void *world,unsigned subject,
        !render_player(u,world,subject,subject_ctx,out))return 0;
     /* The native backend renders the subject's REAL HUD and camera into
      * the viewer's independently owned framebuffer. Model this ownership. */
+    if(out->gpu_drawn)return 1;
     memcpy(m->spy_frames[viewer],out->pixels,sizeof m->spy_frames[viewer]);
     out->pixels=m->spy_frames[viewer];
     return 1;
@@ -207,6 +213,17 @@ int main(void)
     CHECK(!avp_mp_session_compose(&s, &output, 0));
     for (p = 0; p < 80; ++p) CHECK(picture[p] == 0xAAAAAAAAu);
     m.duplicate_frames = 0;
+    /* GPU visits use the same independent world scopes; no CPU source or
+     * partial/mixed GPU frame may be accepted by the wrong compositor. */
+    CHECK(!avp_mp_session_render_gpu_r805(&s));
+    m.gpu_only=1;m.gpu_cpu_player=-1;
+    CHECK(avp_mp_session_render_gpu_r805(&s)==4);
+    CHECK(!avp_mp_session_compose(&s,&output,0));
+    for(p=0;p<80;p++)CHECK(picture[p]==0xAAAAAAAAu);
+    s.spy_target[0]=1;CHECK(avp_mp_session_render_gpu_r805(&s)==4);s.spy_target[0]=0;
+    m.gpu_cpu_player=2;CHECK(!avp_mp_session_render_gpu_r805(&s));
+    m.gpu_cpu_player=-1;m.reject_render_player=2;CHECK(!avp_mp_session_render_gpu_r805(&s));
+    m.reject_render_player=-1;m.gpu_only=0;
     /* Fail a level load; P2 must retain world 12 and persistent state. */
     m.reject_level = 88;
     CHECK(!avp_mp_session_move(&s, 1, 88));
@@ -467,30 +484,30 @@ int main(void)
         CHECK(m.created_worlds==m.destroyed_worlds);
         CHECK(m.created_players==m.destroyed_players);
     }
-    /* R131: high actor slots must survive world ticks, spy views and a
-     * complete group transfer with bits 32..35 (no 32-bit aliases). */
+    /* R582: high actor slots must survive world ticks, spy views and a
+     * complete group transfer with bits 64..67 (no 64-bit aliases). */
     {
         AvpMpSession large={0}; AvpLocalMpSetup ec;
-        AvpMpActorMask all=AVP_MP_ACTOR_BIT(36u)-UINT64_C(1);
+        AvpMpActorMask all=AVP_MP_ACTOR_BIT(68u)-UINT64_C(1);
         avp_local_mp_defaults(&ec);
-        ec.enabled=1u;ec.players=4u;ec.bot_count=32u;
-        for(unsigned j=0;j<36u;j++)ec.level[j]=3u;
+        ec.enabled=1u;ec.players=4u;ec.bot_count=64u;
+        for(unsigned j=0;j<68u;j++)ec.level[j]=3u;
         m.reject_level=m.reject_enter_player=m.reject_render_player=
             m.reject_tick_level=-1;
         CHECK(avp_mp_session_start(&large,&ec,&backend,&m));
-        CHECK(avp_local_mp_total_actors(&large.setup)==36u);
+        CHECK(avp_local_mp_total_actors(&large.setup)==68u);
         CHECK(avp_mp_session_world_count(&large)==1u);
-        CHECK(avp_mp_session_player_world(&large,35u)->member_mask==all);
-        for(unsigned j=0;j<36u;j++)commands[j].actions=j+1u;
+        CHECK(avp_mp_session_player_world(&large,67u)->member_mask==all);
+        for(unsigned j=0;j<68u;j++)commands[j].actions=j+1u;
         CHECK(avp_mp_session_tick(&large,commands));
-        CHECK(((Player *)large.player[35])->accumulated_moves==36u);
-        large.spy_target[0]=35u;
+        CHECK(((Player *)large.player[67])->accumulated_moves==68u);
+        large.spy_target[0]=67u;
         CHECK(avp_mp_session_compose(&large,&output,0)==4u);
         CHECK(avp_mp_session_move_group(&large,all,4u));
-        CHECK(avp_mp_session_player_world(&large,35u)->level==4u);
-        CHECK(avp_mp_session_player_world(&large,35u)->member_mask==all);
+        CHECK(avp_mp_session_player_world(&large,67u)->level==4u);
+        CHECK(avp_mp_session_player_world(&large,67u)->member_mask==all);
         CHECK(avp_mp_session_tick(&large,commands));
-        CHECK(((Player *)large.player[35])->accumulated_moves==72u);
+        CHECK(((Player *)large.player[67])->accumulated_moves==136u);
         avp_mp_session_stop(&large);
         CHECK(m.created_worlds==m.destroyed_worlds);
         CHECK(m.created_players==m.destroyed_players);
@@ -501,6 +518,6 @@ int main(void)
     CHECK(m.created_worlds == m.destroyed_worlds);
     CHECK(m.created_players == m.destroyed_players);
     CHECK(!broken.running);
-    puts("PASS: up to 20 native actor contexts with 4 human views, independent worlds, shared-level AI ticks, transaction-safe transitions, full HUD frames, rollback and fail-stop");
+    puts("PASS: up to 68 native actor contexts with 4 human views, independent worlds, shared-level AI ticks, transaction-safe transitions, full HUD frames, rollback and fail-stop");
     return 0;
 }

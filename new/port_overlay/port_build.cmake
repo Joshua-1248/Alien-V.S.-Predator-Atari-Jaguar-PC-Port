@@ -8,6 +8,9 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 option(AVP_STRICT "Compile readable C with strict warnings" ON)
+# One shared credential owner for native game, multiplayer and projected-source tests.
+add_library(avp_prototype_access_r878 STATIC new/prototype_levels/prototype_access_r878.c)
+link_libraries(avp_prototype_access_r878)
 
 add_library(avp_c STATIC
   src/game/main_game.c
@@ -525,6 +528,11 @@ if(AVP_BUILD_JAG_REFERENCE)
 endif()
 
 option(AVP_BUILD_PC "Build the native PC port on Linux/X11 or Windows/Win32" ON)
+option(AVP_BUILD_WGL "Build experimental native Windows OpenGL framebuffer presentation" ON)
+option(AVP_BUILD_WGL_WORLD "Enable unverified Windows OpenGL source-world rendering (requires WGL)" OFF)
+if(WIN32 AND AVP_BUILD_WGL_WORLD AND NOT AVP_BUILD_WGL)
+  message(FATAL_ERROR "AVP_BUILD_WGL_WORLD requires AVP_BUILD_WGL")
+endif()
 if(AVP_BUILD_PC AND ((UNIX AND NOT APPLE) OR WIN32))
   if(UNIX AND NOT APPLE)
     find_package(X11 REQUIRED)
@@ -959,6 +967,9 @@ target_compile_definitions(avp_pc_core PRIVATE AVP_PC_HOST=1 AVP_NEW_INVINCIBILI
     target_link_libraries(avp_pc PRIVATE OpenSSL::Crypto Threads::Threads)
   endif()
   if(WIN32)
+    if(AVP_BUILD_WGL)
+      target_compile_definitions(avp_pc PRIVATE AVP_GL_WGL_BUILD=1)
+    endif()
     target_link_libraries(avp_pc PRIVATE user32 gdi32 winmm xinput9_1_0 bcrypt)
     set_target_properties(avp_pc PROPERTIES OUTPUT_NAME "AVP_Jaguar_PC")
     if(MINGW)
@@ -2020,19 +2031,19 @@ if(AVP_BUILD_JAG_REFERENCE AND TARGET avp_jag_refmachine)
     COMMAND test_jag_machine_hdb_reverse_r219)
 endif()
 
-# RE41 R220: SCBITOBJ VSCALE may consume multiple source rows even after
-# HEIGHT saturates at zero; DATA/REMAINDER still follow the vertical step.
+# R819: replace the R220 uncapped SCBITOBJ assumption with bounded
+# live object advancement and a guard-row rendering regression.
 if(AVP_BUILD_JAG_REFERENCE AND TARGET avp_jag_refmachine)
-  add_executable(test_jag_machine_scaled_height_saturation_r220
-    tests/test_jag_machine_scaled_height_saturation_r220.c)
-  target_include_directories(test_jag_machine_scaled_height_saturation_r220 PRIVATE include)
-  target_link_libraries(test_jag_machine_scaled_height_saturation_r220 PRIVATE avp_jag_refmachine avp_jaguar_compat)
+  add_executable(test_jag_machine_scaled_exhaustion_r819
+    new/jaguar/refmachine/tests/test_jag_machine_scaled_exhaustion_r819.c)
+  target_include_directories(test_jag_machine_scaled_exhaustion_r819 PRIVATE include)
+  target_link_libraries(test_jag_machine_scaled_exhaustion_r819 PRIVATE avp_jag_refmachine avp_jaguar_compat)
   if(AVP_STRICT AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(test_jag_machine_scaled_height_saturation_r220 PRIVATE
+    target_compile_options(test_jag_machine_scaled_exhaustion_r819 PRIVATE
       -Wall -Wextra -Werror -UNDEBUG)
   endif()
-  add_test(NAME jag_machine_scaled_height_saturation_r220
-    COMMAND test_jag_machine_scaled_height_saturation_r220)
+  add_test(NAME jag_machine_scaled_exhaustion_r819
+    COMMAND test_jag_machine_scaled_exhaustion_r819)
 endif()
 
 # RE41 R221: actual TOM HC/VC readback, through synthetic 68000 reads.
@@ -2433,16 +2444,16 @@ endif()
 
 # RE42 R248: SCBITOBJ final source row with HEIGHT=0 and REMAINDER>0.
 if(AVP_BUILD_JAG_REFERENCE)
-  add_executable(test_jag_machine_scaled_zero_height_r248
-    tests/test_jag_machine_scaled_zero_height_r248.c)
-  target_include_directories(test_jag_machine_scaled_zero_height_r248 PRIVATE include)
-  target_link_libraries(test_jag_machine_scaled_zero_height_r248 PRIVATE avp_jag_refmachine)
+  add_executable(test_jag_machine_scaled_zero_height_r819
+    new/jaguar/refmachine/tests/test_jag_machine_scaled_zero_height_r819.c)
+  target_include_directories(test_jag_machine_scaled_zero_height_r819 PRIVATE include)
+  target_link_libraries(test_jag_machine_scaled_zero_height_r819 PRIVATE avp_jag_refmachine)
   if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(test_jag_machine_scaled_zero_height_r248 PRIVATE
+    target_compile_options(test_jag_machine_scaled_zero_height_r819 PRIVATE
       -Wall -Wextra -Werror -UNDEBUG)
   endif()
-  add_test(NAME jag_machine_scaled_zero_height_r248
-    COMMAND test_jag_machine_scaled_zero_height_r248)
+  add_test(NAME jag_machine_scaled_zero_height_r819
+    COMMAND test_jag_machine_scaled_zero_height_r819)
 endif()
 
 # RE42 R249: deferred TOM GPUOBJ list continuation after a late OBF write.
@@ -3213,6 +3224,7 @@ if(AVP_BUILD_VULKAN_WSI_DIAGNOSTIC)
         "${AVP_SHADER_FOLDER}/avp_hybrid_world.frag"
       DEPENDS "${AVP_SHADER_FOLDER}/avp_hybrid_world.frag"
               "${AVP_SHADER_FOLDER}/avp_scanlines.glsl"
+              "${AVP_SHADER_FOLDER}/avp_hybrid_postfx.glsl"
               "${AVP_SHADER_FOLDER}/avp_world_opaque_integer.glsl"
       VERBATIM)
     add_custom_command(OUTPUT "${AVP_HYBRID_GAME_OVERLAY_FS}"
@@ -3222,6 +3234,7 @@ if(AVP_BUILD_VULKAN_WSI_DIAGNOSTIC)
         "${AVP_SHADER_FOLDER}/avp_hybrid_present_overlay.frag"
       DEPENDS "${AVP_SHADER_FOLDER}/avp_hybrid_present_overlay.frag"
               "${AVP_SHADER_FOLDER}/avp_scanlines.glsl"
+              "${AVP_SHADER_FOLDER}/avp_hybrid_postfx.glsl"
       VERBATIM)
     add_custom_target(avp_vk_hybrid_present_shader_r361 DEPENDS
       "${AVP_HYBRID_GAME_WORLD_FS}" "${AVP_HYBRID_GAME_OVERLAY_FS}")
@@ -3813,6 +3826,20 @@ if(AVP_BUILD_VULKAN_GAME_PROBE)
       avp_vk_hybrid_present_shader_r361)
 endif()
 
+# R704: OpenGL source-world uses the existing SDK-neutral capture and layering.
+# Vulkan's optional build already adds these sources; never duplicate them.
+if(TARGET avp_pc AND ((UNIX AND NOT APPLE AND NOT WIN32) OR
+    (WIN32 AND AVP_BUILD_WGL AND AVP_BUILD_WGL_WORLD)))
+  target_compile_definitions(avp_pc PRIVATE AVP_GL_GAMEPLAY_BUILD=1)
+  if(NOT AVP_BUILD_VULKAN_GAME_PROBE)
+    target_sources(avp_pc PRIVATE
+      new/pc_host/src/pc_vulkan_flat_projection.c
+      new/pc_host/src/pc_vulkan_wall_layers.c
+      new/pc_host/src/pc_vulkan_layered_frame.c
+      new/pc_host/src/pc_hybrid_overlay.c)
+  endif()
+endif()
+
 # RE47 R355: SDK-independent exact 3D-world floor/ceiling texel references.
 # The rendering path is untouched; C++ retail projection shade is authoritative.
 add_executable(test_pc_vulkan_flat_projection_r355
@@ -3890,6 +3917,43 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_link_options(test_pc_vulkan_layered_frame_r358 PRIVATE -Wl,--gc-sections)
 endif()
 add_test(NAME pc_vulkan_layered_frame_r358 COMMAND test_pc_vulkan_layered_frame_r358)
+
+# R850: shared 320-to-427 HUD geometry and all three campaign layouts.
+add_executable(test_wide_hud_geometry_r850
+  new/jaguar/avp_gpu/tests/test_wide_hud_geometry_r850.c)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_wide_hud_geometry_r850 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME wide_hud_geometry_r850 COMMAND test_wide_hud_geometry_r850)
+
+# R704: actual GLX source-backed layered world/foreground readback.
+if(TARGET avp_pc AND UNIX AND NOT APPLE AND NOT WIN32)
+  add_executable(test_pc_gl_world_r704
+    new/pc_host/tests/test_pc_gl_world_r704.c
+    new/pc_host/src/pc_vignette.c
+    new/pc_host/src/pc_vr_preview.c
+    new/jaguar/avp_gpu/texture_filter.c
+    new/pc_host/src/pc_hybrid_overlay.c
+    new/pc_host/src/pc_vulkan_layered_frame.c
+    new/pc_host/src/pc_vulkan_flat_projection.c
+    new/pc_host/src/pc_vulkan_wall_layers.c
+    new/jaguar/avp_gpu/world_scene_packet.c
+    new/jaguar/avp_gpu/world_texture_transfer.c
+    new/jaguar/avp_gpu/maze2_column.c
+    new/jaguar/avp_gpu/thermal_vision.c
+    new/jaguar/hw/cry.c
+    new/jaguar/avp_gpu/projection.cpp)
+  if(AVP_R264_XVFB_RUN)
+    add_test(NAME pc_gl_world_r704 COMMAND ${AVP_R264_XVFB_RUN} -a -s "-screen 0 800x600x24 +extension GLX" $<TARGET_FILE:test_pc_gl_world_r704>)
+    set_tests_properties(pc_gl_world_r704 PROPERTIES TIMEOUT 45)
+  endif()
+  target_include_directories(test_pc_gl_world_r704 PRIVATE include ${X11_INCLUDE_DIR})
+  target_link_libraries(test_pc_gl_world_r704 PRIVATE ${X11_LIBRARIES} ${CMAKE_DL_LIBS} m Threads::Threads)
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_pc_gl_world_r704 PRIVATE -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections)
+    target_link_options(test_pc_gl_world_r704 PRIVATE -Wl,--gc-sections)
+  endif()
+endif()
 
 # RE47 R360: SDK-independent exact Software foreground extraction for a real
 # Vulkan world + actor/weapon/HUD composition. No enabled GPU presentation.
@@ -4238,6 +4302,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(test_r401_scanlines PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 endif()
 add_test(NAME r401_scanlines COMMAND test_r401_scanlines)
+add_executable(test_scanline_cycle_r503 new/game_micro_optimization/tests/test_scanline_cycle_r503.c)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_scanline_cycle_r503 PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME scanline_cycle_r503 COMMAND test_scanline_cycle_r503)
 
 # R403: test real original collision routines versus optional PC alternatives.
 if(UNIX AND NOT APPLE AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -4422,3 +4491,159 @@ if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_link_libraries(test_facehugger_instant_death_r469 PRIVATE m)
   add_test(NAME facehugger_instant_death_r469 COMMAND test_facehugger_instant_death_r469)
 endif()
+
+# R505: exact host vignette vector compositor and scalar fallback parity.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_vignette_r505 new/game_micro_optimization/tests/test_vignette_r505.c
+    new/pc_host/src/pc_vignette.c)
+  target_include_directories(test_vignette_r505 PRIVATE include)
+  target_compile_options(test_vignette_r505 PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+  add_test(NAME vignette_r505 COMMAND test_vignette_r505)
+endif()
+
+# R515: exact unfiltered oblique floor block parity against R505.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_floor_block_r515 new/game_micro_optimization/tests/test_floor_block_r515.c)
+  target_include_directories(test_floor_block_r515 PRIVATE include)
+  target_compile_options(test_floor_block_r515 PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+  target_link_libraries(test_floor_block_r515 PRIVATE m)
+  add_test(NAME floor_block_r515 COMMAND test_floor_block_r515)
+endif()
+
+# R518: enemy width-46 movement specialization (actual projected collision routine).
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND UNIX AND NOT APPLE)
+  add_executable(test_game_micro_safe_pos_enemy_r518 new/game_micro_optimization/tests/test_safe_pos_enemy_r518.c new/game_micro_optimization/game_micro_optimization.c src/game/collision.c)
+  target_compile_definitions(test_game_micro_safe_pos_enemy_r518 PRIVATE AVP_GAME_MICRO_OPT_WRAP=1)
+  target_include_directories(test_game_micro_safe_pos_enemy_r518 PRIVATE include new/game_micro_optimization)
+  target_compile_options(test_game_micro_safe_pos_enemy_r518 PRIVATE -O3 -ffunction-sections -fdata-sections -Wall -Wextra -Werror)
+  target_link_options(test_game_micro_safe_pos_enemy_r518 PRIVATE -Wl,-gc-sections -Wl,--wrap=SafePos -Wl,--wrap=avp_collision_bind_maze)
+  add_test(NAME game_micro_safe_pos_enemy_r518 COMMAND test_game_micro_safe_pos_enemy_r518)
+endif()
+
+# R520 dispatch fixtures compile the same PC-only loop used in the projection.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_game_micro_amp_dispatch_r520 new/game_micro_optimization/tests/test_amp_dispatch_r520.c)
+  target_include_directories(test_game_micro_amp_dispatch_r520 PRIVATE include new/game_micro_optimization)
+  target_compile_definitions(test_game_micro_amp_dispatch_r520 PRIVATE AVP_R520_TEST_MODE_FIRST=1)
+  target_compile_options(test_game_micro_amp_dispatch_r520 PRIVATE -O3 -Wall -Wextra -Werror)
+  add_test(NAME game_micro_amp_dispatch_r520 COMMAND test_game_micro_amp_dispatch_r520)
+endif()
+
+# R521: full signed-coordinate range parity, including extreme positions.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_game_micro_amp_range_r521 new/game_micro_optimization/tests/test_amp_range_r521.c)
+  target_include_directories(test_game_micro_amp_range_r521 PRIVATE new/game_micro_optimization)
+  target_compile_options(test_game_micro_amp_range_r521 PRIVATE -O3 -Wall -Wextra -Werror)
+  add_test(NAME game_micro_amp_range_r521 COMMAND test_game_micro_amp_range_r521)
+endif()
+
+# R522: diagonal pursuit following a successful live horizontal check.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_game_micro_amp_neighbor_r522 new/game_micro_optimization/tests/test_amp_neighbor_r522.c)
+  target_include_directories(test_game_micro_amp_neighbor_r522 PRIVATE new/game_micro_optimization)
+  target_compile_options(test_game_micro_amp_neighbor_r522 PRIVATE -O3 -Wall -Wextra -Werror)
+  add_test(NAME game_micro_amp_neighbor_r522 COMMAND test_game_micro_amp_neighbor_r522)
+endif()
+
+# R523: real chase must retain live-owner and placement-exclusion semantics.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_amp_diagonal_r523
+    new/game_micro_optimization/tests/test_amp_diagonal_r523.c
+    tests/amp_link_stubs.c src/game/amp.c src/game/runtime.c)
+  target_include_directories(test_amp_diagonal_r523 PRIVATE include)
+  target_compile_options(test_amp_diagonal_r523 PRIVATE
+    -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Werror -UNDEBUG)
+  target_link_options(test_amp_diagonal_r523 PRIVATE -Wl,--gc-sections)
+  target_link_libraries(test_amp_diagonal_r523 PRIVATE m)
+  add_test(NAME amp_diagonal_r523 COMMAND test_amp_diagonal_r523)
+endif()
+
+# R524: real projectile hit and equal-cell range parity.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_amp_projectile_r524
+    new/game_micro_optimization/tests/test_amp_projectile_r524.c
+    tests/amp_link_stubs.c src/game/amp.c src/game/runtime.c)
+  target_include_directories(test_amp_projectile_r524 PRIVATE include)
+  target_compile_options(test_amp_projectile_r524 PRIVATE
+    -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Werror -UNDEBUG)
+  target_link_options(test_amp_projectile_r524 PRIVATE -Wl,--gc-sections)
+  target_link_libraries(test_amp_projectile_r524 PRIVATE m)
+  add_test(NAME amp_projectile_r524 COMMAND test_amp_projectile_r524)
+endif()
+
+# R525: stable far-to-near actor sprite sort with legacy fallback.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_sprite_order_r525 new/game_micro_optimization/tests/test_sprite_order_r525.c)
+  target_compile_options(test_sprite_order_r525 PRIVATE -O3 -Wall -Wextra -Werror)
+  add_test(NAME sprite_order_r525 COMMAND test_sprite_order_r525)
+endif()
+
+# R526: actual sprite-layer parity, including interpolated positions and proxies.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_sprite_cull_r526
+    new/game_micro_optimization/tests/test_sprite_cull_r526.c
+    new/jaguar/avp_gpu/maze2_occlusion.c new/jaguar/hw/cry.c
+    new/jaguar/avp_gpu/texture_filter.c new/jaguar/avp_gpu/thermal_vision.c
+    new/jaguar/avp_gpu/presentation_interp.c)
+  target_include_directories(test_sprite_cull_r526 PRIVATE include new new/multiplayer new/map_maker .)
+  target_compile_definitions(test_sprite_cull_r526 PRIVATE AVP_R434_TEST_SPRITE_SPANS=1)
+  target_compile_options(test_sprite_cull_r526 PRIVATE -O2 -UNDEBUG -ffunction-sections -fdata-sections)
+  target_link_options(test_sprite_cull_r526 PRIVATE -Wl,--gc-sections)
+  target_link_libraries(test_sprite_cull_r526 PRIVATE m)
+  add_test(NAME sprite_cull_r526 COMMAND test_sprite_cull_r526)
+endif()
+
+# R527: exact static-world cache admission and invalidation.
+if(UNIX AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_static_world_r527 new/game_micro_optimization/tests/test_static_world_r527.c)
+  target_compile_options(test_static_world_r527 PRIVATE -O2 -UNDEBUG -Wall -Wextra -Werror)
+  add_test(NAME static_world_r527 COMMAND test_static_world_r527)
+endif()
+
+# R738: exact OpenGL foreground upload bounds differential.
+if(UNIX AND NOT APPLE AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_pc_gl_fg_dirty_r738 new/pc_host/tests/test_pc_gl_fg_dirty_r738.c)
+  target_compile_options(test_pc_gl_fg_dirty_r738 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  add_test(NAME pc_gl_fg_dirty_r738 COMMAND test_pc_gl_fg_dirty_r738)
+endif()
+
+# R851: end-to-end asset loader regression (actual zlib-backed PNG decoder).
+if(UNIX AND NOT APPLE AND NOT WIN32)
+  add_executable(test_wide_hud_loading_r851
+    new/pc_host/tests/test_wide_hud_loading_r851.c
+    new/pc_host/src/pc_hi_res_sprites.c
+    new/pc_host/src/pc_hi_res_textures.c)
+  target_include_directories(test_wide_hud_loading_r851 PRIVATE include)
+  target_compile_options(test_wide_hud_loading_r851 PRIVATE -Wall -Wextra -Werror -UNDEBUG -ffunction-sections -fdata-sections)
+  target_link_options(test_wide_hud_loading_r851 PRIVATE -Wl,--gc-sections)
+  target_link_libraries(test_wide_hud_loading_r851 PRIVATE ZLIB::ZLIB)
+  add_test(NAME wide_hud_loading_r851 COMMAND test_wide_hud_loading_r851)
+endif()
+
+# RE63/R860: platform-neutral GLX/WGL CPU-reference policy regression.
+# Built for Windows and Linux so future backend changes cannot silently
+# reintroduce a compulsory Windows CPU final-output pass.
+if(AVP_BUILD_PC)
+  add_executable(test_pc_gl_cpu_reference_r860 new/pc_host/tests/test_pc_gl_cpu_reference_r860.c)
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_pc_gl_cpu_reference_r860 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  endif()
+  add_test(NAME pc_gl_cpu_reference_r860 COMMAND test_pc_gl_cpu_reference_r860)
+endif()
+
+add_executable(test_hires_aperture_r869 new/jaguar/avp_gpu/tests/test_hires_aperture_r869.c new/jaguar/avp_gpu/maze2_column.c)
+target_include_directories(test_hires_aperture_r869 PRIVATE include)
+target_link_libraries(test_hires_aperture_r869 PRIVATE m)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_hires_aperture_r869 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME hires_aperture_r869 COMMAND test_hires_aperture_r869)
+
+# R899: regress movement that crossed the original camera-snap guard.
+add_executable(test_fast_presentation_r899 new/pc_video/tests/test_fast_presentation_r899.c
+    new/jaguar/avp_gpu/presentation_interp.c)
+target_include_directories(test_fast_presentation_r899 PRIVATE include)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_fast_presentation_r899 PRIVATE -UNDEBUG)
+endif()
+add_test(NAME fast_presentation_r899 COMMAND test_fast_presentation_r899)

@@ -5,6 +5,9 @@
 #include "local_mp_amp_targets.h"
 #include "local_mp_commands.h"
 #include "local_mp_life.h"
+#include "local_mp_cocoon_respawn.h"
+#include "local_mp_cocoon_credit.h"
+#include "local_mp_score_credit.h"
 #include "collision.h"
 #include "doors.h"
 #include "maze.h"
@@ -20,6 +23,7 @@
 #include <string.h>
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"FAIL %s:%d: %s\n",__FILE__,__LINE__,#x);return 1;}}while(0)
 s16 cur_level,new_level;
+s32 new_x,new_y;
 u8 panel_list[AVP_MAX_PANELS];
 u32 levfx_ID;
 u16 maze_width,maze_height;
@@ -30,7 +34,7 @@ void (*x_read)(void);
 s16 alien_bite,medpak,show_mt;
 uintptr_t savegame;
 AvpAmmoInfo ammo_info[6];
-static unsigned acid_sound_events;
+static unsigned acid_sound_events,cocoon_sound_events;
 static unsigned private_acid_events;
 static unsigned private_acid_by_player[AVP_LOCAL_MP_MAX_ACTORS];
 static void private_acid_observer(void *user,unsigned player,unsigned level,
@@ -46,6 +50,7 @@ static void acid_sound_observer(void *user,unsigned id)
 {
     (void)user;
     if(id==AVP_FX_ACIDX)++acid_sound_events;
+    if(id==AVP_FX_USECN)++cocoon_sound_events;
 }
 const AvpRuntimeOps *avp_runtime_ops(void)
 {
@@ -70,6 +75,7 @@ typedef struct Fixture {
     unsigned drawn_world;
     unsigned dying_mask;
     unsigned vent_mask; /* test-only world presence during an original duct fade */
+    AvpMpLife respawn_life[4];
     unsigned death_view_snapshots[4];
     unsigned snapshot_pre_update_ok;
 } Fixture;
@@ -105,7 +111,7 @@ static int choose_living(void *user,const AvpAmp *a,unsigned index,
                          AvpMpActorMask mask,const AvpMpActorNativeState *const actors[AVP_LOCAL_MP_MAX_ACTORS])
 {
     (void)user;(void)a;(void)index;
-    for(unsigned p=0;p<4;p++)if((mask&(1u<<p))&&actors[p]&&
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++)if((mask&AVP_MP_ACTOR_BIT(p))&&actors[p]&&
         actors[p]->player.player_energy>0 && !actors[p]->player.game_over)
         return (int)p;
     return -1;
@@ -138,13 +144,13 @@ static int prepare_p1(void *u,AvpMpActorNativeState *a,const AvpMpPlayerCommand 
 static int actor_world_present(void *u,unsigned p)
 {
     Fixture *f=(Fixture *)u;
-    return p<4u && !(f->vent_mask&(1u<<p));
+    return p<4u && !(f->vent_mask&(1u<<p)) && !avp_mp_life_busy(&f->respawn_life[p]);
 }
 static int step_actor(void *u,unsigned p)
 {
     Fixture *f=(Fixture *)u;
     f->tick_actors[p]++;
-    if(f->vent_mask&(1u<<p))return 1;
+    if(!actor_world_present(f,p))return 1;
     player_energy=(s16)(player_energy+2);
     update_wep(); /* original nonfiring MAZESCRN.S command */
     return 1;
@@ -184,7 +190,7 @@ static int step_post_actor(void *u,unsigned p)
     if(p>=4u||w>=2u)return 0;
     f->post_actors[p]++;
     f->post_observed_world[p]=f->tick_levels[w];
-    if(f->vent_mask&(1u<<p))return 1;
+    if(!actor_world_present(f,p))return 1;
     /* Confirm the REAL player/weapon source globals belong to this actor,
      * with the post-world phase running after its world tick. */
     player_energy=(s16)(player_energy+3);
@@ -204,6 +210,635 @@ static int draw_actor(void *u,AvpMpNativeWorld *w,unsigned p,
         0x0000a000u+p:0x00001000u+(p<<8)+(unsigned)cur_level;
     out->pixels=frames[p];out->width=320u;out->height=228u;out->pitch=320u;
     return 1;
+}
+/* Actual session transaction and original HUD UseCocoon, with a synthetic
+ * collision-approved join callback (not a retail map loading test). */
+static unsigned cocoon_refuse;
+static int cocoon_join(void *u,void *w,unsigned p,void *a)
+{
+    (void)u;(void)w;
+    AvpMpActorNativeState *actor=a;
+    if(actor->player.player_energy!=0 || actor->hudview.num_cocoons!=3 ||
+       actor->hudview.cocoon_data[2].frame!=17)return 0;
+    if(cocoon_refuse)return 0;
+    actor->player.x_pos=(p&1u)?0x48000u:0x28000u;
+    actor->player.y_pos=(p&1u)?0x18000u:0x38000u;
+    return 1;
+}
+static void cocoon_destroy(void *u,void *w){(void)u;(void)w;}
+static void cocoon_exit(void *u,void *w,unsigned p,void *a)
+{(void)u;(void)w;(void)p;(void)a;}
+/* Drive the actual stun_death mode under two independently bound actors. */
+static int choose_cocoon_owner(void *u,const AvpAmp *a,unsigned index,
+    AvpMpActorMask mask,const AvpMpActorNativeState *const actors[AVP_LOCAL_MP_MAX_ACTORS])
+{
+    const unsigned *slots=u;
+    (void)a;(void)mask;(void)actors;
+    if(index==slots[0])return 0;
+    if(index==slots[1])return 67;
+    return -1;
+}
+static int check_owned_cocoons(Fixture *f)
+{
+    AvpMpNativeScope scope={0};
+    AvpMpActorNativeState a[2]={f->actors[1],f->actors[1]};
+    AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={0};
+    unsigned slots[2];
+    roster[0]=&a[0];roster[67]=&a[1];
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    for(unsigned i=0;i<2;i++){
+        a[i].player.x_pos=0x11234;a[i].player.y_pos=0x23456;
+        a[i].hudview.num_cocoons=0;
+        memset(a[i].cocoon_refs,0,sizeof a[i].cocoon_refs);
+        for(unsigned j=0;j<AVP_MAX_COCOONS;j++)a[i].hudview.cocoon_data[j].frame=AVP_COCOON_EMPTY;
+        AvpAmp *physical=amp_req();
+        slots[i]=(unsigned)(physical-amp_data);
+        *physical=(AvpAmp){.xpos=0x11234,.ypos=0x23456,.creature=AC_HUMAN,
+            .mode=stun_death,.timer=50,.animseq=AS_DEATH,.animframe=2};
+    }
+    CHECK(avp_mp_amp_step_targets(roster,AVP_MP_ACTOR_BIT(0)|AVP_MP_ACTOR_BIT(67),choose_cocoon_owner,slots));
+    for(unsigned i=0;i<2;i++){
+        CHECK(a[i].hudview.num_cocoons==1);
+        CHECK(a[i].cocoon_refs[2].slot==slots[i]);
+        CHECK(a[i].cocoon_refs[2].generation==avp_amp_slot_generation(slots[i]));
+        CHECK(a[i].cocoon_refs[2].generation!=0);
+        CHECK(amp_data[slots[i]].creature==AC_COCOON);
+        a[i].hudview.cocoon_data[2].frame=17;
+    }
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    CHECK(avp_mp_native_actor_enter(&scope,&a[1]));
+    AvpMpCocoonRef stale=a[1].cocoon_refs[2];stale.generation++;
+    CHECK(!avp_mp_hatch_cocoon_ref(&cocoon_data[2],stale));
+    CHECK(amp_data[slots[0]].creature==AC_COCOON && amp_data[slots[1]].creature==AC_COCOON);
+    CHECK(avp_mp_hatch_cocoon_ref(&cocoon_data[2],a[1].cocoon_refs[2]));
+    UseCocoon();
+    CHECK(avp_mp_native_actor_leave(&scope,&a[1]));
+    CHECK(a[1].cocoon_refs[2].generation==0);
+    CHECK(amp_data[slots[0]].creature==AC_COCOON && amp_data[slots[1]].creature==AC_EGG);
+    CHECK(avp_mp_native_actor_enter(&scope,&a[0]));
+    CHECK(avp_mp_hatch_cocoon_ref(&cocoon_data[2],a[0].cocoon_refs[2]));
+    UseCocoon();
+    CHECK(avp_mp_native_actor_leave(&scope,&a[0]));
+    CHECK(amp_data[slots[0]].creature==AC_EGG);
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    puts("PASS: original stun_death assigns independent cocoon identities to slots 0 and 67; coincident sprites hatch independently; stale generation rejected");
+    return 0;
+}
+typedef struct CreditFixture {
+    unsigned slot;
+    AvpMpCocoonCredit credit;
+} CreditFixture;
+static int choose_credited(void *u,const AvpAmp *a,unsigned slot,
+    AvpMpActorMask mask,const AvpMpActorNativeState *const actors[AVP_LOCAL_MP_MAX_ACTORS])
+{
+    const CreditFixture *f=u;
+    if(slot!=f->slot)return -1;
+    return avp_mp_cocoon_credit_target(&f->credit,a,avp_amp_slot_generation(slot),mask,actors);
+}
+static int check_cocoon_credit(Fixture *f)
+{
+    AvpMpNativeScope scope={0};
+    AvpMpActorNativeState a[2]={f->actors[1],f->actors[1]};
+    AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={0};
+    const AvpMpActorMask mask=AVP_MP_ACTOR_BIT(0)|AVP_MP_ACTOR_BIT(67);
+    CreditFixture credit={0};
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    for(unsigned i=0;i<2;i++){
+        a[i].player.player_type=PT_ALIEN;a[i].player.player_energy=100;
+        a[i].player.game_over=0;a[i].player.x_pos=0x11234;a[i].player.y_pos=0x23456;
+        a[i].hudview.num_cocoons=0;a[i].hudview.use_cocoon=0;
+        for(unsigned j=0;j<AVP_MAX_COCOONS;j++)a[i].hudview.cocoon_data[j].frame=AVP_COCOON_EMPTY;
+    }
+    roster[0]=&a[0];roster[67]=&a[1];
+    AvpAmp *physical=amp_req();credit.slot=(unsigned)(physical-amp_data);
+    *physical=(AvpAmp){.xpos=0x11234,.ypos=0x23456,.creature=AC_HUMAN,
+        .mode=stun_mode,.timer=30,.energy=5,.flags=(1u<<AMP_STUN)};
+    const u32 generation=avp_amp_slot_generation(credit.slot);
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++){
+        const AvpMpActorNativeState *wide[AVP_LOCAL_MP_MAX_ACTORS]={0};wide[p]=&a[1];
+        physical->energy=5;
+        u32 before=avp_mp_cocoon_credit_before(physical,credit.slot);
+        CHECK(before==generation && generation!=0);
+        physical->energy=-1;
+        avp_mp_cocoon_credit_after(&credit.credit,physical,credit.slot,before,p,PT_ALIEN);
+        CHECK(avp_mp_cocoon_credit_target(&credit.credit,physical,generation,AVP_MP_ACTOR_BIT(p),wide)==(int)p);
+        CHECK(avp_mp_cocoon_credit_target(&credit.credit,physical,generation+1u,AVP_MP_ACTOR_BIT(p),wide)==-3);
+        CHECK(avp_mp_cocoon_credit_target(&credit.credit,physical,generation,0,wide)==AVP_MP_AMP_TARGET_NO_COCOON);
+        avp_mp_cocoon_credit_after(&credit.credit,physical,credit.slot,0,(p+1u)%AVP_LOCAL_MP_MAX_ACTORS,PT_ALIEN);
+        CHECK(credit.credit.actor_plus_one==p+1u);
+    }
+    CHECK(credit.credit.actor_plus_one==68u);
+    /* The nearby non-attacker must not receive the cocoon while the owner
+     * is out of the world. Original death animation still advances. */
+    CHECK(avp_mp_amp_step_targets(roster,AVP_MP_ACTOR_BIT(0),choose_credited,&credit));
+    CHECK(physical->mode==stun_death);
+    CHECK(avp_mp_amp_step_targets(roster,AVP_MP_ACTOR_BIT(0),choose_credited,&credit));
+    CHECK(avp_mp_amp_step_targets(roster,AVP_MP_ACTOR_BIT(0),choose_credited,&credit));
+    CHECK(physical->animframe==2);
+    int timer=physical->timer;u32 old_x=x_pos;s16 old_use=use_cocoon;
+    CHECK(avp_mp_amp_step_targets(roster,AVP_MP_ACTOR_BIT(0),choose_credited,&credit));
+    CHECK(physical->timer==timer-1 && physical->creature==AC_HUMAN && !a[0].hudview.num_cocoons);
+    CHECK(x_pos==old_x && use_cocoon==old_use);
+    /* Owner re-enters while the original timer permits it. Both actors
+     * occupy identical coordinates; only actor 67 receives the HUD entry. */
+    CHECK(avp_mp_amp_step_targets(roster,mask,choose_credited,&credit));
+    CHECK(physical->creature==AC_COCOON && a[1].hudview.num_cocoons==1 && !a[0].hudview.num_cocoons);
+    CHECK(a[1].cocoon_refs[2].generation==generation);
+    /* Non-Alien lethal blow has no recipient and expires normally. */
+    physical=amp_req();credit.slot=(unsigned)(physical-amp_data);
+    *physical=(AvpAmp){.xpos=0x11234,.ypos=0x23456,.creature=AC_HUMAN,
+        .mode=stun_mode,.timer=30,.energy=5,.flags=(1u<<AMP_STUN)};
+    u32 before=avp_mp_cocoon_credit_before(physical,credit.slot);
+    physical->energy=0;avp_mp_cocoon_credit_after(&credit.credit,physical,credit.slot,before,0,PT_HUMAN);
+    CHECK(credit.credit.generation==before && !credit.credit.actor_plus_one);
+    CHECK(avp_mp_amp_step_targets(roster,mask,choose_credited,&credit));
+    CHECK(physical->mode==stun_death);
+    physical->animframe=2;physical->timer=1;
+    CHECK(avp_mp_amp_step_targets(roster,mask,choose_credited,&credit));
+    CHECK(physical->creature==AC_HUMAN && physical->host_static && !a[0].hudview.num_cocoons && a[1].hudview.num_cocoons==1);
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    puts("PASS: lethal stunned-Marine credit all 68 slots; absent owner timer, coincident non-owner isolation, non-Alien expiry and stale generation rejection");
+    return 0;
+}
+typedef struct ScoreFixture {
+    AvpMpScoreCredit credit;
+    AvpMpActorNativeState *actors[AVP_LOCAL_MP_MAX_ACTORS];
+    unsigned slot,target,awards;
+} ScoreFixture;
+static int choose_score_target(void *u,const AvpAmp *a,unsigned slot,
+    AvpMpActorMask mask,const AvpMpActorNativeState *const actors[AVP_LOCAL_MP_MAX_ACTORS])
+{
+    ScoreFixture *f=u;(void)a;(void)mask;(void)actors;
+    return slot==f->slot?(int)f->target:-1;
+}
+static int score_owner_fixture(void *u,const AvpAmp *a,unsigned slot,AvpMpActorNativeState **out)
+{
+    ScoreFixture *f=u;(void)a;
+    if(slot!=f->slot)return 0;
+    int tracked=avp_mp_score_credit_take(&f->credit,avp_amp_slot_generation(slot),f->actors,out);
+    f->awards+=(unsigned)tracked;
+    return tracked;
+}
+static int check_enemy_score_credit(Fixture *f)
+{
+    AvpMpNativeScope scope={0};
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    const s16 species[]={PT_HUMAN,PT_ALIEN,PT_PREDATOR,PT_PREDATOR,PT_PREDATOR,PT_PREDATOR,PT_PREDATOR};
+    const u16 creatures[]={AC_HUMAN,AC_HUMAN,AC_ALIEN,AC_ALIEN,AC_ALIEN,AC_ALIEN,AC_ALIEN};
+    const u16 attack_flags[]={0,0,1u<<AMP_CLOSEHIT,0,1u<<AMP_INVHIT,1u<<AMP_INVHIT,0};
+    const s32 expected[]={35000,50000,40000,35000,10000,0,30000};
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++)for(unsigned k=0;k<7;k++){
+        AvpMpActorNativeState owner=f->actors[0],target=f->actors[0];
+        AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={0};
+        ScoreFixture credit={0};
+        owner.player.player_type=species[k];owner.player.score=k==5?100:30000;
+        owner.player.player_energy=100;owner.player.game_over=0;
+        target.player.player_type=PT_HUMAN;target.player.score=1234;
+        target.player.player_energy=100;target.player.game_over=0;
+        target.player.x_pos=0x60000;target.player.y_pos=0x60000;
+        credit.target=(p+1u)%AVP_LOCAL_MP_MAX_ACTORS;
+        credit.actors[p]=&owner;roster[credit.target]=&target;
+        AvpMpActorMask mask=AVP_MP_ACTOR_BIT(credit.target);
+        if(k&1u){roster[p]=&owner;mask|=AVP_MP_ACTOR_BIT(p);}
+        AvpAmp *a=amp_req();credit.slot=(unsigned)(a-amp_data);
+        *a=(AvpAmp){.xpos=0x18000,.ypos=0x18000,.creature=creatures[k],
+            .mode=chase_player,.energy=5,.oldenergy=5,.flags=(1u<<AMP_KILLABLE)};
+        u32 before=avp_mp_score_credit_before(a,credit.slot);
+        CHECK(before!=0);
+        a->energy=2;a->flags|=(1u<<AMP_PHIT);
+        avp_mp_score_credit_after(&credit.credit,a,credit.slot,before,credit.target,PT_HUMAN);
+        CHECK(!credit.credit.generation);
+        before=avp_mp_score_credit_before(a,credit.slot);
+        a->energy=0;a->flags|=(u16)((1u<<AMP_PHIT)|attack_flags[k]);
+        avp_mp_score_credit_after(&credit.credit,a,credit.slot,before,p,species[k]);
+        CHECK(credit.credit.actor_plus_one==p+1u);
+        /* A second hit on a corpse and a stale generation cannot steal credit. */
+        CHECK(!avp_mp_score_credit_before(a,credit.slot));
+        avp_mp_score_credit_after(&credit.credit,a,credit.slot,0,credit.target,PT_HUMAN);
+        AvpMpActorNativeState *wrong=NULL;
+        CHECK(!avp_mp_score_credit_take(&credit.credit,before+1u,credit.actors,&wrong));
+        CHECK(!wrong && credit.credit.actor_plus_one==p+1u);
+        if(k==6)owner.player.player_type=PT_HUMAN; /* discard incompatible old-species award */
+        const s32 global_score=score;const s16 global_species=player_type;
+        for(unsigned tick=0;tick<20 && !credit.awards;tick++){
+            CHECK(avp_mp_amp_step_targets_with_score(roster,mask,
+                choose_score_target,&credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+            CHECK(target.player.score==1234 && score==global_score && player_type==global_species);
+        }
+        CHECK(credit.awards==1 && !credit.credit.generation);
+        CHECK(owner.player.score==expected[k]);
+        CHECK(avp_mp_amp_step_targets_with_score(roster,mask,
+                choose_score_target,&credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(owner.player.score==expected[k] && credit.awards==1);
+        a->mode=NULL;a->host_static=0;a->aux_ptr=NULL;
+        amp_release(credit.slot+1u);
+    }
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    puts("PASS: 476 native death-score cases across all 68 slots; Marine, Alien, Predator melee/ranged/cloaked penalties and clamp; absent/present owner, species-change discard; non-owner untouched; no duplicates");
+    return 0;
+}
+/* Exercise all five native egg destruction modes via actual opening and
+ * facehugger-release transitions. The target is deliberately not the killer. */
+static int check_egg_score_credit(Fixture *f)
+{
+    AvpMpNativeScope scope={0};
+    AvpMpAmpNativeState baseline;
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    CHECK(avp_mp_amp_native_capture(&baseline));
+    static const AvpAmpTemplate templates[5]={[4]={.creature=AC_FACEHUG,.energy=20}};
+    avp_amp_bind_templates(templates,5);
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++)for(unsigned k=0;k<5;k++){
+        CHECK(avp_mp_amp_native_restore(&baseline));
+        AvpMpActorNativeState owner=f->actors[0],target=f->actors[0];
+        AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={0};
+        ScoreFixture credit={0};
+        owner.player.player_type=k==0?PT_HUMAN:PT_PREDATOR;
+        owner.player.score=1000;owner.player.player_energy=900;owner.player.game_over=0;
+        target.player.player_type=PT_HUMAN;target.player.score=1234;
+        target.player.player_energy=900;target.player.game_over=0;
+        target.player.x_pos=target.player.y_pos=0x28000;
+        credit.target=(p+1u)%AVP_LOCAL_MP_MAX_ACTORS;
+        credit.actors[p]=&owner;roster[credit.target]=&target;
+        AvpMpActorMask mask=AVP_MP_ACTOR_BIT(credit.target);
+        AvpAmp *a=amp_req();credit.slot=(unsigned)(a-amp_data);
+        *a=(AvpAmp){.xpos=0x28000,.ypos=0x28000,.creature=AC_EGG,
+            .astype=3,.mode=eggwait,.energy=20,.oldenergy=20,.ldir=20,.flags=1u<<AMP_KILLABLE};
+        /* k=0: closed destruction, k=1: first opening frame,
+         * k=2: opening continuation, k=3: wait, k=4: spent egg. */
+        if(k){
+            unsigned frames=k==1?1:k==2?2:k==3?5:27;
+            for(unsigned t=0;t<frames;t++){
+                CHECK(avp_mp_amp_step_targets_with_score(roster,mask,choose_score_target,
+                    &credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+                CHECK(!credit.awards && a->energy==20 && a->mode);
+            }
+        }else a->ldir=0;
+        u32 before=avp_mp_score_credit_before(a,credit.slot);
+        CHECK(before);
+        a->energy=0;a->flags|=(u16)((1u<<AMP_PHIT)|(k==2?(1u<<AMP_CLOSEHIT):0)|
+                                  (k>=3?(1u<<AMP_INVHIT):0));
+        avp_mp_score_credit_after(&credit.credit,a,credit.slot,before,p,owner.player.player_type);
+        CHECK(avp_mp_amp_native_egg_score_due(a));
+        const s32 global_score=score;const s16 global_species=player_type;
+        /* Even if the chosen target is Alien the dead egg must be resolved. */
+        target.player.player_type=PT_ALIEN;
+        CHECK(avp_mp_amp_step_targets_with_score(roster,mask,choose_score_target,
+            &credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+        const s32 expected=k==0?1300:k==1?1150:k==2?1300:400;
+        CHECK(credit.awards==1 && !credit.credit.generation);
+        CHECK(owner.player.score==expected && target.player.score==1234);
+        CHECK(score==global_score && player_type==global_species);
+        CHECK(a->host_static && !a->mode && a->astype==56 && a->animframe==5);
+        CHECK(avp_mp_amp_step_targets_with_score(roster,mask,choose_score_target,
+            &credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(credit.awards==1 && owner.player.score==expected);
+    }
+    /* A lethal hit that starts opening is not the destruction frame.
+     * Preserve ownership during the intervening native opening decision. */
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++){
+        CHECK(avp_mp_amp_native_restore(&baseline));
+        AvpMpActorNativeState owner=f->actors[0],target=f->actors[0];
+        AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={0};
+        ScoreFixture credit={0};
+        owner.player.player_type=PT_PREDATOR;owner.player.score=1000;
+        target.player.player_type=PT_HUMAN;target.player.score=1234;
+        target.player.player_energy=900;target.player.game_over=0;
+        target.player.x_pos=target.player.y_pos=0x28000;
+        credit.target=(p+1u)%AVP_LOCAL_MP_MAX_ACTORS;
+        credit.actors[p]=&owner;roster[credit.target]=&target;
+        AvpMpActorMask mask=AVP_MP_ACTOR_BIT(credit.target);
+        AvpAmp *a=amp_req();credit.slot=(unsigned)(a-amp_data);
+        *a=(AvpAmp){.xpos=0x28000,.ypos=0x28000,.creature=AC_EGG,
+            .astype=3,.mode=eggwait,.energy=20,.ldir=20,.flags=1u<<AMP_KILLABLE};
+        u32 before=avp_mp_score_credit_before(a,credit.slot);
+        a->energy=0;a->flags|=1u<<AMP_PHIT;
+        avp_mp_score_credit_after(&credit.credit,a,credit.slot,before,p,PT_PREDATOR);
+        CHECK(!avp_mp_amp_native_egg_score_due(a));
+        CHECK(avp_mp_amp_step_targets_with_score(roster,mask,choose_score_target,
+            &credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(!credit.awards && credit.credit.actor_plus_one==p+1u && owner.player.score==1000);
+        CHECK(avp_mp_amp_native_egg_score_due(a));
+        CHECK(avp_mp_amp_step_targets_with_score(roster,mask,choose_score_target,
+            &credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(credit.awards==1 && owner.player.score==1150 && target.player.score==1234);
+        CHECK(a->host_static && a->astype==56);
+    }
+    /* Queen death is a campaign state transition, not a do_score call. */
+    CHECK(avp_mp_amp_native_restore(&baseline));
+    AvpMpActorNativeState target=f->actors[0];
+    target.player.player_type=PT_HUMAN;target.player.score=1234;
+    target.player.player_energy=900;target.player.game_over=0;
+    AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={&target};
+    ScoreFixture credit={0};
+    AvpAmp *a=amp_req();credit.slot=(unsigned)(a-amp_data);
+    *a=(AvpAmp){.creature=AC_AQUEEN,.astype=50,.energy=0,.flags=1u<<AMP_PHIT};
+    lockxxx(a);
+    for(unsigned tick=0;tick<8;tick++){
+        CHECK(!avp_mp_amp_native_death_score_due(a));
+        CHECK(avp_mp_amp_step_targets_with_score(roster,AVP_MP_ACTOR_BIT(0),choose_score_target,
+            &credit,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(target.player.score==1234 && !credit.awards);
+    }
+    CHECK(a->astype==57);
+    avp_amp_set_queen_kill_score(1);
+    avp_amp_mp_set_campaign_type(PT_HUMAN);
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++){
+        CHECK(avp_mp_amp_native_restore(&baseline));
+        AvpMpActorNativeState killer=f->actors[0],other=f->actors[0];
+        killer.player.player_type=PT_PREDATOR;killer.player.score=1000000;
+        other.player.player_type=PT_HUMAN;other.player.score=1234;
+        other.player.player_energy=900;other.player.game_over=0;other.access_level=9;
+        AvpMpActorNativeState *members[AVP_LOCAL_MP_MAX_ACTORS]={0};
+        ScoreFixture c={0};c.target=(p+1u)%AVP_LOCAL_MP_MAX_ACTORS;
+        c.actors[p]=&killer;members[c.target]=&other;
+        AvpAmp *q=amp_req();c.slot=(unsigned)(q-amp_data);
+        *q=(AvpAmp){.creature=AC_AQUEEN,.astype=50,.energy=3000,.flags=1u<<AMP_KILLABLE};
+        lockxxx(q);
+        u32 before=avp_mp_score_credit_before(q,c.slot);q->energy=0;
+        q->flags|=1u<<AMP_PHIT;
+        avp_mp_score_credit_after(&c.credit,q,c.slot,before,p,PT_PREDATOR);
+        for(unsigned i=0;i<8;i++)CHECK(avp_mp_amp_step_targets_with_score(members,AVP_MP_ACTOR_BIT(c.target),choose_score_target,&c,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(c.awards==1 && killer.player.score==1100000 && other.player.score==1234 && q->astype==57 && !q->host_static);
+        other.access_level=10;
+        for(unsigned i=0;i<12 && q->energy!=1000;i++)CHECK(avp_mp_amp_step_targets_with_score(members,AVP_MP_ACTOR_BIT(c.target),choose_score_target,&c,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(q->energy==1000 && c.awards==1 && killer.player.score==1100000);
+        before=avp_mp_score_credit_before(q,c.slot);q->energy=0;q->flags|=1u<<AMP_PHIT;
+        avp_mp_score_credit_after(&c.credit,q,c.slot,before,p,PT_PREDATOR);
+        for(unsigned i=0;i<10;i++)CHECK(avp_mp_amp_step_targets_with_score(members,AVP_MP_ACTOR_BIT(c.target),choose_score_target,&c,NULL,NULL,NULL,NULL,score_owner_fixture));
+        CHECK(c.awards==2 && killer.player.score==1150000 && other.player.score==1234 && q->host_static);
+    }
+    avp_amp_mp_set_campaign_type(-1);avp_amp_set_queen_kill_score(0);
+    puts("PASS: Queen score 100000+50000 ranged Predator across 68 absent Predator attacker slots, original Marine campaign progression and non-owner score preserved");
+    avp_amp_bind_templates(NULL,0);
+    CHECK(avp_mp_amp_native_restore(&baseline));
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    puts("PASS: 408 native egg score cases across 68 slots and five destruction modes plus delayed opening; non-owner untouched; Queen death does not award score");
+    return 0;
+}
+/* Actual native player_weapon, disc/flame modes, bolt child creation and
+ * explosion AreaDamage, followed by the real scoped death score visitor. */
+typedef struct DelayedFixture {
+    AvpMpScoreCredit launched[AVP_NUM_AMPS],killed[AVP_NUM_AMPS];
+    AvpMpDelayedScoreWatch watch;
+    AvpMpActorNativeState *actors[AVP_LOCAL_MP_MAX_ACTORS];
+    unsigned shooter,target,child_slot,awards;
+} DelayedFixture;
+static void delayed_spawn(void *u,const AvpAmp *a)
+{
+    DelayedFixture *d=u;unsigned slot=(unsigned)(a-amp_data);
+    avp_mp_projectile_credit_register(&d->launched[slot],slot,d->shooter,player_type);
+}
+static void delayed_child(void *u,const AvpAmp *p,const AvpAmp *e)
+{
+    DelayedFixture *d=u;unsigned slot=(unsigned)(p-amp_data),child=(unsigned)(e-amp_data);
+    const AvpMpScoreCredit *c=&d->launched[slot];
+    if(avp_mp_score_credit_matches(c,avp_amp_slot_generation(slot))){
+        avp_mp_projectile_credit_register(&d->launched[child],child,c->actor_plus_one-1u,c->species);
+        d->child_slot=child;
+    }
+}
+static void delayed_scope(void *u,const AvpAmp *a,unsigned level,int entering)
+{
+    DelayedFixture *d=u;unsigned slot=(unsigned)(a-amp_data);(void)level;
+    if(entering)avp_mp_delayed_score_begin(&d->watch,&d->launched[slot],slot,amp_data);
+    else avp_mp_delayed_score_end(&d->watch,d->killed,amp_data);
+}
+static int delayed_target(void *u,const AvpAmp *a,unsigned slot,
+    AvpMpActorMask mask,const AvpMpActorNativeState *const actors[AVP_LOCAL_MP_MAX_ACTORS])
+{
+    DelayedFixture *d=u;(void)a;(void)mask;(void)actors;
+    return avp_mp_score_credit_matches(&d->launched[slot],avp_amp_slot_generation(slot)) ||
+        avp_mp_score_credit_matches(&d->killed[slot],avp_amp_slot_generation(slot)) ? (int)d->target:-1;
+}
+static int delayed_owner(void *u,const AvpAmp *a,unsigned slot,AvpMpActorNativeState **out)
+{
+    DelayedFixture *d=u;
+    if(avp_mp_amp_native_barrel_score_due(a))
+        avp_mp_barrel_credit_preserve(&d->launched[slot],&d->killed[slot],avp_amp_slot_generation(slot));
+    int tracked=avp_mp_score_credit_take(&d->killed[slot],avp_amp_slot_generation(slot),d->actors,out);
+    d->awards+=(unsigned)tracked;return tracked;
+}
+static int check_delayed_score(Fixture *f)
+{
+    AvpMpNativeScope scope={0};
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    /* Independent world/slot allocation state for each scenario. */
+    AvpMpAmpNativeState baseline;
+    CHECK(avp_mp_amp_native_capture(&baseline));
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++)for(unsigned k=0;k<5;k++){
+        CHECK(avp_mp_amp_native_restore(&baseline));
+        DelayedFixture d={0};
+        AvpMpActorNativeState owner=f->actors[0],target=f->actors[0];
+        AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={0};
+        d.shooter=p;d.target=(p+1u)%AVP_LOCAL_MP_MAX_ACTORS;d.child_slot=AVP_NUM_AMPS;
+        owner.player.player_type=k==1?PT_HUMAN:PT_PREDATOR;owner.player.score=40000;
+        owner.player.player_energy=900;owner.player.game_over=0;
+        target.player.player_type=PT_HUMAN;target.player.score=1234;
+        target.player.player_energy=900;target.player.game_over=0;
+        target.player.x_pos=target.player.y_pos=0x48000;
+        roster[d.target]=&target;d.actors[p]=&owner;
+        const unsigned victims=k==3?2u:1u;
+        unsigned slots[2];
+        for(unsigned i=0;i<victims;i++){
+            AvpAmp *v=amp_req();slots[i]=(unsigned)(v-amp_data);
+            *v=(AvpAmp){.xpos=0x28000+(s32)(i*0x10000),.ypos=0x28000,
+                .creature=AC_ALIEN,.mode=chase_player,.energy=5,.oldenergy=5,.flags=1u<<AMP_KILLABLE};
+            amp_setgrid(v);
+        }
+        avp_amp_set_mp_projectile_hooks(delayed_spawn,NULL,delayed_child,NULL,&d);
+        const s16 old_type=player_type;const u16 old_invis=invisflag;
+        const u32 old_x=x_pos,old_y=y_pos;
+        player_type=owner.player.player_type;invisflag=k==2?(1u<<AMP_INVHIT):0;
+        x_pos=y_pos=0x28000;
+        AvpAmp *projectile=player_weapon(0x4000,0,k==1?1u:k>=2?2u:0u,0,0,0);
+        unsigned projectile_slot=(unsigned)(projectile-amp_data);
+        CHECK(d.launched[projectile_slot].actor_plus_one==p+1u);
+        player_type=old_type;invisflag=old_invis;x_pos=old_x;y_pos=old_y;
+        projectile->xpos=projectile->ypos=0x28000;
+        projectile->xvector=k==3?0:0x1000;projectile->yvector=0;
+        projectile->timer=0;projectile->mode=k==0||k==4?discmove:flame_on;
+        if(k==4){ /* invalid generation: the old launcher cannot own a reused slot */
+            d.launched[projectile_slot].generation++;
+            CHECK(!avp_mp_score_credit_matches(&d.launched[projectile_slot],avp_amp_slot_generation(projectile_slot)));
+            delayed_scope(&d,projectile,4,1);discmove(projectile);delayed_scope(&d,projectile,4,0);
+            CHECK(amp_data[slots[0]].energy<=0 && !d.killed[slots[0]].actor_plus_one);
+        }else{
+            for(unsigned tick=0;tick<32 && d.awards<victims;tick++){
+                CHECK(avp_mp_amp_step_targets_with_score(roster,AVP_MP_ACTOR_BIT(d.target),
+                    delayed_target,&d,NULL,NULL,delayed_scope,NULL,delayed_owner));
+                CHECK(target.player.score==1234);
+            }
+            CHECK(d.awards==victims);
+            CHECK(owner.player.score==(k==1?50000:k==2?20000:k==3?50000:45000));
+            if(k==3)CHECK(d.child_slot<AVP_NUM_AMPS && d.launched[d.child_slot].actor_plus_one==p+1u &&
+                d.launched[d.child_slot].species==PT_PREDATOR);
+        }
+        avp_amp_set_mp_projectile_hooks(NULL,NULL,NULL,NULL,NULL);
+    }
+    CHECK(avp_mp_amp_native_restore(&baseline));
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    puts("PASS: 340 delayed projectile cases across all 68 slots; disc, flame, cloaked bolt, two-victim bolt splash, stale generation; absent shooter and native scores");
+    return 0;
+}
+/* Real drum/gas destruction modes and two successive native blasts. */
+static int check_barrel_chain_score(Fixture *f)
+{
+    AvpMpNativeScope scope={0};
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    AvpMpAmpNativeState baseline;
+    CHECK(avp_mp_amp_native_capture(&baseline));
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++)for(unsigned k=0;k<2;k++){
+        CHECK(avp_mp_amp_native_restore(&baseline));
+        DelayedFixture d={0};
+        AvpMpActorNativeState owner=f->actors[0],target=f->actors[0];
+        AvpMpActorNativeState *roster[AVP_LOCAL_MP_MAX_ACTORS]={0};
+        d.shooter=p;d.target=(p+1u)%AVP_LOCAL_MP_MAX_ACTORS;d.child_slot=AVP_NUM_AMPS;
+        owner.player.player_type=k?PT_PREDATOR:PT_HUMAN;owner.player.score=40000;
+        owner.player.player_energy=900;owner.player.game_over=0;
+        target.player.player_type=PT_HUMAN;target.player.score=1234;
+        target.player.player_energy=900;target.player.game_over=0;
+        target.player.x_pos=target.player.y_pos=0x48000;
+        roster[d.target]=&target;d.actors[p]=&owner;
+        unsigned slots[3];
+        for(unsigned i=0;i<3;i++){
+            AvpAmp *a=amp_req();slots[i]=(unsigned)(a-amp_data);
+            *a=(AvpAmp){.xpos=0x28000+(s32)(i*0x10000),.ypos=0x28000,
+                .creature=i==2?AC_ALIEN:(i==k?AC_DRUM:AC_GAS),
+                .mode=i==2?chase_player:avp_amp_builtin_mode_for_def(i==k?20u:22u),
+                .energy=5,.oldenergy=5,.flags=1u<<AMP_KILLABLE};
+            amp_setgrid(a);
+        }
+        avp_amp_set_mp_projectile_hooks(delayed_spawn,NULL,delayed_child,NULL,&d);
+        /* Simulate the direct weapon-pass boundary; subsequent destruction,
+         * area damage and score execute native modes. */
+        AvpAmp *a=&amp_data[slots[0]];
+        u32 before=avp_mp_score_credit_before(a,slots[0]);
+        a->energy=-1;a->flags|=(1u<<AMP_PHIT)|(k?(1u<<AMP_INVHIT):0u);
+        avp_mp_score_credit_after(&d.killed[slots[0]],a,slots[0],before,p,owner.player.player_type);
+        for(unsigned tick=0;tick<40 && d.awards<3u;tick++){
+            CHECK(avp_mp_amp_step_targets_with_score(roster,AVP_MP_ACTOR_BIT(d.target),
+                delayed_target,&d,NULL,NULL,delayed_scope,NULL,delayed_owner));
+            CHECK(target.player.score==1234);
+        }
+        CHECK(d.awards==3u);
+        CHECK(owner.player.score==(k?19800:50100));
+        CHECK(d.child_slot<AVP_NUM_AMPS && d.launched[d.child_slot].actor_plus_one==p+1u);
+        avp_amp_set_mp_projectile_hooks(NULL,NULL,NULL,NULL,NULL);
+    }
+    CHECK(avp_mp_amp_native_restore(&baseline));
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    puts("PASS: 136 drum/gas chain cases across all 68 actor slots; two successive native blasts, original barrel and Alien score, cloak penalty, absent owner, non-owner untouched");
+    return 0;
+}
+static int check_cross_world_cocoon(Fixture *f)
+{
+    AvpMpSession s={0};
+    AvpMpActorNativeState actors[AVP_LOCAL_MP_MAX_ACTORS];
+    AvpMpActorNativeState before,host_before,host_after;
+    CHECK(avp_mp_actor_native_capture(&host_before));
+    avp_local_mp_defaults(&s.setup);
+    s.setup.players=4;s.setup.bot_count=64;s.running=1;
+    s.backend.enter_world=cocoon_join;s.backend.exit_world=cocoon_exit;
+    s.worlds[0]=(AvpMpActiveWorld){s.setup.campaign,3,AVP_MP_ACTOR_VALID_MASK,&f->worlds[0],0};
+    s.worlds[1]=(AvpMpActiveWorld){s.setup.campaign,4,0,&f->worlds[1],0};
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++){
+        actors[p]=f->actors[1];
+        actors[p].player.player_energy=0;actors[p].player.max_energy=900;
+        actors[p].player.player_dead=actors[p].player.game_over=actors[p].player.key_lock=1;
+        actors[p].player.score=1000u+p;
+        actors[p].hudview.num_cocoons=3;
+        actors[p].hudview.cocoon_data[0]=(AvpCocoonState){7,12,3,0x18000,0x28000};
+        actors[p].hudview.cocoon_data[1]=(AvpCocoonState){13,34,3,0x28000,0x18000};
+        actors[p].hudview.cocoon_data[2]=(AvpCocoonState){17,56,4,0x21234,0x34567};
+        actors[p].hudview.use_cocoon=1;
+        s.player[p]=&actors[p];s.setup.level[p]=3;
+    }
+    /* A distinct same-cell cocoon must remain untouched. Allocate through
+     * the real allocator, not by writing into a free AMP slot. */
+    AvpMpNativeScope scope={0};
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    AvpAmp *decoy=amp_req();
+    const unsigned decoy_slot=(unsigned)(decoy-amp_data);
+    *decoy=(AvpAmp){.xpos=0x22345,.ypos=0x35678,.creature=AC_COCOON,
+        .astype=18,.animseq=AS_STAND,.host_static=1};
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    const AvpAmp decoy_before=f->worlds[1].amp.actors[decoy_slot];
+    const unsigned grid=3u*64u+2u,obj=3u*128u+4u;
+    /* Keep the source context allocated during the last transfer. */
+    s.backend.destroy_world=cocoon_destroy;
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++){
+        AvpMpRespawnPlan plan;
+        CHECK(avp_mp_respawn_plan(&actors[p],0,s.setup.campaign,0,&plan));
+        CHECK(plan.kind==AVP_MP_RESPAWN_COCOON && plan.target_level==4);
+        CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+        AvpAmp *physical=amp_req();
+        const unsigned slot=(unsigned)(physical-amp_data);
+        CHECK(slot!=decoy_slot);
+        *physical=(AvpAmp){.xpos=0x21234,.ypos=0x34567,.creature=AC_COCOON,
+            .astype=18,.animseq=AS_STAND,.host_static=1};
+        collmap[grid]=(u16)((p&1u)?decoy_slot+1u:slot+1u);
+        unsigned owner=(p&1u)?decoy_slot+1u:slot+1u;
+        objmap[obj]=(u8)(owner>>8);objmap[obj+1]=(u8)owner;
+        CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+        const AvpAmp physical_before=f->worlds[1].amp.actors[slot];
+        actors[p].cocoon_refs[2]=(AvpMpCocoonRef){f->worlds[1].amp.slot_generation[slot],slot};
+        actors[p].cocoon_refs[0]=(AvpMpCocoonRef){101u,9u};
+        actors[p].cocoon_refs[1]=(AvpMpCocoonRef){102u,10u};
+        before=actors[p];
+        unsigned sounds=cocoon_sound_events;
+        new_level=12;new_x=123;new_y=456;
+        cocoon_refuse=1;
+        CHECK(avp_mp_cocoon_respawn_transfer(&s,p,&plan)==0);
+        CHECK(!memcmp(&before,&actors[p],sizeof before));
+        CHECK(s.setup.level[p]==3 && cocoon_sound_events==sounds);
+        CHECK(!memcmp(&physical_before,&f->worlds[1].amp.actors[slot],sizeof physical_before));
+        cocoon_refuse=0;
+        CHECK(avp_mp_cocoon_respawn_transfer(&s,p,&plan)==1);
+        CHECK(s.setup.level[p]==4 && cocoon_sound_events==sounds+1);
+        CHECK(actors[p].player.player_energy==900 && actors[p].player.score==(s32)(1000u+p));
+        CHECK(!actors[p].player.player_dead && !actors[p].player.game_over && !actors[p].player.key_lock);
+        CHECK(actors[p].player.x_pos==((p&1u)?0x48000u:0x28000u));
+        CHECK(actors[p].player.y_pos==((p&1u)?0x18000u:0x38000u));
+        const AvpAmp *hatched=&f->worlds[1].amp.actors[slot];
+        CHECK(hatched->creature==AC_EGG && hatched->astype==56 && hatched->animframe==5);
+        CHECK(hatched->host_static && !hatched->mode && hatched->xpos==0x28000 && hatched->ypos==0x38000);
+        CHECK(!memcmp(&decoy_before,&f->worlds[1].amp.actors[decoy_slot],sizeof decoy_before));
+        CHECK(f->worlds[1].amp.collmap[grid]==((p&1u)?decoy_slot+1u:0u));
+        CHECK((((unsigned)f->worlds[1].amp.objmap[obj]<<8)|f->worlds[1].amp.objmap[obj+1])==((p&1u)?decoy_slot+1u:0u));
+        CHECK(actors[p].hudview.num_cocoons==2 && !actors[p].hudview.use_cocoon);
+        CHECK(!actors[p].cocoon_refs[0].generation && actors[p].cocoon_refs[1].generation==101u &&
+              actors[p].cocoon_refs[2].generation==102u && actors[p].cocoon_refs[2].slot==10u);
+        CHECK(!memcmp(&actors[p].hudview.cocoon_data[2],&before.hudview.cocoon_data[1],sizeof(AvpCocoonState)));
+        CHECK(!memcmp(&actors[p].hudview.cocoon_data[1],&before.hudview.cocoon_data[0],sizeof(AvpCocoonState)));
+        CHECK(actors[p].hudview.cocoon_data[0].frame!=17);
+        CHECK(!memcmp(&actors[p].weapon,&before.weapon,sizeof before.weapon));
+        CHECK(new_level==12 && new_x==123 && new_y==456);
+        CHECK(avp_mp_cocoon_respawn_transfer(&s,p,&plan)==0 && cocoon_sound_events==sounds+1);
+        CHECK(avp_mp_actor_native_capture(&host_after));
+        CHECK(!memcmp(&host_before,&host_after,sizeof host_before));
+        if(p+1u<AVP_LOCAL_MP_MAX_ACTORS)CHECK(actors[p+1u].hudview.num_cocoons==3);
+    }
+    CHECK(s.worlds[1].member_mask==AVP_MP_ACTOR_VALID_MASK);
+    /* Ambiguous identical coordinates and missing matches are conservative
+     * no-ops; a valid unique same-world hatch uses the same helper. */
+    CHECK(avp_mp_native_world_enter(&scope,&f->worlds[1]));
+    CHECK(avp_mp_native_actor_enter(&scope,&actors[0]));
+    AvpCocoonState c={17,0,4,0x12345,0x23456};
+    CHECK(!avp_mp_hatch_consumed_cocoon(&c));
+    AvpAmp *first=amp_req(),*second=amp_req();
+    *first=(AvpAmp){.xpos=(s32)c.x,.ypos=(s32)c.y,.creature=AC_COCOON,.astype=18,.host_static=1,.animseq=AS_STAND};
+    *second=*first;
+    CHECK(!avp_mp_hatch_consumed_cocoon(&c));
+    CHECK(first->creature==AC_COCOON && second->creature==AC_COCOON);
+    second->xpos+=1;
+    CHECK(avp_mp_hatch_consumed_cocoon(&c));
+    CHECK(first->creature==AC_EGG && second->creature==AC_COCOON);
+    CHECK(!avp_mp_hatch_consumed_cocoon(&c));
+    CHECK(avp_mp_native_actor_leave(&scope,&actors[0]));
+    CHECK(avp_mp_native_world_leave(&scope,&f->worlds[1]));
+    puts("PASS: 68 cross-world cocoon respawns, 68 refused joins, 68 physical hatches, grid ownership, same-cell decoys, ambiguous/missing matches, same-world hatch and host restoration");
+    return 0;
 }
 int main(void)
 {
@@ -310,7 +945,21 @@ int main(void)
     setup.level[0]=setup.level[1]=3;setup.level[2]=setup.level[3]=4;
     CHECK(avp_mp_session_start(&session,&setup,&backend,&host));
     CHECK(avp_mp_session_world_count(&session)==2);
+    AvpMpWorldPresentationHistory expected[2]={0};
+    for(unsigned k=0;k<2;k++){
+        const AvpMpNativeWorld *w=session.worlds[k].context;
+        avp_mp_world_presentation_capture(&expected[k],w->amp.actors,
+            w->amp.slot_generation,w->map->bytes+8,w->map->width,w->map->height,
+            w->map->level,1);
+    }
     CHECK(avp_mp_session_tick(&session,commands));
+    for(unsigned k=0;k<2;k++){
+        const AvpMpNativeWorld *w=session.worlds[k].context;
+        CHECK(avp_mp_world_presentation_matches(&w->presentation,w->map->level,
+              w->map->width,w->map->height,session.tick));
+        CHECK(memcmp(&w->presentation,&expected[k],sizeof expected[k])==0);
+    }
+    puts("PASS: two native worlds retain their own pre-tick AMP/door snapshots");
     CHECK(f.tick_actors[0]==1&&f.tick_actors[1]==1&&
           f.tick_actors[2]==1&&f.tick_actors[3]==1);
     CHECK(f.tick_levels[0]==1&&f.tick_levels[1]==1);
@@ -661,6 +1310,27 @@ int main(void)
         CHECK(private_acid_events==3u);
         CHECK(private_acid_by_player[1]==0u); /* Alien is immune */
         CHECK(private_acid_by_player[2]==0u); /* another level */
+        /* High slots must not alias any of the low 64 contact bits. */
+        {
+            AvpMpActorNativeState high[2]={*roster[3],*roster[3]};
+            AvpMpActorNativeState *wide[AVP_LOCAL_MP_MAX_ACTORS]={0};
+            const AvpMpActorMask mask=AVP_MP_ACTOR_BIT(64u)|AVP_MP_ACTOR_BIT(67u);
+            wide[64]=&high[0];wide[67]=&high[1];
+            high[0].player.player_energy=high[1].player.player_energy=200;
+            CHECK(avp_mp_native_world_enter(&scope,w));
+            CHECK(avp_mp_amp_step_targets_local_acid(wide,mask,choose_living,NULL,
+                      w->acid_contact_masks,private_acid_observer));
+            CHECK(avp_mp_native_world_leave(&scope,w));
+            CHECK(w->acid_contact_masks[2]==mask);
+            CHECK(private_acid_by_player[64]==1u && private_acid_by_player[67]==1u);
+            CHECK(high[0].player.player_energy==197 && high[1].player.player_energy==197);
+            CHECK(avp_mp_native_world_enter(&scope,w));
+            CHECK(avp_mp_amp_step_targets_local_acid(wide,mask,choose_living,NULL,
+                      w->acid_contact_masks,private_acid_observer));
+            CHECK(avp_mp_native_world_leave(&scope,w));
+            CHECK(private_acid_by_player[64]==1u && private_acid_by_player[67]==1u);
+            CHECK(high[0].player.player_energy==194 && high[1].player.player_energy==194);
+        }
         CHECK(avp_mp_actor_native_capture(&after_actor));
         CHECK(memcmp(&host_actor,&after_actor,sizeof(host_actor))==0);
     }
@@ -707,7 +1377,48 @@ int main(void)
         CHECK(passenger->player.player_energy!=before);
         CHECK(f.vent_mask==0u);
     }
+    {
+        AvpMpActorNativeState *victim=session.player[0],*other=session.player[3];
+        AvpMpNativeWorld *w=avp_mp_session_player_world(&session,0)->context;
+        AvpMpNativeScope scope={0};
+        CHECK(victim && other && w);
+        victim->player.player_energy=200;victim->player.game_over=0;
+        other->player.player_energy=200;other->player.game_over=0;
+        victim->player.x_pos=other->player.x_pos=0x000a8000u;
+        victim->player.y_pos=other->player.y_pos=0x000b8000u;
+        CHECK(avp_mp_native_world_enter(&scope,w));
+        amp_data[1].host_static=0; amp_data[1].mode=targeted_mode;
+        amp_data[2].mode=avp_amp_builtin_mode_for_def(52u);
+        amp_data[2].astype=52; amp_data[2].host_static=0;
+        amp_data[2].creature=AC_ALIEN; amp_data[2].xpos=0x000a8000;
+        amp_data[2].ypos=0x000b8000; amp_data[2].flags=0;
+        CHECK(avp_mp_native_world_leave(&scope,w));
+        memset(w->acid_contact_masks,0,sizeof w->acid_contact_masks);
+        host.on_acid_contact=private_acid_observer;
+        avp_mp_life_wait(&f.respawn_life[0]);avp_mp_life_resumed(&f.respawn_life[0]);
+        unsigned visits=targeted_mode_visits;
+        CHECK(avp_mp_session_tick(&session,commands));
+        CHECK(victim->player.player_energy==200);
+        CHECK(targeted_mode_visits>visits);
+        CHECK(!(w->acid_contact_masks[2]&AVP_MP_ACTOR_BIT(0)));
+        for(unsigned i=0;i<63;i++)avp_mp_life_display_step(&f.respawn_life[0]);
+        CHECK(avp_mp_session_tick(&session,commands));
+        CHECK(victim->player.player_energy==200);
+        CHECK(!(w->acid_contact_masks[2]&AVP_MP_ACTOR_BIT(0)));
+        avp_mp_life_display_step(&f.respawn_life[0]);
+        CHECK(avp_mp_session_tick(&session,commands));
+        CHECK(victim->player.player_energy<200);
+        CHECK(w->acid_contact_masks[2]&AVP_MP_ACTOR_BIT(0));
+        puts("PASS: respawning positive-health actor excluded from enemy and acid visitor until final fade field");
+    }
     avp_mp_session_stop(&session);
+    CHECK(check_cross_world_cocoon(&f)==0);
+    CHECK(check_owned_cocoons(&f)==0);
+    CHECK(check_cocoon_credit(&f)==0);
+    CHECK(check_enemy_score_credit(&f)==0);
+    CHECK(check_egg_score_credit(&f)==0);
+    CHECK(check_delayed_score(&f)==0);
+    CHECK(check_barrel_chain_score(&f)==0);
     puts("PASS: native multiworld session, Alien player acid immunity, other species acid contact, death isolation, source AMP parity and host restoration");
     return 0;
 }

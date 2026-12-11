@@ -1,8 +1,13 @@
+#include "prototype_material_r874.h"
 #include "jaguar/avp_gpu/world_scene_packet.h"
 #include "jaguar/avp_gpu/state.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(AVP_WORLD_PACK_FORCE_SCALAR) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <tmmintrin.h>
+#define AVP_WORLD_PACK_SSSE3 1
+#endif
 
 static int avp_world_image_valid(const AvpGpuRgbImage *image)
 {
@@ -69,6 +74,7 @@ void avp_world_scene_invalidate(AvpWorldScenePacket *p)
     /* An old complete packet must never be accidentally consumed for a
      * computer-screen frame, failed allocation, or invalid viewpoint. */
     p->map_width=p->map_height=0u;
+    memset(p->aperture_r869,0,sizeof(p->aperture_r869));
     if (p->columns)
         memset(p->columns,0,(size_t)p->width*sizeof(*p->columns));
 }
@@ -113,12 +119,12 @@ int avp_world_scene_begin(AvpWorldScenePacket *p,const AvpAvpGpuState *state,
     for (uint32_t i=0;i<256u;i++) {
         unsigned file=0,index=0;
         wall[i]=flat[i]=window[i]=AVP_WORLD_SCENE_INVALID_SLOT;
-        rotation[i]=(uint8_t)avp_gpu_flat_texture_rotation(level,(uint8_t)i);
-        if (avp_gpu_wall_texture_file(level,(uint8_t)i,&file) &&
+        rotation[i]=(uint8_t)avp_material_flat_texture_rotation_r874(state,level,(uint8_t)i);
+        if (avp_material_wall_texture_file_r874(state,level,(uint8_t)i,&file) &&
             file<AVP_WORLD_SCENE_PANELS &&
             avp_world_image_valid(&state->panel_tex[file])) {
             uint32_t slot=file;
-            if (file==16u && avp_gpu_wall_notice_index(level,(uint8_t)i,&index) &&
+            if (file==16u && avp_material_wall_notice_index_r874(state,level,(uint8_t)i,&index) &&
                 index<AVP_WORLD_SCENE_SIGNS &&
                 (avp_world_image_valid(&state->notice_tex[index]) ||
                  (hires && state->host_notice_tex &&
@@ -126,11 +132,11 @@ int avp_world_scene_begin(AvpWorldScenePacket *p,const AvpAvpGpuState *state,
                 slot=AVP_WORLD_SCENE_PANELS+index;
             wall[i]=(uint16_t)slot;
         }
-        if (avp_gpu_flat_texture_file(level,(uint8_t)i,&file) &&
+        if (avp_material_flat_texture_file_r874(state,level,(uint8_t)i,&file) &&
             file<AVP_WORLD_SCENE_PANELS &&
             avp_world_image_valid(&state->panel_tex[file]))
             flat[i]=(uint16_t)file;
-        if (avp_gpu_wall_window_pair_file(level,(uint8_t)i,&file) &&
+        if (avp_material_wall_window_pair_file_r874(state,level,(uint8_t)i,&file) &&
             file>=74u && file<=86u && state->window_pair_loaded[file-74u])
             window[i]=(uint16_t)(file-74u); /* index into window_pairs */
     }
@@ -149,6 +155,8 @@ int avp_world_scene_begin(AvpWorldScenePacket *p,const AvpAvpGpuState *state,
     p->editor_world_only=(uint32_t)!!state->map_editor_world_only;
     p->editor_pitch=state->map_editor_pitch;
     memcpy(p->image,images,sizeof(images));
+    for(unsigned i=0;i<AVP_WORLD_SCENE_PANELS;i++)
+        p->aperture_r869[i]=avp_material_aperture_r890(state,i);
     memcpy(p->wall_image,wall,sizeof(wall));
     memcpy(p->flat_image,flat,sizeof(flat));
     memcpy(p->wall_window_pair,window,sizeof(window));
@@ -204,6 +212,42 @@ int avp_world_scene_complete(const AvpWorldScenePacket *p)
     return 1;
 }
 
+/* R717: RGB triples have a 3-byte stride, while the GPU consumes 32-bit
+ * words. SSSE3 shuffles four groups of four pixels from exactly 48 bytes.
+ * No overread at the end of an image; scalar tail and runtime CPU dispatch.
+ * CRY16 packing below uses ordinary vectorizable loops on all architectures. */
+#if defined(AVP_WORLD_PACK_SSSE3)
+__attribute__((target("ssse3")))
+static size_t avp_world_pack_rgb_ssse3(const AvpGpuRgbImage *src,
+                                       uint32_t *dst,size_t pixels)
+{
+    const __m128i shuffle=_mm_setr_epi8(2,1,0,-1,5,4,3,-1,
+                                        8,7,6,-1,11,10,9,-1);
+    const __m128i zero=_mm_setzero_si128();
+    const __m128i opaque=_mm_set1_epi32((int)0xff000000u);
+    size_t i=0u;
+    for(;pixels-i>=16u;i+=16u){
+        const uint8_t *p=src->rgb+i*3u;
+        const __m128i a=_mm_loadu_si128((const __m128i *)(const void *)p);
+        const __m128i b=_mm_loadu_si128((const __m128i *)(const void *)(p+16u));
+        const __m128i c=_mm_loadu_si128((const __m128i *)(const void *)(p+32u));
+        __m128i a0=opaque,a1=opaque,a2=opaque,a3=opaque;
+        if(src->alpha){
+            const __m128i alpha=_mm_loadu_si128((const __m128i *)(const void *)(src->alpha+i));
+            const __m128i lo=_mm_unpacklo_epi8(alpha,zero),hi=_mm_unpackhi_epi8(alpha,zero);
+            a0=_mm_slli_epi32(_mm_unpacklo_epi16(lo,zero),24);
+            a1=_mm_slli_epi32(_mm_unpackhi_epi16(lo,zero),24);
+            a2=_mm_slli_epi32(_mm_unpacklo_epi16(hi,zero),24);
+            a3=_mm_slli_epi32(_mm_unpackhi_epi16(hi,zero),24);
+        }
+        _mm_storeu_si128((__m128i *)(void *)(dst+i),_mm_or_si128(_mm_shuffle_epi8(a,shuffle),a0));
+        _mm_storeu_si128((__m128i *)(void *)(dst+i+4u),_mm_or_si128(_mm_shuffle_epi8(_mm_alignr_epi8(b,a,12),shuffle),a1));
+        _mm_storeu_si128((__m128i *)(void *)(dst+i+8u),_mm_or_si128(_mm_shuffle_epi8(_mm_alignr_epi8(c,b,8),shuffle),a2));
+        _mm_storeu_si128((__m128i *)(void *)(dst+i+12u),_mm_or_si128(_mm_shuffle_epi8(_mm_srli_si128(c,4),shuffle),a3));
+    }
+    return i;
+}
+#endif
 int avp_world_scene_pack_image(const AvpGpuRgbImage *src,
                                uint32_t *dst,size_t capacity,
                                AvpWorldImageEncoding *encoding)
@@ -214,12 +258,20 @@ int avp_world_scene_pack_image(const AvpGpuRgbImage *src,
     if (capacity<pixels)return 0;
     if (src->cry16) {
         *encoding=AVP_WORLD_IMAGE_CRY16_ALPHA8;
-        for (size_t i=0;i<pixels;i++)
-            dst[i]=(uint32_t)src->cry16[i] |
-                ((uint32_t)(src->alpha?src->alpha[i]:255u)<<16u);
+        if(src->alpha){
+            for(size_t i=0;i<pixels;i++)
+                dst[i]=(uint32_t)src->cry16[i]|((uint32_t)src->alpha[i]<<16u);
+        }else{
+            for(size_t i=0;i<pixels;i++)dst[i]=(uint32_t)src->cry16[i]|0xff0000u;
+        }
     } else {
         *encoding=AVP_WORLD_IMAGE_RGB8_ALPHA8;
-        for (size_t i=0;i<pixels;i++) {
+        size_t i=0u;
+#if defined(AVP_WORLD_PACK_SSSE3)
+        if(pixels>=16u && __builtin_cpu_supports("ssse3"))
+            i=avp_world_pack_rgb_ssse3(src,dst,pixels);
+#endif
+        for (;i<pixels;i++) {
             const uint8_t *c=src->rgb+i*3u;
             dst[i]=((uint32_t)(src->alpha?src->alpha[i]:255u)<<24u)|
                    ((uint32_t)c[0]<<16u)|((uint32_t)c[1]<<8u)|c[2];

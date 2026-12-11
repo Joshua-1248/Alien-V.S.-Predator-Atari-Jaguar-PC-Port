@@ -4,6 +4,7 @@
 #include "avp_types.h"
 #include "jaguar/avp_gpu/state.h"
 #include "jaguar/framebuffer.h"
+#include "hires_menu_r872.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,6 +19,7 @@ void avp_gpu_frontend_select_prompt(AvpAvpGpuState *state,const char *prompt);
 int avp_gpu_frontend_select_loading_ready(const AvpAvpGpuState *state);
 void avp_gpu_frontend_select_skip_briefing(AvpAvpGpuState *state);
 void avp_gpu_frontend_present(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,unsigned mode,s32 choice);
+void avp_gpu_frontend_present_menu_r872(AvpAvpGpuState *,AvpJaguarFramebuffer *,unsigned,s32,AvpMenuCaptureR872 *);
 int avp_gpu_frontend_transition_done(AvpAvpGpuState *state,unsigned phase);
 
 #ifdef __cplusplus

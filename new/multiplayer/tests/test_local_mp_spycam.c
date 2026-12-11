@@ -34,6 +34,13 @@ int main(void)
      assert(avp_mp_spycam_cycle(0u,0u,36u,viewers,-1)==35u);
      assert(avp_mp_spycam_retarget(0u,35u,36u,viewers)==35u);
     }
+    {const AvpMpActorMask viewers=AVP_MP_ACTOR_BIT(0u)|AVP_MP_ACTOR_BIT(63u)|
+         AVP_MP_ACTOR_BIT(64u)|AVP_MP_ACTOR_BIT(67u);
+     assert(avp_mp_spycam_cycle(0u,0u,68u,viewers,-1)==67u);
+     assert(avp_mp_spycam_cycle(0u,63u,68u,viewers,1)==64u);
+     assert(avp_mp_spycam_cycle(0u,64u,68u,viewers,1)==67u);
+     assert(avp_mp_spycam_cycle(0u,67u,68u,viewers,1)==0u);
+     assert(avp_mp_spycam_retarget(0u,67u,68u,viewers)==67u);}
     /* This optional helper only handles a missing/disconnected actor.
      * Death is NOT a disconnect: the host includes the dead actor in the
      * ring and never auto-retargets until a real next/previous press. */

@@ -8,7 +8,6 @@
 #include "jaguar/avp_gpu/state.h"
 #include <stdint.h>
 #include "local_mp.h"
-#define AVP_MP_CORPSE_LIMIT 128u
 
 typedef struct AvpMpCorpse {
     uint32_t x,y;

@@ -2,6 +2,7 @@
  * host window state or ROM bytes are serialized.  The exact executable and
  * retail ROM are required because the snapshot holds native pointers. */
 #include "pc/pc_quickstate.h"
+#include "player.h"
 #include "jaguar/avp_gpu/state.h"
 #include "avp_resources.h"
 #include "pc/pc_sha256.h"
@@ -262,14 +263,15 @@ done:
     free(core);free(maze);return ok;
 }
 
-int avp_pc_quickstate_disk_load(AvpPcQuickState *q,
+static int disk_read(AvpPcQuickState *q,
     const AvpRomImage *rom,const AvpMazeCandidate *mazes,unsigned maze_count,
-    void *map,size_t map_size)
+    void *map,size_t map_size,unsigned *level,s16 *species)
 {
     char path[PATH_MAX];QsDiskHeader h;FILE *f=NULL;
     unsigned char exe_hash[AVP_PC_SHA256_LEN],*core=NULL,*maze_data=NULL,*map_data=NULL;
     const AvpMazeCandidate *target=NULL;size_t cn,mn;int ok=0;
-    if(!q||!rom||!rom->exact_retail_sha256||!map||map_size!=sizeof(AvpGpuAutomapSnapshot)||
+    if((!q && (!level||!species))||!rom||!rom->exact_retail_sha256||
+       (q&&!map)||map_size!=sizeof(AvpGpuAutomapSnapshot)||
        (!user_path(path,sizeof(path))&&!adjacent_path(path,sizeof(path))))return 0;
     f=fopen(path,"rb");
     if(!f && adjacent_path(path,sizeof(path)))f=fopen(path,"rb");
@@ -291,6 +293,14 @@ int avp_pc_quickstate_disk_load(AvpPcQuickState *q,
     if(!core||!maze_data||!map_data)goto done;
     if(!io_read(f,core,cn)||!io_read(f,maze_data,mn)||!io_read(f,map_data,map_size)||
        fgetc(f)!=EOF||h.crc32_value!=checksum_parts(core,cn,maze_data,mn,map_data,map_size))goto done;
+    if(!q){
+        size_t offset=(size_t)((uintptr_t)&player_type-(uintptr_t)__avp_game_state_start);
+        s16 saved_species;
+        if(offset>cn || cn-offset<sizeof(saved_species))goto done;
+        memcpy(&saved_species,core+offset,sizeof(saved_species));
+        if(saved_species!=PT_HUMAN&&saved_species!=PT_ALIEN&&saved_species!=PT_PREDATOR)goto done;
+        *level=h.level;*species=saved_species;ok=1;goto done;
+    }
     if(!relocate(core,__avp_game_state_start,cn,&h,rom,target))goto done;
     /* Only publish a fully validated archive.  Existing in-memory quickstates
        remain available if disk validation fails. */
@@ -301,3 +311,10 @@ done:
     if(f)fclose(f);
     free(core);free(maze_data);free(map_data);return ok;
 }
+
+int avp_pc_quickstate_disk_load(AvpPcQuickState *q,const AvpRomImage *rom,
+    const AvpMazeCandidate *mazes,unsigned maze_count,void *map,size_t map_size)
+{ return q&&disk_read(q,rom,mazes,maze_count,map,map_size,NULL,NULL); }
+int avp_pc_quickstate_disk_probe(const AvpRomImage *rom,const AvpMazeCandidate *mazes,
+    unsigned maze_count,unsigned *level,s16 *species)
+{ return disk_read(NULL,rom,mazes,maze_count,NULL,sizeof(AvpGpuAutomapSnapshot),level,species); }

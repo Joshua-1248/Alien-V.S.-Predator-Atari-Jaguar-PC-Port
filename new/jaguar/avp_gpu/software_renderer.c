@@ -1,19 +1,37 @@
+#include "prototype_material_r874.h"
+#include "tracker_geometry_r848.h"
 #include "jaguar/avp_gpu/heading_radians.h"
+#include <limits.h>
 #include "jaguar/avp_gpu/software_renderer.h"
 #include "jaguar/avp_gpu/automap_enemy_marker.h"
 #include "jaguar/avp_gpu/presentation_interp.h"
+#include "actor_interp_r571.h"
 #include "jaguar/avp_gpu/overlay_presentation.h"
 #include "jaguar/avp_gpu/bridge.h"
 #include "jaguar/avp_gpu/maze2_column.h"
 #include "jaguar/avp_gpu/maze2_occlusion.h"
+#include "sprite_depth_r619.h"
 #if AVP_MAZE2_MAX_RAY_PORTALS != AVP_WORLD_SCENE_MAX_PORTALS
 #error "GPU scene packet portal limit must follow the original CPU raycaster"
 #endif
 #include "jaguar/avp_gpu/wall_raster_dda.h"
 #include "jaguar/avp_gpu/wall_shade_cache.h"
 #include "jaguar/avp_gpu/fp_column_uv.h"
+#include "fp_replacement_cache_r564.h"
+#include "sprite_rgba_r567.h"
+#include "sprite_rgba_r605.h"
+#include "actor_heat_r606.h"
+#include "hires_alpha_blend_r604.h"
 #include "jaguar/avp_gpu/sprite_sampling.h"
 #include "jaguar/avp_gpu/thermal_vision.h"
+#include "vision_coverage_r537.h"
+#include "vision_coverage_parallel_r618.h"
+#include "vision_init_r620.h"
+#include "native_cry_live_r557.h"
+#include "native_cry_floor_span_r562.h"
+#include "native_cry_wall_fast_r563.h"
+#include "native_cry_vmode.h"
+#include "hud_coverage_r541.h"
 #include "jaguar/avp_gpu/sprite_projection.h"
 #include "jaguar/avp_gpu/host_widescreen.h"
 #include "jaguar/avp_gpu/fp_wide_blit.h"
@@ -29,18 +47,51 @@
 #include "jaguar/avp_gpu/hires_window_mask.h"
 #include "jaguar/avp_gpu/hires_alpha_blend.h"
 #include "jaguar/avp_gpu/texture_filter.h"
+#include "wall_filter_uv_r786.h"
+#include "floor_bilinear_r625.h"
+#include "floor_bilinear_r627.h"
+#include "floor_bilinear_r628.h"
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+#include "floor_filter_r629.h"
+#if defined(__clang__) && defined(__x86_64__) && defined(__SSE2__)
+#include "floor_filter_r632.h"
+#define avp_floor_opaque_filter avp_r632_floor_filter
+#else
+#define avp_floor_opaque_filter avp_r629_floor_filter
+#endif
+#include "floor_rgb_r629.h"
+#include "floor_rgb_af_r632.h"
+#include "floor_rgb_af_r633.h"
+#include "wall_rgb_r630.h"
+#include "wall_rgb_af_r634.h"
+#include "wall_cry_horizontal_r634.h"
+#endif
+/* R628: the polynomial cache wins on GCC; Clang retains R627. */
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && UINTPTR_MAX > UINT32_MAX
+#define AvpFloorMagnifiedCache AvpFloorBilinearR628
+#define avp_floor_magnified_sample avp_r628_floor_bilinear_128
+#else
+#define AvpFloorMagnifiedCache AvpFloorBilinearR627
+#define avp_floor_magnified_sample avp_r627_floor_bilinear_128
+#endif
 #include "jaguar/avp_gpu/hud_rmw_host_composite.h"
 #include "jaguar/avp_gpu/hires_automap_sample.h"
+#include "automap_gpu_glyph_r839.h"
+#include "automap_hatch_cache_r839.h"
 #include "jaguar/avp_gpu/hires_hud_details.h"
 #include "jaguar/avp_gpu/popup_message_color.h"
 #include "jaguar/avp_gpu/tracker_brush.h"
 #include "jaguar/avp_gpu/tracker_contact_math.h"
+#include "tracker_contact_q8_r544.h"
 #include "jaguar/avp_gpu/hud_fade.h"
 #include "jaguar/avp_gpu/hud_weapon_icons.h"
 #include "jaguar/avp_gpu/pred_scope_raster.h"
 #include "jaguar/cry.h"
 #include "../../game_micro_optimization/cry_rmw_fast.h"
 #include "../../game_micro_optimization/damage_clut_fast.h"
+#include "native_cry_clut_r577.h"
+#include "../../game_micro_optimization/gameplay_fade_r750.h"
+#include "rgb_clut_r578.h"
 #include "../../game_micro_optimization/point_floor_row.h"
 #include "../../game_micro_optimization/hud_replay_fast.h"
 #if defined(__linux__) && defined(__SSE2__) && defined(__GNUC__)
@@ -52,14 +103,24 @@
 #endif
 #include "../../game_micro_optimization/depth_clear_fast.h"
 #include "../../game_micro_optimization/frame_copy_fast.h"
+#include "../../game_micro_optimization/gameplay_fade_r623.h"
+#include "../../game_micro_optimization/fullscreen_scale_r613.h"
+#include "../../game_micro_optimization/scanline_fast.h"
+#include "pc/pc_vignette.h"
 #if !defined(__clang__) /* R427: fullscreen-tested GCC path only */
 #include "../../game_micro_optimization/fp_wide_fast.h"
 #endif
+#include "../../game_micro_optimization/fp_wide_r529.h"
+#include "../../game_micro_optimization/fp_row_cache_r531.h"
 #include "../../game_micro_optimization/opaque_wall_fast.h"
+#include "../../game_micro_optimization/sprite_order_r525.h"
+#include "../../game_micro_optimization/static_world_reuse_r527.h"
+#include "../../game_micro_optimization/static_world_restore_r617.h"
+#include "../../game_micro_optimization/static_world_save_r622.h"
 #if defined(__linux__) || (defined(__clang__) && !defined(_WIN32)) || defined(AVP_R434_TEST_SPRITE_SPANS)
 #include "../../game_micro_optimization/sprite_span_fast.h"
 #endif
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
+#ifndef _WIN32 /* R569: sparse interpolation */
 #include "../../game_micro_optimization/maze_interp_fast.h"
 #endif
 #include "hud_message.h"
@@ -167,7 +228,43 @@ void avp_gpu_predator_scope_step(AvpAvpGpuState *state,s16 previous,s16 midpoint
 }
 
 static uint32_t rgb(unsigned r,unsigned g,unsigned b){return (r<<16)|(g<<8)|b;}
-static void put(AvpJaguarFramebuffer*fb,int x,int y,uint32_t c){if(x>=0&&y>=0&&(unsigned)x<fb->width&&(unsigned)y<fb->height)fb->pixels[(size_t)y*fb->width+(unsigned)x]=c;}
+/* R557: scoped native-size experiment; 320x228 raster dispatch stays serial. */
+#if defined(_MSC_VER)
+static __declspec(thread) AvpNativeCrySurface *r557_surface;
+#else
+static __thread AvpNativeCrySurface *r557_surface;
+#endif
+/* R563: separately opt-in until live performance is qualified. */
+static _Thread_local int r563_wall_enabled;
+static AvpNativeCrySurface *r557_for(const AvpJaguarFramebuffer *fb){
+    return r557_surface && fb && fb->pixels==r557_surface->rgb &&
+        (size_t)fb->width*fb->height==r557_surface->count ? r557_surface : NULL;
+}
+typedef struct R558HudMap { AvpJaguarFramebuffer *scratch; AvpNativeCrySurface *surface; unsigned stride,xe[321],ye[229]; } R558HudMap;
+static _Thread_local R558HudMap *r558_hud_map;
+/* Only a private native HUD command surface can intercept these writes.
+ * The regular Software renderer always uses the existing operations. */
+typedef struct AvpDirectHudCaptureR794 {
+    AvpJaguarFramebuffer *target;u32 *words;int failed,filtered,single_ink_r841;
+} AvpDirectHudCaptureR794;
+static _Thread_local AvpDirectHudCaptureR794 *direct_hud_r794;
+static inline int direct_hud_ink_r794(AvpJaguarFramebuffer *fb,size_t i,u16 ink){
+    AvpDirectHudCaptureR794 *c=direct_hud_r794;
+    if(!c||c->target!=fb)return 0;
+    if(i>=320u*228u){c->failed=1;return 1;}
+    if(!ink)return 1;
+    if(c->single_ink_r841){if(c->words[i])c->failed=1;else c->words[i]=ink;return 1;}
+    u32 *w=c->words+i*4u;unsigned count=(w[0]>>24u)&7u;
+    if(count>=6u){c->failed=1;return 1;}
+    w[1u+count/2u]|=(u32)ink<<((count&1u)*16u);
+    w[0]=(w[0]&0xf8ffffffu)|((count+1u)<<24u);return 1;
+}
+static void put(AvpJaguarFramebuffer*fb,int x,int y,uint32_t c){if(x>=0&&y>=0&&(unsigned)x<fb->width&&(unsigned)y<fb->height){size_t at=(size_t)y*fb->width+(unsigned)x;
+    if(direct_hud_r794&&direct_hud_r794->target==fb){if(direct_hud_r794->single_ink_r841){u32 *v=&direct_hud_r794->words[at];if(*v)direct_hud_r794->failed=1;else *v=0x80000000u|(c&0xffffffu);return;}u32 *w=direct_hud_r794->words+at*4u;if(direct_hud_r794->filtered&&((w[0]>>24u)&7u))direct_hud_r794->failed=1;w[0]=0x80000000u|(c&0xffffffu);w[1]=w[2]=w[3]=0;return;}
+    fb->pixels[at]=c;
+    R558HudMap *m=r558_hud_map;
+    if(m && m->scratch==fb){for(unsigned yy=m->ye[y];yy<m->ye[y+1];yy++)for(unsigned xx=m->xe[x];xx<m->xe[x+1];xx++){size_t i=(size_t)yy*m->stride+xx;m->surface->rgb[i]=c;avp_native_cry_set_valid(m->surface,i,0);}}
+    AvpNativeCrySurface *native=r557_for(fb);if(native)avp_native_cry_set_valid(native,at,0);}}
 static void line(AvpJaguarFramebuffer*fb,int x0,int y0,int x1,int y1,uint32_t c){int dx=abs(x1-x0),sx=x0<x1?1:-1,dy=-abs(y1-y0),sy=y0<y1?1:-1,e=dx+dy;for(;;){put(fb,x0,y0,c);if(x0==x1&&y0==y1)break;{int e2=2*e;if(e2>=dy){e+=dy;x0+=sx;}if(e2<=dx){e+=dx;y0+=sy;}}}}
 
 void avp_gpu_snapshot_sim(AvpAvpGpuState *state,const u8*maze,u16 mw,u16 mh){size_t n;if(!state)return;state->prev_damage=avp_damage_sample(fade_c,xtra_c,player_type,cur_level,fade_level==0 && !destruct_flag && !player_dead && player_energy>0);for(unsigned i=0;i<AVP_NUM_AMPS;i++){state->amp_prev_x[i]=level1amps[i].xpos;state->amp_prev_y[i]=level1amps[i].ypos;state->amp_prev_angle[i]=level1amps[i].angle;state->amp_prev_generation[i]=avp_amp_slot_generation(i);}{AvpFirstPersonOverlayState old;avp_mazescrn_get_overlay_state(&old);state->prev_overlay_id=old.overlay_visible?old.overlay_id:-1;
@@ -280,6 +377,11 @@ static PcBoundary boundary_info(const u8 *maze,u16 w,u16 h,
  * source column has no window (win_top == win_bottom).  Keep the ray
  * from crossing such columns.  The window pair belongs to the resolved
  * wall image; don't infer a generic opening from the wall's type alone. */
+static int pc_hr_layout_r869(const AvpAvpGpuState *s,unsigned level,u8 wall,u8 open,double tc,AvpHiresLayoutR869 *g){
+    unsigned fid;
+    return s&&avp_material_wall_texture_file_r874(s,level,wall,&fid)&&
+        avp_hr_layout_r869(avp_material_aperture_r890(s,fid),wall,open,tc,g);
+}
 static int window_column_transmits(const AvpAvpGpuState *state,unsigned level,
                                    u8 wall,double tc,unsigned type)
 {
@@ -294,7 +396,7 @@ static int window_column_transmits(const AvpAvpGpuState *state,unsigned level,
         if(!avp_gpu_maze2_singles_source_col(tx,(wall&0x80u)!=0,&tx))
             return 1; /* no wall was drawn on this half */
     }
-    if(!state || !avp_gpu_wall_window_pair_file(level,wall,&wf) ||
+    if(!state || !avp_material_wall_window_pair_file_r874(state,level,wall,&wf) ||
        wf<74u || wf>86u || !state->window_pair_loaded[wf-74u])
         return 0; /* no source window list: never expose geometry behind */
     return avp_gpu_maze2_window_pair_transmits(state->window_pairs[wf-74u],(unsigned)tx);
@@ -314,7 +416,7 @@ static int vertical_door_source_aperture(const AvpAvpGpuState *state,
     if(tx>127)tx=127;
     if(wall&0x80u)tx=127-tx;
     if(type>=9u){
-        if(!state||!avp_gpu_wall_window_pair_file(level,wall,&wf)||
+        if(!state||!avp_material_wall_window_pair_file_r874(state,level,wall,&wf)||
            wf<74u||wf>86u||!state->window_pair_loaded[wf-74u])return 0;
         wt=(int)(int8_t)state->window_pairs[wf-74u][(size_t)tx*2u];
         wb=(int)(int8_t)state->window_pairs[wf-74u][(size_t)tx*2u+1u];
@@ -340,7 +442,7 @@ static int centered_door_visibility(const AvpAvpGpuState *state,unsigned level,
     if(tx>127)tx=127;
     if(wall&0x80u)tx=127-tx;
     if((type==4u||type==6u)&&state&&
-       avp_gpu_wall_window_pair_file(level,wall,&wf)&&
+       avp_material_wall_window_pair_file_r874(state,level,wall,&wf)&&
        wf>=74u&&wf<=86u&&state->window_pair_loaded[wf-74u])
         pairs=state->window_pairs[wf-74u];
     return avp_gpu_maze2_centered_visibility(type,open,tx,pairs);
@@ -371,7 +473,13 @@ static PcRayHit cast_ray_hit(const AvpAvpGpuState *state,unsigned logical_level,
     dtx=1.0/adx;dty=1.0/ady;tx=(dx<0?(px-cx):(cx+1.0-px))*dtx;ty=(dy<0?(py-cy):(cy+1.0-py))*dty;
     for(n=0;n<128;n++){
         if(avp_gpu_maze2_right_wall_first(tx,ty)){double d=tx;int nx;if(d>=max_depth)break;nx=cx+stepx;PcBoundary bi=boundary_info(maze,w,h,cx,cy,nx,cy,1);if(bi.wall){double hy=py+dy*d,tc=avp_gpu_maze2_orient_fraction(hy-floor(hy),1,stepx);unsigned type=(bi.wall>>3)&15u;
-            if(type==3u||type==13u||type==14u||type==15u){
+            AvpHiresLayoutR869 hg;
+            if(avp_hr_absent_single_r891(bi.wall,tc)){}
+            else if(pc_hr_layout_r869(state,logical_level,bi.wall,bi.open,tc,&hg)){
+                PcRayHit h={d,tc,bi.wall,bi.open,1,1,0,0 AVP_R428_FRESH_DEPTH_INIT};
+                if(!hg.visibility)return h;
+                if(hg.visibility==2&&!pc_record_portal(portals,portal_count,portal_cap,h))return h;
+            }else if(type==3u||type==13u||type==14u||type==15u){
                 /* A zero-height source window terminates the original
                    MAZE2 scan.  Only a genuine opening admits farther rooms. */
                 if(!window_column_transmits(state,logical_level,bi.wall,tc,type)){
@@ -394,7 +502,13 @@ static PcRayHit cast_ray_hit(const AvpAvpGpuState *state,unsigned logical_level,
                 {PcRayHit h={d,tc,bi.wall,bi.open,1,1,0,0 AVP_R428_FRESH_DEPTH_INIT};if(!pc_record_portal(portals,portal_count,portal_cap,h))return h;}
             }else{PcRayHit h={d,tc,bi.wall,bi.open,1,1,0,0 AVP_R428_FRESH_DEPTH_INIT};return h;}}cx=nx;tx+=dtx;}
         else{double d=ty;int ny;if(d>=max_depth)break;ny=cy+stepy;PcBoundary bi=boundary_info(maze,w,h,cx,cy,cx,ny,0);if(bi.wall){double hx=px+dx*d,tc=avp_gpu_maze2_orient_fraction(hx-floor(hx),0,stepy);unsigned type=(bi.wall>>3)&15u;
-            if(type==3u||type==13u||type==14u||type==15u){
+            AvpHiresLayoutR869 hg;
+            if(avp_hr_absent_single_r891(bi.wall,tc)){}
+            else if(pc_hr_layout_r869(state,logical_level,bi.wall,bi.open,tc,&hg)){
+                PcRayHit h={d,tc,bi.wall,bi.open,1,0,0,0 AVP_R428_FRESH_DEPTH_INIT};
+                if(!hg.visibility)return h;
+                if(hg.visibility==2&&!pc_record_portal(portals,portal_count,portal_cap,h))return h;
+            }else if(type==3u||type==13u||type==14u||type==15u){
                 if(!window_column_transmits(state,logical_level,bi.wall,tc,type)){
                     PcRayHit h={d,tc,bi.wall,bi.open,1,0,0,0 AVP_R428_FRESH_DEPTH_INIT};return h;
                 }
@@ -428,21 +542,15 @@ static int hires_window_enabled(const AvpAvpGpuState *s,unsigned level,u8 wall,u
     unsigned fid,ni;
     if(!s||height<=228u||!s->host_world_tex_enabled||
        !*s->host_world_tex_enabled||!s->host_world_tex||
-       !avp_gpu_wall_texture_file(level,wall,&fid)||fid>=74u)return 0;
-    if(s->host_world_tex[fid].rgb)return 1;
+       !avp_material_wall_texture_file_r874(s,level,wall,&fid)||fid>=74u)return 0;
+    if(s->host_world_tex[fid].rgb&&s->host_world_tex[fid].width>128)return 1;
     return fid==16u && s->host_notice_tex &&
-        avp_gpu_wall_notice_index(level,wall,&ni) && ni<18u &&
-        s->host_notice_tex[ni].rgb;
+        avp_material_wall_notice_index_r874(s,level,wall,&ni) && ni<18u &&
+        s->host_notice_tex[ni].rgb&&s->host_notice_tex[ni].width>128;
 }
 static double hires_mask_subcolumn(double tc,int reflect,int unreflect)
 {
-    double f=tc*128.0;
-    f-=floor(f);
-    if(reflect)f=1.0-f;
-    if(unreflect)f=1.0-f;
-    if(f<0.0)f=0.0;
-    if(f>1.0)f=1.0;
-    return f;
+    return avp_gpu_hires_wall_subcolumn(tc,reflect,unreflect);
 }
 static int pc_portal_aperture(const AvpAvpGpuState *state,unsigned level,
                               const PcRayHit *p,unsigned fb_height,
@@ -451,6 +559,15 @@ static int pc_portal_aperture(const AvpAvpGpuState *state,unsigned level,
     int tx,source_col,wall_h,y0;unsigned type,wf;
     int top,bottom;
     if(!p || !out_lo || !out_hi || p->d<=0.0)return 0;
+    AvpHiresLayoutR869 hg;
+    if(pc_hr_layout_r869(state,level,p->wall,p->open,p->tc,&hg)){
+        if(hg.visibility!=2)return 0;
+        wall_h=avp_gpu_maze2_project_wall_height(p->d,fb_height);
+        {int y1;avp_gpu_maze2_centered_wall_bounds(fb_height,wall_h,&y0,&y1);wall_h=y1-y0;}
+        if(state->map_editor_world_only)y0+=(int)(state->map_editor_pitch*(double)fb_height*0.52);
+        *out_lo=avp_hr_edge_r869(y0,wall_h,hg.lo);
+        *out_hi=avp_hr_edge_r869(y0,wall_h,hg.hi);return 1;
+    }
     type=(p->wall>>3)&15u;
     if(type>=7u&&type<=11u){
         if(!vertical_door_source_aperture(state,level,p->wall,p->open,p->tc,
@@ -463,7 +580,7 @@ static int pc_portal_aperture(const AvpAvpGpuState *state,unsigned level,
     }
     if(type!=3u && type!=4u && type!=6u &&
        type!=13u && type!=14u && type!=15u)return 0;
-    if(!state || !avp_gpu_wall_window_pair_file(level,p->wall,&wf) ||
+    if(!state || !avp_material_wall_window_pair_file_r874(state,level,p->wall,&wf) ||
        wf<74u || wf>86u || !state->window_pair_loaded[wf-74u])return 0;
     tx=(int)(p->tc*128.0);
     if(tx<0)tx=0;
@@ -571,6 +688,7 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
     if(y0>=y1)return;
     if(source_tx<0)source_tx=0;
     if(source_tx>127)source_tx=127;
+    const int raw_source_tx=source_tx;
     if(t->width>128){
         const unsigned wall_type=((unsigned)hit->wall>>3)&15u;
         source_tx=avp_gpu_hires_wall_x(source_tx,hit->tc,
@@ -601,13 +719,13 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
         dd.dvdy=1.0/(double)wall_h;
         const unsigned mode=state->host_filter_mode;
         const unsigned aniso=state->host_aniso;
-        double fu=hit->tc*(double)t->width;
-        double rem=fu-floor(fu);
-        if((hit->wall&0x80u)!=0u)rem=1.0-rem;
-        double u=((double)source_tx+rem)/(double)t->width;
-        if(u<0.0)u=0.0;
-        if(u>1.0)u=1.0;
-        const AvpFilterPlan plan=avp_filter_plan(t,mips,dd,mode,aniso);
+        double u=avp_wall_filter_u_r891(hit->tc,raw_source_tx,source_tx,(unsigned)t->width,(hit->wall&0x80u)!=0u,(hit->wall>>3)&15u);
+        const AvpFilterPlan plan=
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+            state->host_game_micro_optimization && fb->width>=1920u && fb->height>=1080u && aniso>1u ?
+                avp_filter_plan_r631(t,mips,dd,mode,aniso) :
+#endif
+                avp_filter_plan(t,mips,dd,mode,aniso);
         /* Fog shade is invariant for a projected wall column. Give the
          * identical row-shade CRY lookup to the source-texture sampler and
          * resolve opaque/CRY/clamped state outside the AF tap loop. */
@@ -626,20 +744,100 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
         avp_filter_make_shade_lut(wall_shade_lut_storage,shade);
         const uint8_t *wall_shade_lut=wall_shade_lut_storage;
 #endif
+        /* R630: opaque clamped RGB base level, magnified columns only. */
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+        if(state->host_game_micro_optimization && fb->width>=1920u && fb->height>=1080u &&
+           t->rgb && !t->cry16 && !t->alpha && plan.bilinear && plan.level==0u && plan.taps==1u &&
+           t->width>=128 && t->height>=128 && t->width<=4096 && t->height<=4096 &&
+           wall_h>=t->height && y1-y0>=128 && isfinite(u)){
+            AvpR630RgbWall col;
+            avp_r630_rgb_wall_prepare(&col,t,u,shade);
+            for(yy=y0;yy<y1;yy++){
+                const size_t at=(size_t)yy*fb->width+sx;
+                if(occlusion&&occlusion->depth&&occlusion->width==fb->width&&
+                   occlusion->height==fb->height&&occlusion->depth[at]<=depth)continue;
+                double v=avp_wall_filter_v_r786(yy,base_y0,wall_h,source_y_shift);
+                const uint32_t c=avp_r630_rgb_wall_sample(&col,v);
+                if(occlusion&&occlusion->depth&&occlusion->width==fb->width&&
+                   occlusion->height==fb->height)occlusion->depth[at]=depth;
+                fb->pixels[at]=c;
+            }
+            return;
+        }
+#endif
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+        /* R634: prepare exact horizontal AF coordinates and RGB fog once
+         * for opaque base-level replacement columns. Keep all mip/alpha,
+         * single-tap and short-column rendering on their previous paths. */
+        if(state->host_game_micro_optimization && fb->width>=1920u && fb->height>=1080u &&
+           !t->cry16 && !t->alpha && plan.level==0u && plan.bilinear && plan.taps>1u &&
+           t->width>=128 && t->height>=128 && y1-y0>=128){
+            AvpR634RgbAfWall col;
+            if(avp_r634_rgb_wall_prepare(&col,t,u,plan,shade)){
+                const int has_depth=occlusion&&occlusion->depth&&occlusion->width==fb->width&&occlusion->height==fb->height;
+                for(yy=y0;yy<y1;yy++){
+                    const size_t at=(size_t)yy*fb->width+sx;
+                    if(has_depth&&occlusion->depth[at]<=depth)continue;
+                    double v=avp_wall_filter_v_r786(yy,base_y0,wall_h,source_y_shift);
+                    const uint32_t c=avp_r634_rgb_wall_sample(&col,v);
+                    if(has_depth)occlusion->depth[at]=depth;
+                    fb->pixels[at]=c;
+                }
+                return;
+            }
+        }
+#endif
         AvpFilterCryWallColumn filtered_column;
         const int fast_cry_column=avp_filter_cry_wall_column_prepare(
             &filtered_column,t,mips,u,plan,0,k_cry_rgb,wall_shade_lut);
+        /* R565: only magnified single-tap opaque replacement columns.
+         * Cache lifetime is exactly one column, with no shared state. */
+        const int cached_column=fast_cry_column && state->host_game_micro_optimization &&
+            (t->width>128 || t->height>128
+#if defined(__linux__)
+             || (fb->width>=1920u && fb->height>=1080u && t->width==128 && t->height==128)
+#endif
+            ) && plan.taps==1u &&
+            (unsigned)wall_h>=filtered_column.height;
+        AvpFilterWallRowCache row_cache={{{~0u,0,0,0},{~0u,0,0,0}}};
+        /* R568: only a horizontal multi-tap footprint with vertical reuse.
+         * All other anisotropic and replacement paths remain unchanged. */
+        const int eligible_af_column=fast_cry_column && state->host_game_micro_optimization &&
+            plan.taps>1u && plan.dv==0.0 && (unsigned)wall_h>=filtered_column.height;
+        const char *af_opt=eligible_af_column?getenv("AVP_WALL_AF_R568"):NULL;
+        const int cached_af_column=af_opt && af_opt[0]=='1' && !af_opt[1];
+        AvpFilterWallAfCacheR568 af_cache;
+        if(cached_af_column)af_cache.slot[0].row=af_cache.slot[1].row=~0u;
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+        /* Share exact V for horizontal-only AF, including minified rows.
+         * The R568 explicit experimental cache takes precedence. */
+        if(!cached_af_column && fast_cry_column && state->host_game_micro_optimization &&
+           fb->width>=1920u && fb->height>=1080u && plan.taps>=4u && plan.dv==0.0 &&
+           filtered_column.width>=128u && filtered_column.height>=128u &&
+           filtered_column.width<=4096u && filtered_column.height<=4096u && y1-y0>=128){
+            const int has_depth=occlusion&&occlusion->depth&&occlusion->width==fb->width&&occlusion->height==fb->height;
+            for(yy=y0;yy<y1;yy++){
+                const size_t at=(size_t)yy*fb->width+sx;
+                if(has_depth&&occlusion->depth[at]<=depth)continue;
+                double v=avp_wall_filter_v_r786(yy,base_y0,wall_h,source_y_shift);
+                const uint32_t c=avp_r634_cry_horizontal(&filtered_column,v);
+                if(has_depth)occlusion->depth[at]=depth;
+                fb->pixels[at]=c;
+            }
+            return;
+        }
+#endif
         for(yy=y0;yy<y1;yy++){
             size_t at=(size_t)yy*fb->width+sx;
             if(occlusion&&occlusion->depth&&occlusion->width==fb->width&&
                occlusion->height==fb->height&&occlusion->depth[at]<=depth)continue;
-            double v=((double)(yy-base_y0)+0.5)/(double)wall_h+
-                     (double)source_y_shift/128.0;
-            if(v<0.0)v=0.0;
-            if(v>1.0)v=1.0;
+            double v=avp_wall_filter_v_r786(yy,base_y0,wall_h,source_y_shift);
             unsigned alpha=255u;
-            uint32_t c=fast_cry_column ?
-                avp_filter_cry_wall_column_sample(&filtered_column,v) :
+            uint32_t c=cached_af_column ?
+                avp_filter_cry_wall_horizontal_af_r568(&filtered_column,&af_cache,v) :
+                cached_column ?
+                avp_filter_cry_wall_column_cached_r565(&filtered_column,&row_cache,v) :
+                fast_cry_column ? avp_filter_cry_wall_column_sample(&filtered_column,v) :
                 avp_filter_sample_prepared_shaded(t,mips,u,v,plan,
                                           0,shade,k_cry_rgb,&alpha,wall_shade_lut);
             if(!alpha)continue;
@@ -652,7 +850,7 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
 #if defined(__clang__) && !defined(_WIN32)
     /* R428: no portal has written this column, and the terminal wall has
      * exactly one opaque span. The depth surface was cleared to FLT_MAX. */
-    if(hit->fresh_depth && state && state->host_game_micro_optimization &&
+    if(!r557_for(fb) && hit->fresh_depth && state && state->host_game_micro_optimization &&
        wall_h>=128 && t->width==128 && t->height==128 && t->cry16 && !t->alpha &&
        occlusion && occlusion->depth && occlusion->width==fb->width &&
        occlusion->height==fb->height && depth<FLT_MAX){
@@ -665,7 +863,7 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
 #if defined(__GNUC__) && !defined(__clang__)
     /* R419 measured a GCC benefit but a Clang regression; retain the
      * previous renderer for Clang until a better implementation exists. */
-    if(state && state->host_game_micro_optimization && wall_h>=128 &&
+    if(!r557_for(fb) && state && state->host_game_micro_optimization && wall_h>=128 &&
        t->width==128 && t->height==128 && t->cry16 && !t->alpha &&
        occlusion && occlusion->depth && occlusion->width==fb->width &&
        occlusion->height==fb->height){
@@ -675,7 +873,55 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
         return;
     }
 #endif
+    AvpNativeCrySurface *native=r557_for(fb);
+    if(r563_wall_enabled && native && state && state->host_game_micro_optimization && wall_h>=128 &&
+       t->width==128 && t->height==128 && t->cry16 && !t->alpha &&
+       (fb->width&7u)==0u && occlusion && occlusion->depth &&
+       occlusion->width==fb->width && occlusion->height==fb->height){
+#if defined(__clang__) && !defined(_WIN32)
+        if(hit->fresh_depth && depth<FLT_MAX){
+            avp_native_wall128_r563(native,occlusion->depth,fb->width,sx,
+                y0,y1,base_y0,wall_h,t->cry16,(unsigned)source_tx,source_y_shift,
+                shade,k_cry_rgb,depth,1);
+            return;
+        }
+#endif
+        avp_native_wall128_r563(native,occlusion->depth,fb->width,sx,
+            y0,y1,base_y0,wall_h,t->cry16,(unsigned)source_tx,source_y_shift,
+            shade,k_cry_rgb,depth,0);
+        return;
+    }
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__)
+    /* R624: opaque high-Y point sampling does not use the retail row DDA.
+     * Preserve advance-on-unoccluded-pixel behavior, including portals. */
+    if(high_y && !native && state && state->host_game_micro_optimization &&
+       fb->width>=1920u && fb->height>=1080u && wall_h>=128 && wall_h<=512 &&
+       t->width>0 && !t->alpha && !t->cry16 &&
+       occlusion && occlusion->depth && occlusion->width==fb->width &&
+       occlusion->height==fb->height){
+        int previous=-1;
+        uint32_t color=0;
+        size_t at=(size_t)y0*fb->width+sx;
+        for(yy=y0;yy<y1;yy++,at+=fb->width){
+            if(occlusion->depth[at]<=depth)continue;
+            occlusion->depth[at]=depth;
+            int ty=(int)sample_y;
+            sample_y+=step_y;
+            if(ty<0)ty=0;
+            if(ty>=t->height)ty=t->height-1;
+            if(ty!=previous){
+                const size_t offset=(size_t)ty*(unsigned)t->width+(unsigned)source_tx;
+                const u8 *q=t->rgb+offset*3u;
+                color=rgb(q[0],q[1],q[2]);
+                previous=ty;
+            }
+            fb->pixels[at]=color;
+        }
+        return;
+    }
+#endif
     int cached_ty=-1;
+    u16 cached_word=0;
     uint32_t cached_color=0;
     unsigned cached_alpha=255u;
     if(wall_h>=128){
@@ -699,7 +945,12 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
             if(ty<0)ty=0;
             if(ty>=t->height)ty=t->height-1;
             if(ty!=cached_ty){
-                cached_color=sample_tex_shaded(t,source_tx,ty,shade);
+                if(native && t->cry16 && !t->alpha){
+                    const u16 c=t->cry16[(size_t)ty*(unsigned)t->width+(unsigned)source_tx];
+                    int intensity=(int)(c&255u)+shade;
+                    cached_word=(u16)((c&0xff00u)|(intensity<0?0:intensity>255?255:intensity));
+                    cached_color=k_cry_rgb[cached_word];
+                }else cached_color=sample_tex_shaded(t,source_tx,ty,shade);
                 cached_alpha=t->alpha?t->alpha[(size_t)ty*t->width+(unsigned)source_tx]:255u;
                 cached_ty=ty;
             }
@@ -709,6 +960,10 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
                 fb->pixels[pixel_index]=avp_gpu_hires_alpha_blend(
                     fb->pixels[pixel_index],cached_color,cached_alpha);
             }else fb->pixels[pixel_index]=cached_color;
+            if(native){
+                if(t->cry16 && !t->alpha)avp_native_cry_store(native,pixel_index,cached_word);
+                else avp_native_cry_set_valid(native,pixel_index,0);
+            }
             avp_wall_row_dda_advance(&rows);
         }
     }else{
@@ -727,7 +982,12 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
             if(ty<0)ty=0;
             if(ty>=t->height)ty=t->height-1;
             if(ty!=cached_ty){
-                cached_color=sample_tex_shaded(t,source_tx,ty,shade);
+                if(native && t->cry16 && !t->alpha){
+                    const u16 c=t->cry16[(size_t)ty*(unsigned)t->width+(unsigned)source_tx];
+                    int intensity=(int)(c&255u)+shade;
+                    cached_word=(u16)((c&0xff00u)|(intensity<0?0:intensity>255?255:intensity));
+                    cached_color=k_cry_rgb[cached_word];
+                }else cached_color=sample_tex_shaded(t,source_tx,ty,shade);
                 cached_alpha=t->alpha?t->alpha[(size_t)ty*t->width+(unsigned)source_tx]:255u;
                 cached_ty=ty;
             }
@@ -739,6 +999,10 @@ static void draw_wall_seg_shift(const AvpAvpGpuState *state,AvpJaguarFramebuffer
                 fb->pixels[pixel_index]=avp_gpu_hires_alpha_blend(
                     fb->pixels[pixel_index],cached_color,cached_alpha);
             }else fb->pixels[pixel_index]=cached_color;
+            if(native){
+                if(t->cry16 && !t->alpha)avp_native_cry_store(native,pixel_index,cached_word);
+                else avp_native_cry_set_valid(native,pixel_index,0);
+            }
         }
     }
 }
@@ -776,7 +1040,7 @@ static void draw_hit_column(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,unsig
     if(tx<0)tx=0;
     if(tx>127)tx=127;
     if(reflected)tx=127-tx;
-    if(avp_gpu_wall_texture_file(logical_level,h->wall,&fid)&&fid<74u&&state->panel_tex[fid].rgb)
+    if(avp_material_wall_texture_file_r874(state,logical_level,h->wall,&fid)&&fid<74u&&state->panel_tex[fid].rgb)
         t=&state->panel_tex[fid];
     if(!t)return;
     if(fid!=16u && state->host_world_tex && state->host_world_tex_enabled &&
@@ -784,7 +1048,7 @@ static void draw_hit_column(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,unsig
         t=&state->host_world_tex[fid];
     if(fid==16u){
         unsigned ni;
-        if(avp_gpu_wall_notice_index(logical_level,h->wall,&ni) && ni<18u){
+        if(avp_material_wall_notice_index_r874(state,logical_level,h->wall,&ni) && ni<18u){
             /* High-resolution signs are separate display assets: the retail
              * 128x128 composites remain untouched when the option is OFF. */
             if(state->host_world_tex_enabled && *state->host_world_tex_enabled &&
@@ -799,20 +1063,22 @@ static void draw_hit_column(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,unsig
         avp_host_fog_distance(d,state ? state->host_extend_fog_distance : 0)),
         state && state->host_disable_fog);
     type=(h->wall>>3)&15u;
+    AvpHiresLayoutR869 hg;
+    if(pc_hr_layout_r869(state,logical_level,h->wall,h->open,h->tc,&hg)){
+        for(unsigned k=0;k<hg.count;k++){
+            const AvpHiresSpanR869 *sp=&hg.spans[k];
+            draw_wall_seg_shift(state,fb,h,sx,avp_hr_edge_r869(y0,wall_h,sp->top),
+                avp_hr_edge_r869(y0,wall_h,sp->bottom),y0,wall_h,t,sp->col,sp->shift,shade,occlusion,(float)d);
+        }
+        return;
+    }
 
     if(type==3u||type==13u||type==14u||type==15u){
         unsigned wf=0;int top_pair=0,bottom_pair=0;
-        if(avp_gpu_wall_window_pair_file(logical_level,h->wall,&wf) &&
+        if(type==13u&&!avp_gpu_maze2_singles_source_col(tx,reflected!=0,&tx))return;
+        if(avp_material_wall_window_pair_file_r874(state,logical_level,h->wall,&wf) &&
            wf>=74u&&wf<=86u&&state->window_pair_loaded[wf-74u]){
             int pair_tx=tx;
-            if(type==13u){
-                int source_col=tx;
-                /* MAZE2.GAS::singles loads the wall code again from hit_ptr
-                 * and uses its sign bit to undo the original reflection. */
-                if(!avp_gpu_maze2_singles_source_col(tx,reflected!=0,&source_col))return;
-                tx=source_col;
-                pair_tx=source_col;
-            }
             top_pair=(int)(int8_t)state->window_pairs[wf-74u][pair_tx*2];
             bottom_pair=(int)(int8_t)state->window_pairs[wf-74u][pair_tx*2+1];
             {
@@ -843,7 +1109,7 @@ static void draw_hit_column(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,unsig
             if(!avp_gpu_maze2_centered_door_source_col(tx,h->open,&door_tx))return;
         }
         if((type==4u||type==6u) &&
-           avp_gpu_wall_window_pair_file(logical_level,h->wall,&wf) &&
+           avp_material_wall_window_pair_file_r874(state,logical_level,h->wall,&wf) &&
            wf>=74u&&wf<=86u&&state->window_pair_loaded[wf-74u]){
             int pair_tx=(type==6u)?door_tx:tx;
             top_pair=(int)(int8_t)state->window_pairs[wf-74u][pair_tx*2];
@@ -898,7 +1164,7 @@ static void draw_hit_column(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,unsig
                moving internal edges.  This is a direct source-coordinate
                translation of bub_draw/cub_draw -> like_cub in MAZE2.GAS. */
             unsigned wf=0;int wt=-64,wb=64;
-            if(avp_gpu_wall_window_pair_file(logical_level,h->wall,&wf) &&
+            if(avp_material_wall_window_pair_file_r874(state,logical_level,h->wall,&wf) &&
                wf>=74u&&wf<=86u&&state->window_pair_loaded[wf-74u]){
                 wt=(int)(int8_t)state->window_pairs[wf-74u][tx*2];
                 wb=(int)(int8_t)state->window_pairs[wf-74u][tx*2+1];
@@ -1049,11 +1315,78 @@ static int aaf_frame_bounds(const u8 *d,size_t n,unsigned fi,
     }
     return *bottom>*top && *bottom-*top<=256;
 }
-static int draw_amp_sprite_replacement(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+typedef void (*AvpRasterSpanFn)(void *,unsigned,unsigned);
+static void avp_raster_spans(AvpRasterSpanFn fn,void *context,unsigned total,unsigned pixels);
+#if defined(__linux__) && defined(__x86_64__)
+typedef struct AvpSpriteRowsR635 {
+    AvpJaguarFramebuffer *fb;
+    const AvpGpuRgbImage *source;
+    const AvpSpriteAxisR567 *axes,*rows;
+    const int *columns;
+    unsigned count;
+    int y0,sparse,living;
+    const float *depth;
+    float forward;
+    u32 *thermal;
+    AvpActorHeatR606 heat;
+} AvpSpriteRowsR635;
+static void avp_sprite_rows_r635(void *arg,unsigned first,unsigned last)
+{
+    const AvpSpriteRowsR635 *p=arg;
+    for(unsigned j=first;j<last;j++){
+        const int y=p->y0+(int)j;
+        const AvpSpriteAxisR567 axis_y=p->rows[j];
+        const size_t row=(size_t)y*p->fb->width;
+        for(unsigned i=0;i<p->count;i++){
+            const size_t at=row+(unsigned)p->columns[i];
+            if(p->depth){const float d=p->depth[at];if(d!=FLT_MAX && p->forward>=d)continue;}
+            unsigned alpha=0;
+            const u32 c=p->sparse?avp_sprite_rgba_sample_r605(p->source,p->axes[i],axis_y,&alpha):
+                avp_sprite_rgba_sample_r567(p->source,p->axes[i],axis_y,&alpha);
+            if(!alpha)continue;
+            p->fb->pixels[at]=alpha==255u?c:avp_hires_alpha_blend_r604(p->fb->pixels[at],c,alpha);
+            if(p->thermal)p->thermal[at]=p->living&&alpha>=128u?
+                avp_thermal_record(avp_actor_heat_sample_r606(p->heat,c),c):0u;
+        }
+    }
+}
+#endif
+typedef struct AvpActorCaptureR793 {
+    AvpDirectActorColumnR793 emit;void *opaque;int failed;AvpDirectActorImageR797 image; AvpDirectActorHeatR833 heat;
+} AvpActorCaptureR793;
+/* R800: submit the selected source mip, not a CPU-rasterized sprite.
+ * The shared filter plan already chooses the mip once per projected actor.
+ * Source mip generation remains asset-side CPU work; all destination
+ * sampling, depth testing and blending stay on OpenGL. */
+static int avp_capture_actor_mip_r800(AvpActorCaptureR793 *capture,
+    int x0,int x1,int y0,int y1,const AvpGpuRgbImage *source,
+    const AvpFilterImage *mips,AvpFilterPlan plan,
+    int left,int right,int top,int bottom,double cx,double oy,double sx,double sy,
+    double forward,int mirror){
+    if(!capture||!capture->image||plan.taps!=1u)return 0;
+    if(!plan.level)return capture->image(capture->opaque,x0,x1,y0,y1,source,left,right,top,bottom,
+        cx,oy,sx,sy,forward,mirror,(int)plan.bilinear);
+    if(!mips||plan.level>=mips->levels||plan.level>=AVP_FILTER_MIP_MAX)return 0;
+    const AvpFilterMip *m=&mips->mip[plan.level];
+    if(!m->rgba||!m->width||!m->height||m->width>4096||m->height>4096)return 0;
+    size_t n=(size_t)m->width*m->height;
+    u8 *data=malloc(n*4u);if(!data)return 0;
+    AvpGpuRgbImage im={0};im.width=(int)m->width;im.height=(int)m->height;im.rgb=data;
+    im.alpha=source->alpha?data+3u*n:NULL;im.cry16=m->cry;
+    for(size_t i=0;i<n;i++){
+        const u8 *p=m->rgba+i*4u;unsigned a=p[3];
+        for(unsigned c=0;c<3;c++)im.rgb[i*3u+c]=(u8)(a?(unsigned)p[c]*255u/a:0u);
+        if(im.alpha)im.alpha[i]=(u8)a;
+    }
+    int ok=capture->image(capture->opaque,x0,x1,y0,y1,&im,left,right,top,bottom,
+        cx,oy,sx,sy,forward,mirror,(int)plan.bilinear);
+    free(data);return ok;
+}
+static int draw_amp_sprite_replacement_r797(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     const AvpAmp *a,PcSpriteChoice ch,const AvpGpuRgbImage *source,
     double px,double py,double fx,double fy,double rx,double ry,double focal,
     const double *zbuf,const AvpMaze2Occlusion *occlusion,
-    u32 *thermal_pixels,unsigned heat_style,unsigned target)
+    u32 *thermal_pixels,unsigned heat_style,unsigned target,AvpActorCaptureR793 *capture)
 {
     int left,right,top,bottom,x0,x1,y0,y1;double sx_scale,sy_scale;
     const u8 *d=state->aaf[ch.aaf];size_t n=state->aaf_size[ch.aaf];
@@ -1082,30 +1415,81 @@ static int draw_amp_sprite_replacement(AvpAvpGpuState *state,AvpJaguarFramebuffe
     if(mode==AVP_TEXFILTER_NEAREST_MIP && state->host_filter_cache)
         mips=avp_filter_cache_lookup(state->host_filter_cache,source);
     const AvpFilterPlan plan=avp_filter_plan(source,mips,dd,mode,0u);
+    if(capture){
+        if((mode!=AVP_TEXFILTER_NEAREST&&mode!=AVP_TEXFILTER_BILINEAR&&mode!=AVP_TEXFILTER_NEAREST_MIP)||
+           !avp_capture_actor_mip_r800(capture,x0,x1,y0,y1,source,mips,plan,left,right,top,bottom,
+               cx,oy,sx_scale,sy_scale,forward,ch.mirror))capture->failed=1;
+        return 1;
+    }
     const int use_occlusion=occlusion&&occlusion->depth&&
         occlusion->width==fb->width&&occlusion->height==fb->height;
+    const float *direct_depth=avp_sprite_depth_r619(occlusion,use_occlusion,state->host_game_micro_optimization && !r557_for(fb));
     const int living=thermal_pixels&&avp_thermal_is_living(a);
     const double dist=living?hypot(wx,wy):0;
+    const int prepared_heat=living&&state->host_game_micro_optimization;
+    const AvpActorHeatR606 heat=prepared_heat?avp_actor_heat_prepare_r606(a,dist,heat_style):
+        (AvpActorHeatR606){0};
     /* R390: identical V expression once per source output row rather than
      * once for each x column. If allocation fails use the exact old path. */
     double *sample_v=avp_gpu_sprite_scratch_rows(
         &state->host_aaf_sprite_scratch,(size_t)(y1-y0));
     if(sample_v)for(int y=y0;y<y1;y++)
         sample_v[y-y0]=(((double)y+0.5-oy)/sy_scale-top)/(bottom-top);
+    /* R567: precompute the two clamped texels and fractional weight for
+     * each output row and column. Stack-local; no cross-frame stale cache. */
+    AvpSpriteAxisR567 prepared_rows[AVP_SPRITE_RGBA_ROWS_R567];
+    const int prepared=state->host_game_micro_optimization &&
+        (y1-y0)<=AVP_SPRITE_RGBA_ROWS_R567 &&
+        avp_sprite_rgba_eligible_r567(source,plan);
+    const int sparse=prepared && avp_sprite_rgba_sparse_r605(source,(unsigned)(x1-x0),(unsigned)(y1-y0));
+    if(prepared)for(int y=y0;y<y1;y++){
+        const double v=sample_v?sample_v[y-y0]:
+            (((double)y+0.5-oy)/sy_scale-top)/(bottom-top);
+        prepared_rows[y-y0]=avp_sprite_axis_r567(v,(unsigned)source->height);
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    /* R635: for large prepared RGBA sprites, traverse destination rows so
+     * color, depth and thermal writes use contiguous cache lines. Each pixel
+     * belongs to exactly one column; actor ordering remains unchanged. */
+    if(prepared && !r557_for(fb) && (!use_occlusion || direct_depth) && (x1-x0)<=2048 && (x1-x0)>=256 && (y1-y0)>=256 &&
+       (uint64_t)(x1-x0)*(unsigned)(y1-y0)>=307200u){
+        AvpSpriteAxisR567 axes[2048];
+        int columns[2048];unsigned count=0;
+        for(int x=x0;x<x1;x++){
+            if(zbuf&&forward>=zbuf[x])continue;
+            double u=(((double)x+0.5-cx)/sx_scale-left)/(right-left);
+            if(ch.mirror)u=1.0-u;
+            columns[count]=x;axes[count++]=avp_sprite_axis_r567(u,(unsigned)source->width);
+        }
+        AvpSpriteRowsR635 pass={fb,source,axes,prepared_rows,columns,count,y0,sparse,living,
+            direct_depth,(float)forward,thermal_pixels,heat};
+        /* Every actor remains ordered: dispatch is synchronous and each row
+         * writes disjoint RGB and thermal pixels. No worker reads game state. */
+        avp_raster_spans(avp_sprite_rows_r635,&pass,(unsigned)(y1-y0),count*(unsigned)(y1-y0));
+        return 1;
+    }
+#endif
     for(int x=x0;x<x1;x++){
         if(zbuf&&forward>=zbuf[x])continue;
         double u=(((double)x+0.5-cx)/sx_scale-left)/(right-left);
         if(ch.mirror)u=1.0-u;
+        AvpSpriteAxisR567 prepared_x={0,0,0.0};
+        if(prepared)prepared_x=avp_sprite_axis_r567(u,(unsigned)source->width);
         for(int y=y0;y<y1;y++){
-            if(use_occlusion&&avp_gpu_maze2_occlusion_blocks(occlusion,x,y,(float)forward))continue;
+            if(avp_sprite_blocked_r619(direct_depth,occlusion,use_occlusion,fb->width,x,y,(float)forward))continue;
             const double v=sample_v?sample_v[y-y0]:
                 (((double)y+0.5-oy)/sy_scale-top)/(bottom-top);
             unsigned alpha=0;
-            const u32 c=avp_filter_sample_prepared(source,mips,u,v,plan,0,0,k_cry_rgb,&alpha);
+            const u32 c=prepared ? (sparse ? avp_sprite_rgba_sample_r605(source,prepared_x,prepared_rows[y-y0],&alpha) :
+                avp_sprite_rgba_sample_r567(source,prepared_x,prepared_rows[y-y0],&alpha)) :
+                avp_filter_sample_prepared(source,mips,u,v,plan,0,0,k_cry_rgb,&alpha);
             if(!alpha)continue;
             size_t at=(size_t)y*fb->width+(unsigned)x;
-            fb->pixels[at]=alpha==255u?c:avp_gpu_hires_alpha_blend(fb->pixels[at],c,alpha);
-            if(living)thermal_pixels[at]=alpha>=128u?avp_thermal_record(
+            fb->pixels[at]=alpha==255u?c:prepared ?
+                avp_hires_alpha_blend_r604(fb->pixels[at],c,alpha) :
+                avp_gpu_hires_alpha_blend(fb->pixels[at],c,alpha);
+            if(thermal_pixels)thermal_pixels[at]=living&&alpha>=128u?avp_thermal_record(
+                prepared_heat?avp_actor_heat_sample_r606(heat,c):
                 ((heat_style==AVP_VISION_ENHANCED_THERMAL||
                    heat_style==AVP_VISION_ENHANCED_INFRARED)?
                    avp_thermal_heat_intensity(a,dist,c):avp_thermal_intensity(a,dist,c)),c):0u;
@@ -1118,10 +1502,42 @@ static int draw_amp_sprite_replacement(AvpAvpGpuState *state,AvpJaguarFramebuffe
  * covered image for source-space sampling. Empty AAF columns and cry==0
  * remain transparent, rather than blurring arbitrary framebuffer contents.
  * The unchanged column raster below is used for every disabled target. */
-static int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+#if defined(__linux__) && defined(__x86_64__)
+typedef struct AvpAafRowsR636 {
+    AvpJaguarFramebuffer *fb;
+    const AvpGpuRgbImage *sprite;
+    AvpFilterPlan plan;
+    const double *u,*v;
+    const int *columns;
+    unsigned count;
+    int y0,living;
+    const float *depth;
+    float forward;
+    u32 *thermal;
+    AvpActorHeatR606 heat;
+} AvpAafRowsR636;
+static void avp_aaf_rows_r636(void *arg,unsigned first,unsigned last)
+{
+    const AvpAafRowsR636 *p=arg;
+    for(unsigned j=first;j<last;j++){
+        const size_t row=(size_t)(p->y0+(int)j)*p->fb->width;
+        for(unsigned i=0;i<p->count;i++){
+            const size_t at=row+(unsigned)p->columns[i];
+            if(p->depth){const float d=p->depth[at];if(d!=FLT_MAX && p->forward>=d)continue;}
+            unsigned alpha=255u;
+            const u32 c=avp_filter_sample_prepared(p->sprite,NULL,p->u[i],p->v[j],p->plan,0,0,k_cry_rgb,&alpha);
+            if(!alpha)continue;
+            p->fb->pixels[at]=alpha==255u?c:avp_gpu_hires_alpha_blend(p->fb->pixels[at],c,alpha);
+            if(p->thermal)p->thermal[at]=p->living&&alpha>=128u?
+                avp_thermal_record(avp_actor_heat_sample_r606(p->heat,c),c):0u;
+        }
+    }
+}
+#endif
+static int draw_amp_sprite_filtered_r797(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     const AvpAmp *a,PcSpriteChoice ch,double px,double py,double fx,double fy,
     double rx,double ry,double focal,const double *zbuf,
-    const AvpMaze2Occlusion *occlusion,u32 *thermal_pixels,unsigned heat_style)
+    const AvpMaze2Occlusion *occlusion,u32 *thermal_pixels,unsigned heat_style,AvpActorCaptureR793 *capture)
 {
     const u8 *d=state->aaf[ch.aaf];
     size_t n=state->aaf_size[ch.aaf];
@@ -1153,11 +1569,14 @@ static int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *
     int x0=(int)floor(cx+left*sx_scale),x1=(int)ceil(cx+right*sx_scale);
     if(!avp_gpu_sprite_clip_span(&x0,&x1,(int)fb->width))return 1;
     int top=128,bottom=-128;
+    size_t frame_end=table+(size_t)cols*2u;
     for(unsigned ci=0;ci<cols;ci++){
         size_t rel=pc_be16(d+table+(size_t)ci*2u),co=fo+rel;
         if(!avp_gpu_aaf_column_offset_valid(rel,cols)||co+2u>n)continue;
         int a0=(int)(int8_t)d[co],a1=(int)(int8_t)d[co+1u];
         if(a1<=a0||co+2u+(size_t)(a1-a0)*2u>n)continue;
+        const size_t end=co+2u+(size_t)(a1-a0)*2u;
+        if(end>frame_end)frame_end=end;
         if(a0<top)top=a0;
         if(a1>bottom)bottom=a1;
     }
@@ -1171,14 +1590,27 @@ static int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *
     /* R389: each viewport owns its filtered AAF decode buffers. Retain
      * their capacity across actors/frames; clear exactly as the three old
      * calloc() calls did before filling the currently selected frame. */
-    if(!avp_gpu_sprite_scratch_prepare(&state->host_aaf_sprite_scratch,pixels))
+    AvpGpuSpriteScratch *scratch=&state->host_aaf_sprite_scratch;
+    /* Cache only large mipmapped source frames. The exact byte comparison
+     * includes every valid column, even if its payload aliases another. */
+    const int cache_enabled=state->host_game_micro_optimization &&
+        state->host_filter_mode==AVP_TEXFILTER_NEAREST_MIP &&
+        k_cry_rgb_ready && pixels>=2048u && frame_end-fo<=AVP_AAF_CACHE_MAX_SOURCE;
+    /* Invalid columns might become valid if the asset grows. Include the
+     * sheet length in the key as well as the complete accepted frame bytes. */
+    const int hit=cache_enabled && avp_gpu_sprite_cache_hit(scratch,d+fo,
+        frame_end-fo,n,(unsigned)ch.mirror,state->qconv,state->qconv_size);
+    const int admit=cache_enabled && avp_gpu_sprite_cache_admit(scratch,d+fo,
+        frame_end-fo,n,(unsigned)ch.mirror);
+    if(!cache_enabled)scratch->candidate_span=0;
+    if(!hit && !avp_gpu_sprite_scratch_prepare(scratch,pixels))
         return 0;
     AvpGpuRgbImage sprite={0};
     sprite.width=(int)cols;sprite.height=(int)height;
     sprite.rgb=state->host_aaf_sprite_scratch.rgb;
     sprite.cry16=state->host_aaf_sprite_scratch.cry16;
     sprite.alpha=state->host_aaf_sprite_scratch.alpha;
-    for(unsigned ci=0;ci<cols;ci++){
+    if(!hit)for(unsigned ci=0;ci<cols;ci++){
         unsigned sci=ch.mirror?cols-1u-ci:ci;
         size_t rel=pc_be16(d+table+(size_t)sci*2u),co=fo+rel;
         if(!avp_gpu_aaf_column_offset_valid(rel,cols)||co+2u>n)continue;
@@ -1195,8 +1627,13 @@ static int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *
         }
     }
     AvpFilterImage *mips=&state->host_aaf_sprite_scratch.mip_chain;
-    if(state->host_filter_mode==AVP_TEXFILTER_NEAREST_MIP)
-        (void)avp_filter_image_rebuild(mips,&sprite,state->qconv,state->qconv_size);
+    if(state->host_filter_mode==AVP_TEXFILTER_NEAREST_MIP){
+        if(!hit){
+            (void)avp_filter_image_rebuild(mips,&sprite,state->qconv,state->qconv_size);
+            if(admit)avp_gpu_sprite_cache_store(scratch,d+fo,frame_end-fo,n,
+                (unsigned)ch.mirror,state->qconv,state->qconv_size);
+        }else mips->source=&sprite;
+    }
     AvpFilterDerivatives dd={1.0/((double)cols*sx_scale),0.0,0.0,
                              1.0/((double)height*sy_scale)};
     /* R310: the source dimensions and projected size are constant over this
@@ -1205,14 +1642,64 @@ static int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *
      * of repeated hypot/log2 evaluations for each sprite. */
     const AvpFilterPlan sprite_plan=avp_filter_plan(&sprite,
         (state->host_filter_mode==AVP_TEXFILTER_NEAREST_MIP && mips->levels)?mips:NULL,dd,state->host_filter_mode,0u);
+    if(capture){
+        if((state->host_filter_mode!=AVP_TEXFILTER_BILINEAR&&state->host_filter_mode!=AVP_TEXFILTER_NEAREST_MIP)||
+           !avp_capture_actor_mip_r800(capture,x0,x1,y0,y1,&sprite,mips,sprite_plan,left,right,top,bottom,
+               cx,origin_y,sx_scale,sy_scale,forward,0))capture->failed=1;
+        return 1;
+    }
     const int use_occlusion=occlusion&&occlusion->depth&&
         occlusion->width==fb->width&&occlusion->height==fb->height;
     const int living=thermal_pixels&&avp_thermal_is_living(a);
     const double dist=living?hypot(wx,wy):0.0;
+    const int prepared_heat=living&&state->host_game_micro_optimization;
+    const AvpActorHeatR606 heat=prepared_heat?avp_actor_heat_prepare_r606(a,dist,heat_style):
+        (AvpActorHeatR606){0};
     double *sample_v=avp_gpu_sprite_scratch_rows(
         &state->host_aaf_sprite_scratch,(size_t)(y1-y0));
     if(sample_v)for(int y=y0;y<y1;y++)
         sample_v[y-y0]=(((double)y+0.5-origin_y)/sy_scale-(double)top)/(double)height;
+#if defined(__linux__) && defined(__x86_64__)
+    /* R636: original AAF filtering retains the exact sampler. Scratch
+     * storage stays read-only until the synchronous dispatch returns. */
+    const uint64_t projected_area=(uint64_t)(x1-x0)*(unsigned)(y1-y0);
+    const int large_rows=(x1-x0)>=256 && (y1-y0)>=256 && projected_area>=307200u;
+    const int prepared_rows_r637=k_cry_rgb_ready && sprite_plan.level==0u && sprite_plan.taps==1u &&
+        sprite_plan.bilinear && (x1-x0)>=64 && (y1-y0)>=64 &&
+        (y1-y0)<=AVP_SPRITE_RGBA_ROWS_R567 && projected_area>=16384u;
+    if(state->host_game_micro_optimization && !r557_for(fb) && sample_v &&
+       state->host_filter_mode==AVP_TEXFILTER_BILINEAR && (x1-x0)<=2048 &&
+       (large_rows || prepared_rows_r637)){
+        const float *depth=avp_sprite_depth_r619(occlusion,use_occlusion,1);
+        if(!use_occlusion || depth){
+            double us[2048];int columns[2048];unsigned count=0;
+            for(int x=x0;x<x1;x++){
+                if(zbuf&&forward>=zbuf[x])continue;
+                columns[count]=x;
+                us[count++]=(((double)x+0.5-cx)/sx_scale-(double)left)/(double)cols;
+            }
+            /* R637: decoded straight RGB is the same immutable CRY lookup
+             * used by shade-zero bilinear filtering. Transparent texels
+             * contribute zero. Reuse exact prepared axes and RGB worker. */
+            if(prepared_rows_r637){
+                AvpSpriteAxisR567 axes[2048],rows[AVP_SPRITE_RGBA_ROWS_R567];
+                for(unsigned i=0;i<count;i++)axes[i]=avp_sprite_axis_r567(us[i],cols);
+                for(int y=y0;y<y1;y++)rows[y-y0]=avp_sprite_axis_r567(sample_v[y-y0],height);
+                const int sparse=avp_sprite_rgba_sparse_r605(&sprite,(unsigned)(x1-x0),(unsigned)(y1-y0));
+                AvpSpriteRowsR635 prepared={fb,&sprite,axes,rows,columns,count,y0,sparse,living,
+                    depth,(float)forward,thermal_pixels,heat};
+                avp_raster_spans(avp_sprite_rows_r635,&prepared,(unsigned)(y1-y0),count*(unsigned)(y1-y0));
+                mips->source=NULL;
+                return 1;
+            }
+            AvpAafRowsR636 pass={fb,&sprite,sprite_plan,us,sample_v,columns,count,y0,living,
+                depth,(float)forward,thermal_pixels,heat};
+            avp_raster_spans(avp_aaf_rows_r636,&pass,(unsigned)(y1-y0),count*(unsigned)(y1-y0));
+            mips->source=NULL;
+            return 1;
+        }
+    }
+#endif
     for(int x=x0;x<x1;x++){
         if(zbuf&&forward>=zbuf[x])continue;
         double u=(((double)x+0.5-cx)/sx_scale-(double)left)/(double)cols;
@@ -1227,8 +1714,9 @@ static int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *
             if(!alpha)continue;
             size_t at=(size_t)y*fb->width+(unsigned)x;
             fb->pixels[at]=alpha==255u?c:avp_gpu_hires_alpha_blend(fb->pixels[at],c,alpha);
-            if(living){
-                thermal_pixels[at]=alpha>=128u?avp_thermal_record(
+            if(thermal_pixels){
+                thermal_pixels[at]=living&&alpha>=128u?avp_thermal_record(
+                    prepared_heat?avp_actor_heat_sample_r606(heat,c):
                     ((heat_style==AVP_VISION_ENHANCED_THERMAL||
                       heat_style==AVP_VISION_ENHANCED_INFRARED)?
                     avp_thermal_heat_intensity(a,dist,c):avp_thermal_intensity(a,dist,c)),c):0u;
@@ -1241,7 +1729,25 @@ static int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *
     return 1;
 }
 
-static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const AvpAmp *a,double px,double py,double fx,double fy,double rx,double ry,double focal,const double *zbuf,const AvpMaze2Occlusion *occlusion,u32 *thermal_pixels,unsigned heat_style)
+/* Preserve the original internal software-only entry points for standalone
+ * renderer regressions that include this translation unit. */
+static inline int draw_amp_sprite_replacement(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+    const AvpAmp *a,PcSpriteChoice ch,const AvpGpuRgbImage *source,
+    double px,double py,double fx,double fy,double rx,double ry,double focal,
+    const double *zbuf,const AvpMaze2Occlusion *occlusion,
+    u32 *thermal_pixels,unsigned heat_style,unsigned target){
+    return draw_amp_sprite_replacement_r797(state,fb,a,ch,source,px,py,fx,fy,rx,ry,focal,
+        zbuf,occlusion,thermal_pixels,heat_style,target,NULL);
+}
+static inline int draw_amp_sprite_filtered(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+    const AvpAmp *a,PcSpriteChoice ch,double px,double py,double fx,double fy,
+    double rx,double ry,double focal,const double *zbuf,
+    const AvpMaze2Occlusion *occlusion,u32 *thermal_pixels,unsigned heat_style){
+    return draw_amp_sprite_filtered_r797(state,fb,a,ch,px,py,fx,fy,rx,ry,focal,
+        zbuf,occlusion,thermal_pixels,heat_style,NULL);
+}
+
+static void draw_amp_sprite_capture_r793(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const AvpAmp *a,double px,double py,double fx,double fy,double rx,double ry,double focal,const double *zbuf,const AvpMaze2Occlusion *occlusion,u32 *thermal_pixels,unsigned heat_style,AvpActorCaptureR793 *capture)
 {
     PcSpriteChoice ch=sprite_choice(a,px,py); const u8 *d,*fr; size_t n,fo,coltab; unsigned frames,fi,ncols,ci; int left,right,use_occlusion; double wx,wy,forward,side,cx,scale_x,scale_y;
     if(ch.aaf<0||ch.aaf>=63||!state->aaf[ch.aaf])return;
@@ -1252,18 +1758,31 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
         const unsigned frame=state->aaf_size[ch.aaf]>=4u && pc_be16(state->aaf[ch.aaf])?
             (unsigned)a->animframe%pc_be16(state->aaf[ch.aaf]):0u;
         const AvpGpuRgbImage *rep=host_sprite_image(state,(int)enemy,(unsigned)ch.aaf,frame);
-        if(rep && draw_amp_sprite_replacement(state,fb,a,ch,rep,px,py,fx,fy,rx,ry,
-            focal,zbuf,occlusion,thermal_pixels,heat_style,
-            enemy?AVP_FILTER_ENEMIES:AVP_FILTER_PROPS))return;
+        if(capture&&rep&&!capture->image){capture->failed=1;return;}
+        if(rep){
+            const unsigned target=enemy?AVP_FILTER_ENEMIES:AVP_FILTER_PROPS;
+            const int drawn=capture?
+                draw_amp_sprite_replacement_r797(state,fb,a,ch,rep,px,py,fx,fy,rx,ry,
+                    focal,zbuf,occlusion,thermal_pixels,heat_style,target,capture):
+                draw_amp_sprite_replacement(state,fb,a,ch,rep,px,py,fx,fy,rx,ry,
+                    focal,zbuf,occlusion,thermal_pixels,heat_style,target);
+            if(drawn)return;
+        }
     }
     if(state->host_filter_mode){
         const unsigned enemy=(a->creature==AC_ALIEN||a->creature==AC_PREDATOR||
             a->creature==AC_HUMAN||a->creature==AC_EGG||a->creature==AC_FACEHUG||
             a->creature==AC_ACRAWL||a->creature==AC_AQUEEN);
         const unsigned target=enemy?AVP_FILTER_ENEMIES:AVP_FILTER_PROPS;
-        if((state->host_filter_mask&(1u<<target))&&
-           draw_amp_sprite_filtered(state,fb,a,ch,px,py,fx,fy,rx,ry,focal,
-                                     zbuf,occlusion,thermal_pixels,heat_style))return;
+        if(capture&&(state->host_filter_mask&(1u<<target))&&(!capture->image||(state->host_filter_mode!=AVP_TEXFILTER_BILINEAR&&state->host_filter_mode!=AVP_TEXFILTER_NEAREST_MIP))){capture->failed=1;return;}
+        if(state->host_filter_mask&(1u<<target)){
+            const int drawn=capture?
+                draw_amp_sprite_filtered_r797(state,fb,a,ch,px,py,fx,fy,rx,ry,focal,
+                    zbuf,occlusion,thermal_pixels,heat_style,capture):
+                draw_amp_sprite_filtered(state,fb,a,ch,px,py,fx,fy,rx,ry,focal,
+                    zbuf,occlusion,thermal_pixels,heat_style);
+            if(drawn)return;
+        }
     }
     d=state->aaf[ch.aaf];n=state->aaf_size[ch.aaf];if(n<4)return;frames=pc_be16(d);if(!frames||4u+(size_t)frames*4u>n)return;
     fi=(unsigned)a->animframe%frames;fo=pc_be32(d+4u+(size_t)fi*4u);if(fo+2u>n)return;fr=d+fo;left=(int)(int8_t)fr[0];right=(int)(int8_t)fr[1];if(right<left)return;ncols=(unsigned)(right-left);coltab=fo+2u;if(coltab+(size_t)ncols*2u>n)return;
@@ -1272,9 +1791,11 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
                                   &scale_x,&scale_y);
     if(scale_x<0.03||scale_y<0.03)return;
     use_occlusion=occlusion&&occlusion->depth&&occlusion->width==fb->width&&occlusion->height==fb->height;
+    const float *direct_depth=avp_sprite_depth_r619(occlusion,use_occlusion,state->host_game_micro_optimization && !r557_for(fb));
     /* The same original sprite visibility, clipping and depth logic decides
      * which heat texels can actually be seen. Other actors/props overwrite
      * older coverage as the existing far-to-near layer is drawn. */
+    AvpNativeCrySurface *native=r557_for(fb);
     const int living=thermal_pixels && avp_thermal_is_living(a);
     const double heat_distance=living?hypot(wx,wy):0.0;
     /* Sample exactly one source AAF texel at each destination pixel centre.
@@ -1283,6 +1804,13 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
      * the adjacent opaque texel's overshoot, leaving the impact/napalm fringe
      * streaks seen at close range.  Use the same inverse-projection sampling
      * for all positive scales (with the original zero-color transparency). */
+    /* R572: all AAF columns share one vertical projection.  Signed source
+     * rows have a bounded domain, so compute their exact destination spans
+     * lazily once per sprite draw, including empty/clipped spans. */
+    const int reuse_rows=state->host_game_micro_optimization && ncols>=4u;
+    struct { int first,last; } row_span_r572[256];
+    unsigned char row_ready_r572[256];
+    if(reuse_rows)memset(row_ready_r572,0,sizeof(row_ready_r572));
     for(ci=0;ci<ncols;ci++){
         unsigned sci=ch.mirror?(ncols-1u-ci):ci;size_t rel=pc_be16(d+coltab+(size_t)sci*2u),co=fo+rel;int top,bottom,npix,syi,x0,x1,sx;
         /* AAF column offsets are frame-relative.  Zero marks an EMPTY
@@ -1296,6 +1824,22 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
         if(npix<=0||co+2u+(size_t)npix*2u>n)continue;
         x0=(int)floor(cx+((double)left+(double)ci)*scale_x);x1=(int)ceil(cx+((double)left+(double)ci+1.0)*scale_x);if(x1<=x0)x1=x0+1;
         if(!avp_gpu_sprite_clip_span(&x0,&x1,(int)fb->width))continue;
+        if(capture){
+            /* Exact inverse X ownership, same as the native raster below.
+             * The GPU computes inverse Y and samples the original CRY column. */
+            while(x0<x1&&avp_gpu_sprite_sample_coord(x0,cx,scale_x)!=(int)left+(int)ci)++x0;
+            while(x1>x0&&avp_gpu_sprite_sample_coord(x1-1,cx,scale_x)!=(int)left+(int)ci)--x1;
+            if(x0>=x1)continue;
+            const double origin=(double)fb->height*0.5+(double)a->yoffset*scale_y;
+            int y0=(int)floor((double)fb->height*0.5+((double)top+(double)a->yoffset)*scale_y);
+            int y1=(int)ceil((double)fb->height*0.5+((double)bottom+(double)a->yoffset)*scale_y);
+            if(!avp_gpu_sprite_clip_span(&y0,&y1,(int)fb->height))continue;
+            if(!capture->emit(capture->opaque,x0,x1,y0,y1,top,(unsigned)npix,d+co+2u,origin,scale_y,forward)){
+                capture->failed=1;return;
+            }
+            continue;
+        }
+
         /* A single AAF source column projects to many host screen columns at
          * high resolutions. Its vertical spans and decoded CRY colors do not
          * depend on destination X. Compute these once for this column, while
@@ -1306,23 +1850,41 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
          * contiguous interval. Trim that interval once per source column,
          * preserving the exact pixel-centre rule and paint order. */
         const double sample_y_origin=(double)fb->height*0.5+(double)a->yoffset*scale_y;
-        struct { int y0,y1; u32 color,heat; int active; } source_rows[256];
+        struct { int y0,y1; u32 color,heat; u16 cry; int active; } source_rows[256];
         for(syi=0;syi<npix;syi++){
-            int y0=(int)floor((double)fb->height*0.5+((double)top+(double)syi+(double)a->yoffset)*scale_y);
-            int y1=(int)ceil((double)fb->height*0.5+((double)top+(double)syi+1.0+(double)a->yoffset)*scale_y);
+            int y0,y1;
+            const int row=top+syi;
+            const unsigned slot=(unsigned)(row+128);
             u16 cry=pc_be16(d+co+2u+(size_t)syi*2u);
-            u8 rr,gg,bb;
             source_rows[syi].active=0;
             if(cry==0)continue;
-            avp_jaguar_cry16_to_rgb(cry,&rr,&gg,&bb);
-            if(y1<=y0)y1=y0+1;
-            if(!avp_gpu_sprite_clip_span(&y0,&y1,(int)fb->height))continue;
-            while(y0<y1 && avp_gpu_sprite_sample_coord(y0,sample_y_origin,scale_y)!=top+syi)++y0;
-            while(y1>y0 && avp_gpu_sprite_sample_coord(y1-1,sample_y_origin,scale_y)!=top+syi)--y1;
+            if(reuse_rows && row_ready_r572[slot]){
+                y0=row_span_r572[slot].first;
+                y1=row_span_r572[slot].last;
+            }else{
+                y0=(int)floor((double)fb->height*0.5+((double)top+(double)syi+(double)a->yoffset)*scale_y);
+                y1=(int)ceil((double)fb->height*0.5+((double)top+(double)syi+1.0+(double)a->yoffset)*scale_y);
+                if(y1<=y0)y1=y0+1;
+                if(!avp_gpu_sprite_clip_span(&y0,&y1,(int)fb->height))y1=y0;
+                while(y0<y1 && avp_gpu_sprite_sample_coord(y0,sample_y_origin,scale_y)!=row)++y0;
+                while(y1>y0 && avp_gpu_sprite_sample_coord(y1-1,sample_y_origin,scale_y)!=row)--y1;
+                if(reuse_rows){
+                    row_span_r572[slot].first=y0;
+                    row_span_r572[slot].last=y1;
+                    row_ready_r572[slot]=1;
+                }
+            }
             if(y0>=y1)continue;
             source_rows[syi].y0=y0;
             source_rows[syi].y1=y1;
-            source_rows[syi].color=rgb(rr,gg,bb);
+            if(state->host_game_micro_optimization && k_cry_rgb_ready)
+                source_rows[syi].color=k_cry_rgb[cry];
+            else{
+                u8 rr,gg,bb;
+                avp_jaguar_cry16_to_rgb(cry,&rr,&gg,&bb);
+                source_rows[syi].color=rgb(rr,gg,bb);
+            }
+            source_rows[syi].cry=cry;
             source_rows[syi].heat=living ? avp_thermal_record(
                 ((heat_style==AVP_VISION_ENHANCED_THERMAL ||
                   heat_style==AVP_VISION_ENHANCED_INFRARED) ?
@@ -1336,7 +1898,7 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
          * runs and paint row-major. Keep the thermal path and small spans on
          * the original loop. X ownership is still tested with the exact
          * inverse projection, and the wall column test is unchanged. */
-        if(state->host_game_micro_optimization && !thermal_pixels && x1-x0>=4){
+        if(!native && state->host_game_micro_optimization && !thermal_pixels && x1-x0>=4){
             sx=x0;
             while(sx<x1){
                 while(sx<x1 && (avp_gpu_sprite_sample_coord(sx,cx,scale_x)!=(int)left+(int)ci ||
@@ -1367,9 +1929,10 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
                 int yy;
                 if(!source_rows[syi].active)continue;
                 for(yy=source_rows[syi].y0;yy<source_rows[syi].y1;yy++){
-                    if(use_occlusion&&avp_gpu_maze2_occlusion_blocks(occlusion,sx,yy,(float)forward))continue;
+                    if(avp_sprite_blocked_r619(direct_depth,occlusion,use_occlusion,fb->width,sx,yy,(float)forward))continue;
                     const size_t at=(size_t)yy*fb->width+(unsigned)sx;
-                    fb->pixels[at]=source_rows[syi].color;
+                    if(native)avp_r558_store_covered(native,at,source_rows[syi].cry,k_cry_rgb);
+                    else fb->pixels[at]=source_rows[syi].color;
                     if(thermal_pixels)thermal_pixels[at]=source_rows[syi].heat;
                 }
             }
@@ -1377,14 +1940,50 @@ static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const
     }
 }
 
-static void draw_amp_layer(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,double px,double py,double fx,double fy,double rx,double ry,double focal,const double *zbuf,const AvpMaze2Occlusion *occlusion,int smooth_presentation,u32 *thermal_pixels,unsigned heat_style)
+/* Preserve the Software entry point and its focused sprite regressions. */
+static void draw_amp_sprite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const AvpAmp *a,double px,double py,double fx,double fy,double rx,double ry,double focal,const double *zbuf,const AvpMaze2Occlusion *occlusion,u32 *thermal_pixels,unsigned heat_style)
 {
-    unsigned i, j, count=0;
+    draw_amp_sprite_capture_r793(state,fb,a,px,py,fx,fy,rx,ry,focal,zbuf,occlusion,thermal_pixels,heat_style,NULL);
+}
+
+static void draw_amp_layer(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,double px,double py,double fx,double fy,double rx,double ry,double focal,const double *zbuf,const AvpMaze2Occlusion *occlusion,int smooth_presentation,u32 *thermal_pixels,unsigned heat_style,AvpActorCaptureR793 *capture)
+{
+    unsigned i, count=0;
     double dist[AVP_NUM_AMPS+AVP_GPU_OTHER_PLAYERS_MAX];
     unsigned order[AVP_NUM_AMPS+AVP_GPU_OTHER_PLAYERS_MAX];
+    /* R526: remove only actors whose exact rendered position would fail
+     * the existing forward-depth test. Sorting still uses the live (not
+     * interpolated) squared distance and original slot order. A non-finite
+     * camera can produce NaN sort barriers; keep the original path there. */
+    const int interpolate=smooth_presentation&&state->have_prev_sim;
+#if (defined(__linux__) && defined(__clang__)) || defined(AVP_R526_TEST_CULL)
+    const int cull=state->host_game_micro_optimization &&
+        isfinite(px)&&isfinite(py)&&isfinite(fx)&&isfinite(fy)&&
+        (!interpolate||isfinite(state->render_alpha));
+#else
+    /* GCC's integrated layer timings were mixed; keep its existing path. */
+    const int cull=0;
+#endif
+    const double limit=avp_host_ray_limit(state->host_extend_draw_distance);
+    s32 render_x[AVP_NUM_AMPS],render_y[AVP_NUM_AMPS];
+    u8 render_interpolated[AVP_NUM_AMPS];
     for(i=0;i<AVP_NUM_AMPS;i++)if(level1amps[i].mode||level1amps[i].host_static){
         double dx=(double)level1amps[i].xpos/65536.0-px;
         double dy=(double)level1amps[i].ypos/65536.0-py;
+        if(cull){
+            const AvpAmp *a=&level1amps[i];
+            if(a->animseq==AS_HIDDEN)continue;
+            s32 x=a->xpos,y=a->ypos;
+            const int ip=interpolate&&state->amp_prev_generation[i]==avp_amp_slot_generation(i);
+            if(ip){
+                avp_r571_actor_xy(state->amp_prev_x[i],state->amp_prev_y[i],
+                    &x,&y,state->render_alpha,state->host_game_micro_optimization);
+            }
+            const double wx=(double)x/65536.0-px,wy=(double)y/65536.0-py;
+            const double forward=wx*fx+wy*fy;
+            if(forward<=0.04||forward>=limit)continue;
+            render_x[i]=x;render_y[i]=y;render_interpolated[i]=(u8)ip;
+        }
         dist[count]=dx*dx+dy*dy;order[count++]=i;
     }
     /* Same distance sort as native AMP sprites: a nearby player must not
@@ -1392,13 +1991,17 @@ static void draw_amp_layer(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,double
     for(i=0;i<state->other_player_count&&i<AVP_GPU_OTHER_PLAYERS_MAX;i++){
         const AvpGpuOtherPlayer *a=&state->other_players[i];
         double dx=(double)a->x/65536.0-px,dy=(double)a->y/65536.0-py;
+        if(cull){
+            const double forward=dx*fx+dy*fy;
+            if(a->animation==AS_HIDDEN||forward<=0.04||forward>=limit)continue;
+        }
         dist[count]=dx*dx+dy*dy;order[count++]=AVP_NUM_AMPS+i;
     }
-    for(i=1;i<count;i++){
-        unsigned oi=order[i];double di=dist[i];j=i;
-        while(j&&dist[j-1u]<di){dist[j]=dist[j-1u];order[j]=order[j-1u];--j;}
-        dist[j]=di;order[j]=oi;
-    }
+    if(state->host_game_micro_optimization && count>=128u){
+        double tmp_dist[AVP_NUM_AMPS+AVP_GPU_OTHER_PLAYERS_MAX];
+        unsigned tmp_order[AVP_NUM_AMPS+AVP_GPU_OTHER_PLAYERS_MAX];
+        avp_sprite_order_hybrid(dist,order,tmp_dist,tmp_order,count);
+    }else avp_sprite_order_insertion(dist,order,count);
     for(i=0;i<count;i++){
         unsigned oi=order[i];AvpAmp t;
         if(oi>=AVP_NUM_AMPS){
@@ -1415,32 +2018,92 @@ static void draw_amp_layer(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,double
                 t.animframe=0;
         }else{
             t=level1amps[oi];
-            if(smooth_presentation&&state->have_prev_sim&&
-               state->amp_prev_generation[oi]==avp_amp_slot_generation(oi)){
+            const int ip=cull?render_interpolated[oi]:
+                (interpolate&&state->amp_prev_generation[oi]==avp_amp_slot_generation(oi));
+            if(cull){t.xpos=render_x[oi];t.ypos=render_y[oi];}
+            if(ip){
                 double a=state->render_alpha;
-                t.xpos=avp_presentation_interpolate_fixed(state->amp_prev_x[oi],t.xpos,a,2L<<16);
-                t.ypos=avp_presentation_interpolate_fixed(state->amp_prev_y[oi],t.ypos,a,2L<<16);
+                if(!cull){
+                    avp_r571_actor_xy(state->amp_prev_x[oi],state->amp_prev_y[oi],
+                        &t.xpos,&t.ypos,a,state->host_game_micro_optimization);
+                }
                 {u16 pa=state->amp_prev_angle[oi],ca=t.angle;
                  s16 da=(s16)(ca-pa);
                  if(da<=0x3000&&da>=-0x3000)t.angle=(u16)(pa+(s16)((double)da*a));}
             }
         }
-        draw_amp_sprite(state,fb,&t,px,py,fx,fy,rx,ry,focal,zbuf,occlusion,thermal_pixels,heat_style);
+        if(capture&&capture->heat){
+            const AvpActorHeatR606 h=avp_actor_heat_prepare_r606(&t,
+                hypot((double)t.xpos/65536.0-px,(double)t.ypos/65536.0-py),heat_style);
+            capture->heat(capture->opaque,h.temperature,h.transmission,h.cinematic);
+        }
+        if(capture)draw_amp_sprite_capture_r793(state,fb,&t,px,py,fx,fy,rx,ry,focal,zbuf,occlusion,thermal_pixels,heat_style,capture);
+        else draw_amp_sprite(state,fb,&t,px,py,fx,fy,rx,ry,focal,zbuf,occlusion,thermal_pixels,heat_style);
+        if(capture&&capture->failed)return;
     }
 }
 
-static void draw_indexed_native(AvpJaguarFramebuffer*fb,const u8*pix,size_t n,int iw,int ih,const u8 pal[208][3],unsigned colors,int x,int y)
+int avp_gpu_capture_actors_heat_r833(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth_presentation,AvpDirectActorColumnR793 emit,void *opaque,AvpDirectActorImageR797 image,
+    unsigned heat_style,AvpDirectActorHeatR833 heat){
+    if(!state||!scene||!emit||!avp_world_scene_complete(scene)||state->computer_active||
+       state->map_editor_world_only||scene->editor_world_only)return 0;
+    AvpJaguarFramebuffer dimensions={0};dimensions.width=scene->width;dimensions.height=scene->height;
+    AvpActorCaptureR793 capture={emit,opaque,0,image,heat};
+    draw_amp_layer(state,&dimensions,scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,
+        scene->right_x,scene->right_y,scene->focal,NULL,NULL,smooth_presentation,NULL,heat_style,&capture);
+    return !capture.failed;
+}
+int avp_gpu_capture_actors_r797(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth_presentation,AvpDirectActorColumnR793 emit,void *opaque,AvpDirectActorImageR797 image){
+    return avp_gpu_capture_actors_heat_r833(state,scene,smooth_presentation,emit,opaque,image,0,NULL);
+}
+int avp_gpu_capture_actor_columns_r793(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth_presentation,AvpDirectActorColumnR793 emit,void *opaque){
+    return avp_gpu_capture_actors_r797(state,scene,smooth_presentation,emit,opaque,NULL);
+}
+
+static void r558_draw_fp(AvpJaguarFramebuffer *fb,const u8 *pix,size_t n,int iw,int ih,const u16 *pal,unsigned colors,int x,int y,int four,int wide){
+    AvpNativeCrySurface *native=r557_for(fb);if(!native||!pix||!pal||iw<=0||ih<=0||iw>320||ih>240||colors>208u)return;
+    const size_t rb=four?((size_t)iw+1u)/2u:(size_t)iw;if(rb*(size_t)ih>n)return;
+    unsigned cw=wide?avp_host_wide_center_width(fb->height):fb->width;if(!cw||cw>fb->width)cw=fb->width;
+    unsigned xe[321],ye[241];const int64_t left=(fb->width-cw)/2u;
+    for(int i=0;i<=iw;i++)xe[i]=avp_fp_wide_clip_edge(left+avp_fp_wide_ceil_div((int64_t)(x+i)*cw,320),fb->width);
+    for(int j=0;j<=ih;j++)ye[j]=avp_fp_wide_clip_edge(avp_fp_wide_ceil_div((int64_t)(y+j)*fb->height,228),fb->height);
+    for(int j=0;j<ih;j++)for(int i=0;i<iw;i++){
+        unsigned pi=four?((pix[(size_t)j*rb+(unsigned)i/2u]>>((i&1)?0:4))&15u):pix[(size_t)j*rb+i];
+        if(!pi||pi>=colors)continue;
+        for(unsigned yy=ye[j];yy<ye[j+1];yy++)for(unsigned xx=xe[i];xx<xe[i+1];xx++)avp_r558_store_covered(native,(size_t)yy*fb->width+xx,pal[pi],k_cry_rgb);
+    }
+}
+typedef struct AvpDirectFpCaptureR794 {
+    AvpJaguarFramebuffer *target;AvpDirectFpObjectR794 emit;void *opaque;int failed;AvpDirectFpImageR822 image;
+} AvpDirectFpCaptureR794;
+static _Thread_local AvpDirectFpCaptureR794 *direct_fp_r794;
+static inline int direct_fp_object_r794(AvpJaguarFramebuffer *fb,const u8 *pix,size_t n,int iw,int ih,
+    const u8 pal[208][3],unsigned colors,int x,int y,int four){
+    AvpDirectFpCaptureR794 *c=direct_fp_r794;if(!c||c->target!=fb)return 0;
+    if(!c->failed&&!c->emit(c->opaque,pix,n,iw,ih,pal,colors,x,y,four))c->failed=1;
+    return 1;
+}
+static void draw_indexed_native(AvpJaguarFramebuffer*fb,const u8*pix,size_t n,int iw,int ih,const u8 pal[208][3],unsigned colors,int x,int y,const u16 *native_pal)
 {
+    if(direct_fp_object_r794(fb,pix,n,iw,ih,pal,colors,x,y,0))return;
+    if(r557_for(fb)&&native_pal){r558_draw_fp(fb,pix,n,iw,ih,native_pal,colors,x,y,0,0);return;}
     int dx,dy;if(!pix||!pal||iw<=0||ih<=0||(size_t)iw*(size_t)ih>n)return;
     for(dy=0;dy<ih;dy++)for(dx=0;dx<iw;dx++){
         u8 pi=pix[(size_t)dy*(size_t)iw+(size_t)dx];int nx=x+dx,ny=y+dy;
         if(!pi||pi>=colors||nx<0||ny<0||nx>=320||ny>=228)continue;
-        put(fb,nx,ny,rgb(pal[pi][0],pal[pi][1],pal[pi][2]));
+        AvpNativeCrySurface *native=r557_for(fb);
+        if(native && native_pal)avp_r558_store_covered(native,(size_t)ny*fb->width+(unsigned)nx,native_pal[pi],k_cry_rgb);
+        else put(fb,nx,ny,rgb(pal[pi][0],pal[pi][1],pal[pi][2]));
     }
 }
 
-static void draw_indexed4_native(AvpJaguarFramebuffer*fb,const u8*pix,size_t n,int iw,int ih,const u8 pal[208][3],unsigned colors,int x,int y)
+static void draw_indexed4_native(AvpJaguarFramebuffer*fb,const u8*pix,size_t n,int iw,int ih,const u8 pal[208][3],unsigned colors,int x,int y,const u16 *native_pal)
 {
+    if(direct_fp_object_r794(fb,pix,n,iw,ih,pal,colors,x,y,1))return;
+    if(r557_for(fb)&&native_pal){r558_draw_fp(fb,pix,n,iw,ih,native_pal,colors,x,y,1,0);return;}
     int dx,dy;size_t rowbytes;
     if(!pix||!pal||iw<=0||ih<=0)return;
     rowbytes=((size_t)iw+1u)/2u;
@@ -1453,19 +2116,31 @@ static void draw_indexed4_native(AvpJaguarFramebuffer*fb,const u8*pix,size_t n,i
         u8 pi=(u8)((dx&1)?(b&0x0fu):(b>>4));
         int nx=x+dx,ny=y+dy;
         if(!pi||pi>=colors||nx<0||ny<0||nx>=320||ny>=228)continue;
-        put(fb,nx,ny,rgb(pal[pi][0],pal[pi][1],pal[pi][2]));
+        AvpNativeCrySurface *native=r557_for(fb);
+        if(native && native_pal)avp_r558_store_covered(native,(size_t)ny*fb->width+(unsigned)nx,native_pal[pi],k_cry_rgb);
+        else put(fb,nx,ny,rgb(pal[pi][0],pal[pi][1],pal[pi][2]));
     }
 }
 
+static const AvpGpuRgbImage *host_fp_image(const AvpAvpGpuState *state,unsigned file);
+static int direct_fp_image_r822(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,unsigned file,int sw,int sh,int x,int y){
+    AvpDirectFpCaptureR794 *c=direct_fp_r794;
+    if(!c||c->target!=fb||!c->image)return 0;
+    const AvpGpuRgbImage *im=host_fp_image(state,file);
+    if(!avp_gpu_hires_fp_image_usable(im,sw,sh))return 0;
+    if(!c->failed&&!c->image(c->opaque,im,sw,sh,x,y))c->failed=1;
+    return 1;
+}
 static void draw_fp_use(AvpAvpGpuState*state,AvpJaguarFramebuffer*fb,const AvpFirstPersonOverlayState*st,int use_id)
 {
     AvpFpUseOverlayDesc d;int slot,x,y;
     if(!avp_gpu_fp_use_overlay_desc(use_id,&d))return;
     slot=d.file-133;
     if(slot<0||slot>=52||!state->fp_img[slot]||state->fp_pal_valid[slot]!=16u)return;
-    x=(int)(fb->width/2u)+d.x_offset+(int)(st->x>>16)+(st->swing_enabled?st->swing_x:0);
-    y=(int)(fb->height/2u)+d.y_offset+(int)(st->y>>16)+(st->swing_enabled?st->swing_y:0);
-    draw_indexed4_native(fb,state->fp_img[slot],state->fp_size[slot],d.width,d.height,state->fp_pal[slot],state->fp_pal_valid[slot],x,y);
+    x=(r557_for(fb)?160:(int)(fb->width/2u))+d.x_offset+(int)(st->x>>16)+(st->swing_enabled?st->swing_x:0);
+    y=(r557_for(fb)?114:(int)(fb->height/2u))+d.y_offset+(int)(st->y>>16)+(st->swing_enabled?st->swing_y:0);
+    if(direct_fp_image_r822(state,fb,d.file,d.width,d.height,x,y))return;
+    draw_indexed4_native(fb,state->fp_img[slot],state->fp_size[slot],d.width,d.height,state->fp_pal[slot],state->fp_pal_valid[slot],x,y,state->fp_pal_cry[slot]);
 }
 
 static void overlay_first_person(AvpAvpGpuState*state,AvpJaguarFramebuffer*fb,u64 vblank_counter,int smooth_presentation)
@@ -1496,13 +2171,14 @@ static void overlay_first_person(AvpAvpGpuState*state,AvpJaguarFramebuffer*fb,u6
 
     if(!st.overlay_visible||!avp_gpu_fp_overlay_desc(st.overlay_id,&inf))return;
     slot=inf.file-133;if(slot<0||slot>=52||!state->fp_img[slot]||state->fp_pal_valid[slot]!=208u)return;
-    x=(int)(fb->width/2u)+inf.x_offset+(int)(st.x>>16)+(st.swing_enabled?st.swing_x:0);
-    y=(int)(fb->height/2u)+inf.y_offset+(int)(st.y>>16)+(st.swing_enabled?st.swing_y:0);
-    draw_indexed_native(fb,state->fp_img[slot],state->fp_size[slot],inf.width,inf.height,state->fp_pal[slot],state->fp_pal_valid[slot],x,y);
+    x=(r557_for(fb)?160:(int)(fb->width/2u))+inf.x_offset+(int)(st.x>>16)+(st.swing_enabled?st.swing_x:0);
+    y=(r557_for(fb)?114:(int)(fb->height/2u))+inf.y_offset+(int)(st.y>>16)+(st.swing_enabled?st.swing_y:0);
+    if(direct_fp_image_r822(state,fb,inf.file,inf.width,inf.height,x,y))return;
+    draw_indexed_native(fb,state->fp_img[slot],state->fp_size[slot],inf.width,inf.height,state->fp_pal[slot],state->fp_pal_valid[slot],x,y,state->fp_pal_cry[slot]);
 }
 
 /* The world may use host resolution, but the original Jaguar first-person
- * OP sprites are authored for a 320x228 surface.  Composite only changed
+ * OP sprites are authored for a 320x228 surface.  Composite only covered
  * native pixels back onto the high-resolution world, preserving the world
  * underneath transparent sprite pixels.  Reuse the existing HUD tiles: the
  * HUD pass runs later and may overwrite the scratch area safely. */
@@ -1512,7 +2188,7 @@ static void overlay_first_person_scaled(AvpAvpGpuState *state,AvpJaguarFramebuff
     const size_t count=320u*228u;
     AvpJaguarFramebuffer native;
     u32 *before,*after;
-    if(fb->width==320u&&fb->height==228u){
+    if(r557_for(fb)||(fb->width==320u&&fb->height==228u)){
         overlay_first_person(state,fb,vblank_counter,smooth_presentation);
         return;
     }
@@ -1522,19 +2198,15 @@ static void overlay_first_person_scaled(AvpAvpGpuState *state,AvpJaguarFramebuff
     }
     before=state->hud_native_tiles;
     after=before+count;
-    for(unsigned y=0;y<228u;y++){
-        unsigned fy=(unsigned)(((unsigned long long)(2u*y+1u)*fb->height)/(2u*228u));
-        if(fy>=fb->height)fy=fb->height-1u;
-        for(unsigned x=0;x<320u;x++){
-            unsigned fx=(unsigned)(((unsigned long long)(2u*x+1u)*fb->width)/(2u*320u));
-            if(fx>=fb->width)fx=fb->width-1u;
-            before[(size_t)y*320u+x]=fb->pixels[(size_t)fy*fb->width+fx];
-        }
-    }
+    /* OP transparency is source index zero, not RGB equality with the
+     * world. Use a non-RGB sentinel to record every opaque write, even
+     * when its colour matches the sampled background. Both native sprite
+     * writers emit only 24-bit RGB and skip index zero. */
+    memset(before,0xff,count*sizeof(*before));
     memcpy(after,before,count*sizeof(u32));
     native.width=320u;native.height=228u;native.pixels=after;
     overlay_first_person(state,&native,vblank_counter,smooth_presentation);
-    /* Invert the same native sampling map and visit only changed OP texels.
+    /* Invert the same native sampling map and visit only covered OP texels.
      * Sparse first-person sprites no longer require a full high-res screen
      * comparison or a width/height division for each destination pixel. */
     if(state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
@@ -1580,6 +2252,10 @@ static int draw_fp_rgba_wide(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
         AVP_TEXFILTER_BILINEAR:AVP_TEXFILTER_NEAREST;
     const AvpFilterDerivatives dd={1.0/(sw*scale_x),0.0,0.0,1.0/(sh*scale_y)};
     const AvpFilterPlan plan=avp_filter_plan(img,NULL,dd,mode,0u);
+    if(state->host_game_micro_optimization && state->host_external_sprites){
+        const AvpFpReplacementKey key={img,fb->width,fb->height,cw,mode,sw,sh,nx,ny,x0,x1,y0,y1};
+        if(avp_fp_replacement_cached_draw(state->host_external_sprites->fp_replacement_cache,&key,fb->pixels,plan,k_cry_rgb))return 1;
+    }
     /* R388: the weapon's U projection is invariant across all output rows.
      * Retain the exact old expression per X; do not introduce incremental
      * floating-point UV drift. Oversized viewports use the original path. */
@@ -1614,6 +2290,7 @@ static void draw_fp_use_wide(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     if(slot<0||slot>=52||!state->fp_img[slot]||state->fp_pal_valid[slot]!=16u)return;
     x=160+d.x_offset+(int)(st->x>>16)+(st->swing_enabled?st->swing_x:0);
     y=114+d.y_offset+(int)(st->y>>16)+(st->swing_enabled?st->swing_y:0);
+    if(r557_for(fb)){r558_draw_fp(fb,state->fp_img[slot],state->fp_size[slot],d.width,d.height,state->fp_pal_cry[slot],16u,x,y,1,1);return;}
     if(draw_fp_rgba_wide(state,fb,host_fp_image(state,d.file),d.width,d.height,x,y))return;
 #if defined(__clang__) /* Retain R426 after fullscreen regression. */
     (state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
@@ -1652,20 +2329,42 @@ static void overlay_first_person_wide(AvpAvpGpuState *state,AvpJaguarFramebuffer
     if(slot<0||slot>=52||!state->fp_img[slot]||state->fp_pal_valid[slot]!=208u)return;
     x=160+inf.x_offset+(int)(st.x>>16)+(st.swing_enabled?st.swing_x:0);
     y=114+inf.y_offset+(int)(st.y>>16)+(st.swing_enabled?st.swing_y:0);
+    if(r557_for(fb)){r558_draw_fp(fb,state->fp_img[slot],state->fp_size[slot],inf.width,inf.height,state->fp_pal_cry[slot],208u,x,y,0,1);return;}
     if(draw_fp_rgba_wide(state,fb,host_fp_image(state,inf.file),inf.width,inf.height,x,y))return;
+    /* Thread-private, content-keyed storage: MP viewers can alternate without
+     * sharing decoded asset pointers or requiring state lifetime changes. */
+    if(state->host_game_micro_optimization &&
+       !(state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
+         (state->host_filter_mask&(1u<<AVP_FILTER_WEAPONS))) &&
+       (fb->height==1440u || fb->height==1080u)){
+        static _Thread_local AvpR531Cache rows;
+        if(avp_r531_cached_draw(&rows,fb->pixels,fb->width,fb->height,
+            state->fp_img[slot],state->fp_size[slot],inf.width,inf.height,
+            state->fp_pal[slot],state->fp_pal_valid[slot],x,y)){
+            /* One opt-in diagnostic per rendering thread, not per frame. */
+            static _Thread_local int audit_checked;
+            if(!audit_checked){audit_checked=1;if(getenv("AVP_FP_CACHE_AUDIT"))
+                fprintf(stderr,"R531 weapon row cache draw %ux%u file=%d\n",fb->width,fb->height,inf.file);}
+            return;
+        }
+    }
 #if defined(__clang__) /* Retain R426 after fullscreen regression. */
     (state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
      (state->host_filter_mask & (1u<<AVP_FILTER_WEAPONS))?
-     avp_gpu_fp_wide_blit_bilinear:avp_gpu_fp_wide_blit)(fb->pixels,fb->width,fb->height,
+     avp_gpu_fp_wide_blit_bilinear:
+     (state->host_game_micro_optimization && fb->height==1440u
+      ?avp_micro_fp_wide_blit_r529:avp_gpu_fp_wide_blit))(fb->pixels,fb->width,fb->height,
         state->fp_img[slot],state->fp_size[slot],inf.width,inf.height,
         state->fp_pal[slot],state->fp_pal_valid[slot],x,y,0);
 #else
     (state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
      (state->host_filter_mask & (1u<<AVP_FILTER_WEAPONS))?
      avp_gpu_fp_wide_blit_bilinear:
-     (state->host_game_micro_optimization && fb->height>=1080u
-      && !(inf.file>=179 && inf.file<=182)
-      ?avp_micro_fp_wide_blit:avp_gpu_fp_wide_blit))(fb->pixels,fb->width,fb->height,
+     (state->host_game_micro_optimization && fb->height==1440u
+      ?avp_micro_fp_wide_blit_r529:
+      (state->host_game_micro_optimization && fb->height>=1080u
+       && !(inf.file>=179 && inf.file<=182)
+       ?avp_micro_fp_wide_blit:avp_gpu_fp_wide_blit)))(fb->pixels,fb->width,fb->height,
         state->fp_img[slot],state->fp_size[slot],inf.width,inf.height,
         state->fp_pal[slot],state->fp_pal_valid[slot],x,y,0);
 #endif
@@ -1689,6 +2388,27 @@ static int fp_has_active_replacement(AvpAvpGpuState *state)
     if(st.use2_visible&&avp_gpu_fp_use_overlay_desc(st.use2_id,&use)&&
        avp_gpu_hires_fp_image_usable(host_fp_image(state,use.file),use.width,use.height))return 1;
     return 0;
+}
+
+int avp_gpu_fp_has_active_replacement_r822(AvpAvpGpuState *state){return fp_has_active_replacement(state);}
+int avp_gpu_capture_fp_objects_r822(AvpAvpGpuState *state,u64 vblank_counter,
+    int smooth_presentation,int direct_bilinear,AvpDirectFpObjectR794 emit,AvpDirectFpImageR822 image,void *opaque){
+    if(!state||!emit||direct_fp_r794||state->computer_active||state->map_editor_world_only||
+       (direct_bilinear<0||direct_bilinear>2)||
+       (!direct_bilinear&&state->host_filter_mode==AVP_TEXFILTER_BILINEAR && (state->host_filter_mask&(1u<<AVP_FILTER_WEAPONS)))||
+       (fp_has_active_replacement(state)&&(!image||direct_bilinear==2)))return 0;
+    AvpJaguarFramebuffer native={0};native.width=320;native.height=228;
+    AvpDirectFpCaptureR794 capture={&native,emit,opaque,0,image};direct_fp_r794=&capture;
+    overlay_first_person(state,&native,vblank_counter,smooth_presentation);
+    direct_fp_r794=NULL;return !capture.failed;
+}
+int avp_gpu_capture_fp_objects_r796(AvpAvpGpuState *state,u64 vblank_counter,
+    int smooth_presentation,int direct_bilinear,AvpDirectFpObjectR794 emit,void *opaque){
+    return avp_gpu_capture_fp_objects_r822(state,vblank_counter,smooth_presentation,direct_bilinear,emit,NULL,opaque);
+}
+int avp_gpu_capture_fp_objects_r794(AvpAvpGpuState *state,u64 vblank_counter,
+    int smooth_presentation,AvpDirectFpObjectR794 emit,void *opaque){
+    return avp_gpu_capture_fp_objects_r796(state,vblank_counter,smooth_presentation,0,emit,opaque);
 }
 
 void avp_gpu_hud_message_clear(AvpAvpGpuState *state)
@@ -2006,6 +2726,19 @@ void avp_gpu_computer_event(AvpAvpGpuState *state,unsigned event,s32 arg0,s32 ar
  * resolutions.  Composite each native row once and expand the result using
  * the exact inverse of the previous floor(x*320/width) sampling rule.
  * No terminal simulation, palette, artwork or overlay state is cached. */
+#include "../../pc_video/terminal_packet_r837.h"
+int avp_gpu_computer_packet_r837(const AvpAvpGpuState *state,uint32_t *packet,size_t words)
+{
+    if(!state||!state->computer_active||!packet||words!=AVP_TERM_WORDS_R837)return 0;
+    AvpTerminalLayerR837 layers[3]={{state->computer_bg_img,state->computer_bg_img_size,320u,240u,0,0},{0},{0}};
+    int ids[2]={state->computer_obj1,state->computer_obj2};
+    for(unsigned i=0;i<2;i++)if(ids[i]>=104&&ids[i]<=132){
+        unsigned j=(unsigned)(ids[i]-104);const ComputerArtPlacement *p=&computer_art[j];
+        layers[i+1]=(AvpTerminalLayerR837){state->computer_overlay_img[j],state->computer_overlay_size[j],p->width,p->height,160+p->x,120+p->y};
+    }
+    avp_terminal_packet_r837(packet,state->computer_pixels,state->computer_palette,state->computer_palette_valid,computer_bg(),layers);
+    return 1;
+}
 void avp_gpu_computer_present(const AvpAvpGpuState *state,AvpJaguarFramebuffer *fb)
 {
     uint32_t native[320];
@@ -2051,13 +2784,17 @@ void avp_gpu_computer_present(const AvpAvpGpuState *state,AvpJaguarFramebuffer *
 /* R328: static background PNGs cannot overwrite live HUD information.
  * The rectangles below are the same authored native HUD coordinates already
  * used by the original HUD compositor, plus the weapon icon table. */
-static int hud_dynamic_pixel(unsigned sp,int x,int sy)
+static int hud_dynamic_pixel_core(unsigned sp,int x,int sy,int include_message)
 {
     const int local_y=sy-14;
     if((sp==0u && ((x>=151&&x<231&&sy>=22&&sy<31)||
                    (x>=43&&x<59&&sy>=104&&sy<113))) ||
        (sp==1u&&x>=148&&x<228&&sy>=24&&sy<34) ||
        (sp==2u&&x>=111&&x<221&&sy>=24&&sy<36))return 1;
+    /* FILES 197 replaces three 32x32 Alien cocoon cells. Empty and
+     * transparent pixels must expose the scene, not a replacement PNG. */
+    if(sp==1u && x>=44 && x<76 &&
+       ((sy>=90&&sy<122)||(sy>=130&&sy<162)||(sy>=170&&sy<202)))return 1;
     if(x>=nrg_x&&x<nrg_x+nrg_barwidth &&
        sy>=nrg_y+14&&sy<nrg_y+14+nrg_height)return 1;
     if(sp==2u&&x>=AVP_PRED_SCOPE_X&&x<AVP_PRED_SCOPE_X+AVP_PRED_SCOPE_W&&
@@ -2078,8 +2815,20 @@ static int hud_dynamic_pixel(unsigned sp,int x,int sy)
     }
     /* All HUD message cells should remain native, including temporary
      * notices appearing over otherwise static artwork. */
-    if(sy>=14&&sy<50&&x>=20&&x<300)return 1;
+    if(include_message&&sy>=14&&sy<50&&x>=20&&x<300)return 1;
     return 0;
+}
+/* R850 deliberately does NOT reserve the entire top-panel message strip.
+ * Actual messages are captured AFTER the static HUD and remain live. */
+static int hud_dynamic_pixel(unsigned sp,int x,int sy){
+    return hud_dynamic_pixel_core(sp,x,sy,1);
+}
+static int hud_wide_dynamic_pixel_r850(unsigned sp,int x,int sy){
+    return hud_dynamic_pixel_core(sp,x,sy,0);
+}
+static int hud_selected_dynamic_pixel_r850(const AvpAvpGpuState *state,unsigned sp,int x,int y){
+    return state->host_replace_hud_static==2u?
+        hud_wide_dynamic_pixel_r850(sp,x,y):hud_dynamic_pixel(sp,x,y);
 }
 static const AvpGpuRgbImage *host_hud_static_image(const AvpAvpGpuState *state,
                                                    unsigned sp)
@@ -2089,6 +2838,120 @@ static const AvpGpuRgbImage *host_hud_static_image(const AvpAvpGpuState *state,
     const AvpGpuRgbImage *im=state->host_external_sprites->hud[sp];
     return hires_image_matches(im,320,200)?im:NULL;
 }
+/* R634: static PNG replacement HUD writes disjoint RGB/coverage rows.
+ * Dynamic mask construction stays on the caller; workers read it only. */
+typedef struct AvpStaticHudPassR634 {
+    AvpJaguarFramebuffer *fb;
+    const AvpGpuRgbImage *im;
+    const unsigned char *dynamic;
+    AvpFilterPlan plan;
+    unsigned mode;
+    u32 *mask;
+    unsigned mask_stride;
+} AvpStaticHudPassR634;
+static void avp_r634_static_hud_rows(void *arg,unsigned first,unsigned last)
+{
+    const AvpStaticHudPassR634 *p=(const AvpStaticHudPassR634 *)arg;
+    AvpJaguarFramebuffer *fb=p->fb;
+    const AvpGpuRgbImage *im=p->im;
+    const unsigned char *dynamic=p->dynamic;
+    const AvpFilterPlan plan=p->plan;
+    const unsigned mode=p->mode;
+    u32 *mask=p->mask;
+    const unsigned mask_stride=p->mask_stride;
+    for(unsigned y=first;y<last;y++){
+        const double native_y=((double)y+0.5)*228.0/fb->height;
+        if(native_y<14.0||native_y>=214.0)continue;
+        /* The point HUD compositor expands native texels using inverse
+         * floor mapping. Use the identical ownership, not the PNG's
+         * centre sample, at fractional viewport scales. */
+        const unsigned mask_y=mode==AVP_TEXFILTER_NEAREST?
+            (unsigned)((uint64_t)y*228u/fb->height):(unsigned)native_y;
+        if(mask_y<14u||mask_y>=214u)continue;
+        const double v=(native_y-14.0)/200.0;
+        for(unsigned x=0;x<fb->width;x++){
+            const double native_x=((double)x+0.5)*320.0/fb->width;
+            const unsigned mask_x=mode==AVP_TEXFILTER_NEAREST?
+                (unsigned)((uint64_t)x*320u/fb->width):(unsigned)native_x;
+            if(dynamic[(mask_y-14u)*320u+mask_x])continue;
+            const double u=native_x/320.0;
+            unsigned alpha=0;
+            u32 c=avp_filter_sample_prepared(im,NULL,u,v,plan,0,0,k_cry_rgb,&alpha);
+            if(!alpha)continue;
+            size_t at=(size_t)y*fb->width+x;
+            fb->pixels[at]=alpha==255u?c:
+                avp_gpu_hires_alpha_blend(fb->pixels[at],c,alpha);
+            if(mask)mask[(size_t)y*mask_stride+x]=1u;
+        }
+    }
+}
+#if defined(__linux__) && defined(__x86_64__)
+/* R635: straight RGBA HUDs can reuse the existing exact clamped sprite
+ * interpolation. Horizontal coordinates and native mask indices do not
+ * depend on the row. Opaque (no alpha), CRY and nearest retain R634. */
+typedef struct AvpStaticHudPreparedR635 {
+    const AvpStaticHudPassR634 *p;
+    const AvpSpriteAxisR567 *axes;
+    const unsigned *mask_x;
+    int sparse;
+} AvpStaticHudPreparedR635;
+static void avp_static_hud_prepared_rows_r635(void *arg,unsigned first,unsigned last)
+{
+    const AvpStaticHudPreparedR635 *job=arg;
+    const AvpStaticHudPassR634 *p=job->p;
+    AvpJaguarFramebuffer *fb=p->fb;
+    for(unsigned y=first;y<last;y++){
+        const double native_y=((double)y+0.5)*228.0/fb->height;
+        if(native_y<14.0||native_y>=214.0)continue;
+        const unsigned mask_y=(unsigned)native_y;
+        const unsigned char *dynamic=p->dynamic+(mask_y-14u)*320u;
+        const AvpSpriteAxisR567 axis_y=avp_sprite_axis_r567((native_y-14.0)/200.0,(unsigned)p->im->height);
+        const size_t row=(size_t)y*fb->width;
+        for(unsigned x=0;x<fb->width;x++){
+            if(dynamic[job->mask_x[x]])continue;
+            unsigned alpha=0;
+            const u32 c=job->sparse?avp_sprite_rgba_sample_r605(p->im,job->axes[x],axis_y,&alpha):
+                avp_sprite_rgba_sample_r567(p->im,job->axes[x],axis_y,&alpha);
+            if(!alpha)continue;
+            const size_t at=row+x;
+            fb->pixels[at]=alpha==255u?c:avp_hires_alpha_blend_r604(fb->pixels[at],c,alpha);
+            if(p->mask)p->mask[(size_t)y*p->mask_stride+x]=1u;
+        }
+    }
+}
+static int avp_static_hud_prepared_r635(const AvpStaticHudPassR634 *p,unsigned count)
+{
+    if(p->mode!=AVP_TEXFILTER_BILINEAR || p->fb->width>4096u ||
+       !avp_sprite_rgba_eligible_r567(p->im,p->plan))return 0;
+    AvpSpriteAxisR567 axes[4096];unsigned mx[4096];
+    for(unsigned x=0;x<p->fb->width;x++){
+        const double native_x=((double)x+0.5)*320.0/p->fb->width;
+        mx[x]=(unsigned)native_x;
+        axes[x]=avp_sprite_axis_r567(native_x/320.0,(unsigned)p->im->width);
+    }
+    AvpStaticHudPreparedR635 pass={p,axes,mx,avp_sprite_rgba_sparse_r605(p->im,p->fb->width,p->fb->height)};
+    avp_raster_spans(avp_static_hud_prepared_rows_r635,&pass,p->fb->height,count);
+    return 1;
+}
+#endif
+static void avp_r634_static_hud_composite(AvpStaticHudPassR634 *p,int micro)
+{
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+    const uint64_t count=(uint64_t)p->fb->width*p->fb->height;
+    if(micro && !r557_surface && p->fb->width>=1920u && p->fb->height>=1080u &&
+       count<=UINT_MAX && (!p->mask || p->mask_stride>=p->fb->width)){
+#if defined(__x86_64__)
+        if(avp_static_hud_prepared_r635(p,(unsigned)count))return;
+#endif
+        avp_raster_spans(avp_r634_static_hud_rows,p,p->fb->height,(unsigned)count);
+        return;
+    }
+#else
+    (void)micro;
+#endif
+    avp_r634_static_hud_rows(p,0,p->fb->height);
+}
+
 /* Composite ONLY static HUD art in screen space. The native dynamic HUD
  * renderer still supplies exact score, bars, tracker, fading icons and text.
  * Skip those regions even if a PNG contains opaque pixels there. */
@@ -2111,23 +2974,9 @@ static int draw_hud_static_png(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
         AVP_TEXFILTER_BILINEAR:AVP_TEXFILTER_NEAREST;
     const AvpFilterDerivatives dd={1.0/fb->width,0,0,1.0/fb->height};
     const AvpFilterPlan plan=avp_filter_plan(im,NULL,dd,mode,0u);
-    for(unsigned y=0;y<fb->height;y++){
-        const double native_y=((double)y+0.5)*228.0/fb->height;
-        if(native_y<14.0||native_y>=214.0)continue;
-        const double v=(native_y-14.0)/200.0;
-        for(unsigned x=0;x<fb->width;x++){
-            const double native_x=((double)x+0.5)*320.0/fb->width;
-            if(dynamic[((unsigned)native_y-14u)*320u+(unsigned)native_x])continue;
-            const double u=native_x/320.0;
-            unsigned alpha=0;
-            u32 c=avp_filter_sample_prepared(im,NULL,u,v,plan,0,0,k_cry_rgb,&alpha);
-            if(!alpha)continue;
-            size_t at=(size_t)y*fb->width+x;
-            fb->pixels[at]=alpha==255u?c:
-                avp_gpu_hires_alpha_blend(fb->pixels[at],c,alpha);
-            if(mask)mask[(size_t)y*mask_stride+x]=1u;
-        }
-    }
+    AvpStaticHudPassR634 pass={.fb=fb,.im=im,.dynamic=dynamic,.plan=plan,
+        .mode=mode,.mask=mask,.mask_stride=mask_stride};
+    avp_r634_static_hud_composite(&pass,state->host_game_micro_optimization);
     return 1;
 }
 
@@ -2153,6 +3002,18 @@ static u32 hud_rmw_pixel(const AvpAvpGpuState *state,u32 backdrop,u16 ink)
 static void hud_rmw_apply_native(const AvpAvpGpuState *state,
                                   AvpJaguarFramebuffer *fb,size_t offset,u16 ink)
 {
+    if(direct_hud_ink_r794(fb,offset,ink))return;
+    R558HudMap *m=r558_hud_map;
+    if(m && m->scratch==fb){
+        unsigned x=(unsigned)(offset%320u),y=(unsigned)(offset/320u);
+        if(y>=228u)return;
+        for(unsigned yy=m->ye[y];yy<m->ye[y+1];yy++)for(unsigned xx=m->xe[x];xx<m->xe[x+1];xx++){
+            size_t i=(size_t)yy*m->stride+xx;
+            if(avp_native_cry_valid(m->surface,i))avp_r557_blend(m->surface,i,ink,k_cry_rgb);
+            else m->surface->rgb[i]=hud_rmw_pixel(state,m->surface->rgb[i],ink);
+        }
+        fb->pixels[offset]=hud_rmw_pixel(state,fb->pixels[offset],ink);return;
+    }
     if(state && state->host_hud_replay_active &&
        fb->width==320u && fb->height==228u)
 #ifdef AVP_HUD_SPARSE_GCC
@@ -2161,24 +3022,63 @@ static void hud_rmw_apply_native(const AvpAvpGpuState *state,
         avp_gpu_hud_replay_record((AvpHudRmwOps*)state->host_hud_replay_active,
 #endif
                                   offset,ink);
-    fb->pixels[offset]=hud_rmw_pixel(state,fb->pixels[offset],ink);
+    AvpNativeCrySurface *native=r557_for(fb);
+    if(native && !state->hud_fixed_hue && avp_native_cry_valid(native,offset))
+        avp_r557_blend(native,offset,ink,k_cry_rgb);
+    else fb->pixels[offset]=hud_rmw_pixel(state,fb->pixels[offset],ink);
 }
 static u32 hud_rmw_host_callback(void *context,u32 backdrop,u16 ink)
 {
     return hud_rmw_pixel((const AvpAvpGpuState*)context,backdrop,ink);
 }
 
+/* R598: only a proven zero scenery cache opts into the extra per-pixel
+ * equality check. Actor, weapon and replacement HUD pixels may be nonzero;
+ * the exact host/native backdrop comparisons in the filter retain them. */
+static void hud_filter_replay_r598(AvpAvpGpuState *state,uint32_t *host,unsigned w,unsigned h,
+    const uint32_t *before,const uint32_t *after,const AvpHudRmwOps *ops,
+    uint32_t *mask,unsigned stride)
+{
+    avp_filter_hud_replay_r624(host,w,h,before,after,ops,hud_rmw_host_callback,state,
+        mask,stride,state->host_game_micro_optimization && state->host_static_world &&
+        state->host_static_world->valid && state->host_static_world->rgb_black,
+        state->host_game_micro_optimization);
+}
+
 /* The Jaguar map's teammate/player/cheat glyphs retain their authored HUD
  * pixel sizes. When drawing the map at output resolution, expand only these
  * tiny glyphs to their exact native-HUD spans; wall strokes are sampled at
  * host pixel centres separately below. */
+/* R826: one ordered full-coverage ink operation per map write. A
+ * saturated tape falls back rather than losing overlapping map glyphs. */
+static void map_tape_ink_r826(AvpTrackerTapeR824 *t,unsigned x,unsigned y){
+    if(x<t->x||y<t->y||x-t->x>=t->w||y-t->y>=t->h){t->overflow=1;return;}
+    u32 *v=t->words+(size_t)(y-t->y)*t->w+x-t->x;
+    unsigned shift=0;while(shift<30u&&((*v>>shift)&7u))shift+=3u;
+    if(shift==30u){t->overflow=1;return;}*v|=4u<<shift;
+}
+/* Compact automap packet: header, 512x512 bits, 64x64 hatch bytes,
+ * exact Q32.32 row starts, then native-resolution glyph operations. */
+enum { MAP_BITS_R834=16, MAP_HATCH_R834=8208, MAP_ROWS_R834=9232 };
+static void map_pack64_r834(u32 *p,int64_t v){uint64_t u=(uint64_t)v;p[0]=(u32)u;p[1]=(u32)(u>>32);}
+static void map_pack_bytes_r834(u32 *p,const u8 *src,size_t n){
+    for(size_t i=0;i<n;i+=4u)p[i/4u]=(u32)src[i]|((u32)src[i+1u]<<8u)|((u32)src[i+2u]<<16u)|((u32)src[i+3u]<<24u);
+}
+enum { MAP_GLYPH_MAX_R839=AVP_NUM_AMPS+AVP_GPU_MAP_TEAMMATES+1u };
+static void map_add_glyph_r839(AvpTrackerTapeR824 *t,uint32_t *commands,size_t *n,int x,int y,unsigned type){
+    if(x<-7||y<-7||x>=(int)t->words[2]||y>=(int)t->words[3])return;
+    if(*n>=MAP_GLYPH_MAX_R839){t->overflow=1;return;}
+    commands[(*n)++]=avp_map_glyph_pack_r839(x,y,type);
+}
 static void hud_map_ink(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
                         int x,int y,int x0,int y0,int x1,int y1,
-                        u32 *background_mask,unsigned background_stride)
+                        u32 *background_mask,unsigned background_stride,AvpTrackerTapeR824 *tape)
 {
     unsigned sp;
     size_t di;
-    if(x<x0||x>=x1||y<y0||y>=y1||x<0||y<0||!fb||!fb->pixels)return;
+    if(x<x0||x>=x1||y<y0||y>=y1||x<0||y<0||!fb||
+       (!fb->pixels&&!tape&&!(direct_hud_r794&&direct_hud_r794->target==fb&&fb->width==320u&&fb->height==228u)))return;
+    if(tape&&tape->map_words_r834){tape->overflow=1;return;}
     sp=(unsigned)player_type>>2;
     if(sp>2u)sp=0u;
     if(fb->width!=320u||fb->height!=228u){
@@ -2187,6 +3087,7 @@ static void hud_map_ink(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
         unsigned sy0=avp_gpu_hires_automap_edge((unsigned)y,fb->height,228u);
         unsigned sy1=avp_gpu_hires_automap_edge((unsigned)y+1u,fb->height,228u);
         for(unsigned yy=sy0;yy<sy1;yy++)for(unsigned xx=sx0;xx<sx1;xx++){
+            if(tape){map_tape_ink_r826(tape,xx,yy);continue;}
             di=(size_t)yy*fb->width+xx;
             fb->pixels[di]=hud_rmw_pixel(state,fb->pixels[di],state->hud_active_pal[sp][0xecu&31u]);
             if(background_mask)background_mask[(size_t)yy*background_stride+xx]=1u;
@@ -2204,7 +3105,7 @@ static void hud_map_ink(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
 static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
                             const u8 *maze,u16 mw,u16 mh,double px,double py,
                             double fx,double fy,double rx,double ry,
-                            u32 *background_mask,unsigned background_stride)
+                            u32 *background_mask,unsigned background_stride,AvpTrackerTapeR824 *tape)
 {
     /* HUD.S stores map_info in the 320x200 HUD bitmap's local coords.
      * MAZESCRN.S positions that Object Processor bitmap at Y=14.  The
@@ -2213,6 +3114,7 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     int mcx=mx0+mwpx/2,mcy=my0+mhpx/2;
     int sy,sx;
     u8 completed_hatch[64u*64u];
+    uint32_t glyph_commands[MAP_GLYPH_MAX_R839];size_t glyph_count=0;
     u32 viewpoint_x,viewpoint_y;
     s32 viewpoint_sin,viewpoint_cos;
     double zoom=1.0;
@@ -2223,8 +3125,12 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     else
         for(int z=0;z>state->map_zoom_steps;z--)zoom/=1.25;
     if(!map_on||!maze||mw==0||mh==0||!state||!fb)return;
-    if(state->host_fill_automap_hatch_gaps)
-        avp_gpu_automap_hatch_completion(state,maze,mw,mh,completed_hatch);
+    if(state->host_fill_automap_hatch_gaps){
+        if(tape&&tape->map_words_r834){
+            static _Thread_local AvpMapHatchCacheR839 hatch_cache;
+            avp_map_hatch_cached_r839(&hatch_cache,state,maze,mw,mh,completed_hatch);
+        }else avp_gpu_automap_hatch_completion(state,maze,mw,mh,completed_hatch);
+    }
     viewpoint_x=state->map_smooth_camera?(u32)(px*65536.0):x_pos;
     viewpoint_y=state->map_smooth_camera?(u32)(py*65536.0):y_pos;
     /* sin_d0/cos_d0 are signed 1.15 fixed point (peak 32767).
@@ -2246,6 +3152,12 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
         u16 ink;
         if(sp>2u)sp=0u;
         ink=state->hud_active_pal[sp][0xecu&31u];
+        if(tape&&tape->map_words_r834){
+            tape->words[0]=(u32)mx0;tape->words[1]=(u32)my0;
+            tape->words[2]=(u32)mwpx;tape->words[3]=(u32)mhpx;
+            map_pack_bytes_r834(tape->words+MAP_BITS_R834,state->automap_bits,sizeof state->automap_bits);
+            if(state->host_fill_automap_hatch_gaps)map_pack_bytes_r834(tape->words+MAP_HATCH_R834,completed_hatch,sizeof completed_hatch);
+        }
         for(unsigned hy=my_begin;hy<my_end;hy++){
             const double ny=((double)hy+0.5)*228.0/(double)fb->height-0.5;
             const double sample_y=(ny-(double)mcy)/zoom+(double)(mhpx/2);
@@ -2254,6 +3166,12 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
             avp_gpu_hires_automap_row_begin(&row,viewpoint_x,viewpoint_y,
                 viewpoint_sin,viewpoint_cos,(unsigned)mwpx,(unsigned)mhpx,
                 sample_x,sample_y,xstep);
+            if(tape&&tape->map_words_r834){
+                u32 *out=tape->words+MAP_ROWS_R834+4u*(hy-my_begin);
+                map_pack64_r834(out,row.x);map_pack64_r834(out+2,row.y);
+                map_pack64_r834(tape->words+4,row.step_x);map_pack64_r834(tape->words+6,row.step_y);
+                continue;
+            }
             for(unsigned hx=mx_begin;hx<mx_end;hx++){
                 int ix,iy,lit=0;
                 avp_gpu_hires_automap_row_next(&row,&ix,&iy);
@@ -2267,6 +3185,7 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
                     }
                 }
                 if(lit){
+                    if(tape){map_tape_ink_r826(tape,hx,hy);continue;}
                     size_t di=(size_t)hy*fb->width+hx;
                     fb->pixels[di]=hud_rmw_pixel(state,fb->pixels[di],ink);
                     if(background_mask)background_mask[(size_t)hy*background_stride+hx]=1u;
@@ -2297,7 +3216,7 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
              * HUD Object Processor layer zero is transparent: never paint
              * solid black over the 3D world for an absent map bit. */
             if(lit)hud_map_ink(state,fb,sx,sy,mx0,my0,mx0+mwpx,my0+mhpx,
-                               background_mask,background_stride);
+                               background_mask,background_stride,tape);
         }
     }
     /* Project teammate positions through the INVERSE of the unchanged
@@ -2316,9 +3235,10 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
             double dy=((double)(s32)dots[i].y-(double)(s32)viewpoint_y)*8.0;
             int xx=mcx+(int)lrint(((sn*dx+cs*dy)/denom)*zoom);
             int yy=mcy+(int)lrint(((-cs*dx+sn*dy)/denom)*zoom);
+            if(tape&&tape->map_words_r834){map_add_glyph_r839(tape,glyph_commands,&glyph_count,xx-1-mx0,yy-1-my0,AVP_MAP_GLYPH_DOT_R839);continue;}
             for(int cy=0;cy<2;cy++)for(int cx=0;cx<2;cx++)
                 hud_map_ink(state,fb,xx-1+cx,yy-1+cy,
-                            mx0,my0,mx0+mwpx,my0+mhpx,background_mask,background_stride);
+                            mx0,my0,mx0+mwpx,my0+mhpx,background_mask,background_stride,tape);
         }
     }
     /* R227 cheat: the POSITION rotates with the Jaguar map, but the glyph
@@ -2342,10 +3262,8 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
             if(!letter)continue;
             if(state->map_smooth_camera && state->have_prev_sim &&
                state->amp_prev_generation[ai]==avp_amp_slot_generation(ai)){
-                ex=avp_presentation_interpolate_fixed(state->amp_prev_x[ai],ex,
-                    state->render_alpha,2L<<16);
-                ey=avp_presentation_interpolate_fixed(state->amp_prev_y[ai],ey,
-                    state->render_alpha,2L<<16);
+                avp_r571_actor_xy(state->amp_prev_x[ai],state->amp_prev_y[ai],
+                    &ex,&ey,state->render_alpha,state->host_game_micro_optimization);
             }
             switch(letter){case 'A':gi=0;break;case 'Q':gi=1;break;
                 case 'F':gi=2;break;case 'E':gi=3;break;
@@ -2354,16 +3272,23 @@ static void overlay_automap(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
                 viewpoint_sin,viewpoint_cos,zoom,ex,ey,mcx,mcy,&gx,&gy))continue;
             /* Center-coordinate clipping also bounds the glyph draw work. */
             if(gx<mx0-2||gx>=mx0+mwpx+2||gy<my0-3||gy>=my0+mhpx+3)continue;
+            if(tape&&tape->map_words_r834){map_add_glyph_r839(tape,glyph_commands,&glyph_count,gx-2-mx0,gy-3-my0,(unsigned)gi);continue;}
             for(int row=0;row<7;row++)for(int col=0;col<5;col++)
                 if(rows[gi][row] & (1u<<(4-col)))
                     hud_map_ink(state,fb,gx+col-2,gy+row-3,
-                                mx0,my0,mx0+mwpx,my0+mhpx,background_mask,background_stride);
+                                mx0,my0,mx0+mwpx,my0+mhpx,background_mask,background_stride,tape);
         }
     }
     /* MAZE5.GAS ends with a distinct 2x2 player blit at the centre. */
+    if(tape&&tape->map_words_r834){
+        map_add_glyph_r839(tape,glyph_commands,&glyph_count,mcx-1-mx0,mcy-1-my0,AVP_MAP_GLYPH_DOT_R839);
+        const size_t n=avp_map_glyph_build_r839(tape->words,tape->capacity,MAP_ROWS_R834+4u*(size_t)tape->h,(unsigned)mwpx,(unsigned)mhpx,glyph_commands,glyph_count);
+        if(!n)tape->overflow=1;else tape->map_words_r834=n;
+        return;
+    }
     for(int yy=0;yy<2;yy++)for(int xx=0;xx<2;xx++)
         hud_map_ink(state,fb,mcx-1+xx,mcy-1+yy,
-                    mx0,my0,mx0+mwpx,my0+mhpx,background_mask,background_stride);
+                    mx0,my0,mx0+mwpx,my0+mhpx,background_mask,background_stride,tape);
 }
 
 /* Jaguar MAZESCRN.S places the 320x200 HUD object at screen Y=14.
@@ -2402,17 +3327,44 @@ static void tracker_blit_indexed(AvpTrackerCanvas *canvas,
  * OP's 14-pixel vertical offset belongs solely in tracker_composite().
  * Applying it here as well (R106) displaced both brushes and clipped the
  * meter panel, leaving the distance glyphs on top of the wrong artwork. */
+/* Retail GPU trace, HUD-local coordinates: FILES 192/193/196 are
+ * unconditional byte copies (B_CMD $01800601). FILES 194 is the selective
+ * late foreground restore (B_CMD $09800609, source zero inhibited). */
+static void tracker_copy_indexed(AvpTrackerCanvas *canvas,
+                                 const u8 *src,size_t src_size,int sw,int sh,int dx,int dy)
+{
+    if(!canvas||!src||sw<=0||sh<=0||src_size<(size_t)sw*(size_t)sh)return;
+    for(int y=0;y<sh;y++)for(int x=0;x<sw;x++)
+        tracker_put(canvas,dx+x,dy+y,src[(size_t)y*(size_t)sw+(size_t)x]);
+}
 static void tracker_restore_upper(const AvpAvpGpuState *state,AvpTrackerCanvas *canvas)
 {
-    tracker_blit_indexed(canvas,state->tracker_base1,state->tracker_base1_size,
+    tracker_copy_indexed(canvas,state->tracker_base1,state->tracker_base1_size,
                          96,64,16,111);
 }
 static void tracker_restore_lower(const AvpAvpGpuState *state,AvpTrackerCanvas *canvas)
 {
-    tracker_blit_indexed(canvas,state->tracker_base2,state->tracker_base2_size,
+    tracker_copy_indexed(canvas,state->tracker_base2,state->tracker_base2_size,
                          96,25,16,175);
-    tracker_blit_indexed(canvas,state->tracker_basex,state->tracker_basex_size,
+    tracker_copy_indexed(canvas,state->tracker_basex,state->tracker_basex_size,
                          16,2,112,198);
+    tracker_blit_indexed(canvas,state->tracker_kill,state->tracker_kill_size,
+                         80,10,24,165);
+}
+
+/* Enhanced contacts occur at the original contact layer, after upper
+ * art/sweep but before the three late blits. The upper brush is NOT an
+ * occluder. Match the byte ownership of those late blits, not their RGB. */
+static int tracker_foreground_blocks(const AvpAvpGpuState *state,int x,int y)
+{
+    if(!state)return 0;
+    if(x>=16&&x<112&&y>=175&&y<200)
+        return state->tracker_base2 && state->tracker_base2_size>=96u*25u;
+    if(x>=112&&x<128&&y>=198&&y<200)
+        return state->tracker_basex && state->tracker_basex_size>=16u*2u;
+    return x>=24&&x<104&&y>=165&&y<175&&
+        state->tracker_kill && state->tracker_kill_size>=80u*10u &&
+        state->tracker_kill[(size_t)(y-165)*80u+(unsigned)(x-24)]!=0;
 }
 
 static int tracker_bit(const u8 *src,size_t src_size,int stride_bytes,int x,int y)
@@ -2527,18 +3479,69 @@ static void tracker_draw_whole(const AvpAvpGpuState *state,AvpTrackerCanvas *can
     }
 }
 
-static void tracker_line_indexed(AvpTrackerCanvas *canvas,
-                                 int x0,int y0,int x1,int y1,u8 pixel)
+/* MAZE4 uses a 16.16 Blitter line: rounded half-pixel origin, Q15
+ * rotation, positive major-axis increment, signed truncated minor slope,
+ * ceil(major extent)+1 samples. Reconstructed from 493 retail commands. */
+static const int tracker_compass_lines[][4]={
+        {0,-14,0,-29},{-3,-31,3,-31},{-1,-32,1,-32},{-2,-33,2,-33},{-1,-35,1,-35},{0,-34,0,-37},
+        {-14,0,-33,0},{-34,-3,-35,0},{-35,0,-34,3},{-37,0,-36,-3},{-36,-4,-35,-5},{-37,0,-36,3},{-36,4,-35,5},
+        {14,0,33,0},{34,-3,35,0},{35,0,34,3},{37,0,36,-3},{36,-4,35,-5},{37,0,36,3},{36,4,35,5},
+        {0,14,0,33},{-3,34,0,35},{0,35,3,34},
+        {10,-10,27,-27},{-10,-10,-27,-27},{10,10,27,27},{-10,10,-27,27},
+        {-1,0,1,0},{0,-1,0,1}
+    };
+typedef struct TrackerCompassLine {
+    s32 x,y,dx,dy; unsigned count;
+} TrackerCompassLine;
+
+static TrackerCompassLine tracker_compass_line(unsigned i,s32 sn,s32 cs)
 {
-    int dx=abs(x1-x0),sx=x0<x1?1:-1,dy=-abs(y1-y0),sy=y0<y1?1:-1,e=dx+dy;
-    for(;;){
-        if(x0>=16&&x0<112&&y0>=111&&y0<200)
-            tracker_put(canvas,x0,y0,pixel);
-        if(x0==x1&&y0==y1)break;
-        {int e2=2*e;if(e2>=dy){e+=dy;x0+=sx;}if(e2<=dx){e+=dx;y0+=sy;}}
+    const int *v=tracker_compass_lines[i];
+    /* Original table is horizontally mirrored relative to the old PC table.
+     * Preserve the retail segment order and major-axis tie direction. */
+    s32 x0=(64*65536+32768)+2*(-v[0]*cs-v[1]*sn);
+    s32 y0=(154*65536+32768)+2*(v[1]*cs-v[0]*sn);
+    s32 x1=(64*65536+32768)+2*(-v[2]*cs-v[3]*sn);
+    s32 y1=(154*65536+32768)+2*(v[3]*cs-v[2]*sn);
+    s32 dx=x1-x0,dy=y1-y0;
+    int vertical=abs(dy)>=abs(dx);
+    if((vertical?dy:dx)<0){x0=x1;y0=y1;dx=-dx;dy=-dy;}
+    s32 major=vertical?dy:dx;
+    TrackerCompassLine line={x0,y0,0,0,1};
+    if(major){
+        line.dx=(s32)((int64_t)dx*65536/major);
+        line.dy=(s32)((int64_t)dy*65536/major);
+        line.count=(unsigned)((major+65535)/65536)+1u;
+    }
+    return line;
+}
+static void tracker_draw_compass_q15(AvpTrackerCanvas *canvas,s32 sn,s32 cs)
+{
+    for(unsigned i=0;i<sizeof tracker_compass_lines/sizeof tracker_compass_lines[0];i++){
+        TrackerCompassLine l=tracker_compass_line(i,sn,cs);
+        for(unsigned j=0;j<l.count;j++,l.x+=l.dx,l.y+=l.dy){
+            int x=l.x/65536,y=l.y/65536;
+            if(x>=16&&x<112&&y>=111&&y<200)tracker_put(canvas,x,y,0xeau);
+        }
     }
 }
-
+static void tracker_heading_q15(const AvpAvpGpuState *state,double fx,double fy,s32 *out_sn,s32 *out_cs)
+{
+    s32 sn,cs;
+    if(state&&(state->map_smooth_camera||state->host_continuous_heading)){
+        /* PC-only interpolation stays continuous up to Q15 precision. */
+        sn=(s32)lrint(-fy*32767.0);cs=(s32)lrint(fx*32767.0);
+    }else{
+        /* The camera basis is derived from the negative guest angle. Use the
+         * original game lookup rather than floating-point rotation. */
+        u16 heading=(u16)(s32)lrint(-atan2(fy,fx)*(65536.0/(2.0*M_PI)));
+        sn=sin_d0(heading);cs=cos_d0(heading);
+    }
+    *out_sn=sn;*out_cs=cs;
+}
+static void tracker_draw_compass(const AvpAvpGpuState *state,AvpTrackerCanvas *canvas,double fx,double fy){
+    s32 sn,cs;tracker_heading_q15(state,fx,fy,&sn,&cs);tracker_draw_compass_q15(canvas,sn,cs);
+}
 static void tracker_draw_ring(AvpAvpGpuState *state,AvpTrackerCanvas *canvas)
 {
     const unsigned frame=avp_hud_tracker_frame()&7u;
@@ -2560,21 +3563,36 @@ static void tracker_draw_ring(AvpAvpGpuState *state,AvpTrackerCanvas *canvas)
 
 u32 avp_gpu_tracker_nearest_contact(u32 xpos,u32 ypos,u32 angle)
 {
-    const double px=(double)(s32)xpos/65536.0,py=(double)(s32)ypos/65536.0;
-    const double radians=-(double)((u16)(angle>>16))*(2.0*M_PI/65536.0);
-    const double fx=cos(radians),fy=sin(radians),rx=-fy,ry=fx;
-    double nearest=15.0;
+    const u16 heading=(u16)(angle>>16);
+    const s32 cs=cos_d0(heading),sn=sin_d0(heading);
+    u32 nearest=AVP_TRACKER_MAX_Q16;
     for(unsigned i=0;i<AVP_NUM_AMPS;i++){
         const AvpAmp *a=&level1amps[i];
-        double dx,dy,lat,forward,d;
+        AvpTrackerContactQ8 contact;
         if(!(a->mode||a->host_static)||!(a->flags&(1u<<AMP_MOTION)))continue;
-        dx=(double)a->xpos/65536.0-px;
-        dy=(double)a->ypos/65536.0-py;
-        lat=dx*rx+dy*ry;forward=dx*fx+dy*fy;
-        d=avp_gpu_tracker_contact_metres(lat,forward);
-        if(d<nearest)nearest=d;
+        if(avp_tracker_project_world((u32)a->xpos,(u32)a->ypos,xpos,ypos,cs,sn,&contact)&&
+           contact.distance<nearest)nearest=contact.distance;
     }
-    return (u32)lrint(nearest*65536.0);
+    return nearest;
+}
+
+/* Native camera coordinates are the unsigned 16.16 renderer inputs. Smooth
+ * Presentation/Enhanced Analog Controls and PC-only peers retain their
+ * previous continuous projection. Native actors use the original MAZE1 GMP
+ * calculation followed by the original MAZE4 contact operation. */
+static int tracker_native_camera(const AvpAvpGpuState *state)
+{
+    return !state||(!state->map_smooth_camera&&!state->host_continuous_heading);
+}
+static u16 tracker_camera_heading(double fx,double fy)
+{
+    return (u16)(s32)lrint(-atan2(fy,fx)*(65536.0/(2.0*M_PI)));
+}
+static u32 tracker_camera_position(double p)
+{
+    /* Native renderer receives an exact 16.16 position; diagnostic views
+       may pass signed positions, which retain the same guest bit pattern. */
+    return (u32)llrint(p*65536.0);
 }
 
 /* Multiplayer extension: living same-level participants are supplied in
@@ -2596,47 +3614,34 @@ u32 avp_gpu_tracker_nearest_contact_for_view(const AvpAvpGpuState *state,
     return (u32)lrint(nearest*65536.0);
 }
 
-static void overlay_motion_tracker(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,double px,double py,
-                                   double fx,double fy,double rx,double ry)
+static int overlay_motion_tracker_r848(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,double px,double py,
+                                   double fx,double fy,double rx,double ry,u32 *packet)
 {
-    static const int mt_lines[][4]={
-        {0,-14,0,-29},{-3,-31,3,-31},{-1,-32,1,-32},{-2,-33,2,-33},{-1,-35,1,-35},{0,-34,0,-37},
-        {-14,0,-33,0},{-34,-3,-35,0},{-35,0,-34,3},{-37,0,-36,-3},{-36,-4,-35,-5},{-37,0,-36,3},{-36,4,-35,5},
-        {14,0,33,0},{34,-3,35,0},{35,0,34,3},{37,0,36,-3},{36,-4,35,-5},{37,0,36,3},{36,4,35,5},
-        {0,14,0,33},{-3,34,0,35},{0,35,3,34},
-        {10,-10,27,-27},{-10,-10,-27,-27},{10,10,27,27},{-10,10,-27,27},
-        {-1,0,1,0},{0,-1,0,1}
-    };
     const double max_m=15.0;
     /* MAZE4.GAS assembles MT_RESCALE with integer division: (35*256)/15.
      * The preceding double expression rounded 35.5/15 and shifted blips. */
     const double rescale=(double)(((79-8)/2)*256/15)/256.0;
     const int xc=64,yc=154;
+    const int native_camera=tracker_native_camera(state);
+    const u16 heading=tracker_camera_heading(fx,fy);
+    const s32 cs=cos_d0(heading),sn=sin_d0(heading);
+    const u32 camera_x=tracker_camera_position(px),camera_y=tracker_camera_position(py);
     double nearest=max_m;
-    AvpTrackerCanvas canvas={{0}};
+    AvpTrackerCanvas canvas={{0}},upper={{0}};
+    const int hires=state&&state->host_hires_motion_tracker&&state->host_hud_full_resolution&&fb->width>320u&&fb->height>228u;
+    u32 *owned=NULL;
+    if(hires&&!packet){owned=calloc(avp_tracker_words_r848(fb->width,fb->height),sizeof(u32));packet=owned;}
+    const int geometry=hires&&packet;
     unsigned i;
-    if(player_type!=PT_HUMAN||!show_mt)return;
+    if(player_type!=PT_HUMAN||!show_mt){free(owned);return 0;}
 
-    /* Restore the original upper scanner brush to the HUD-local picture
-       before the compass/rings/contacts.  The screen Y offset is not applied
-       until the complete tracker is composited. */
-    tracker_restore_upper(state,&canvas);
-
-    /* The compass is a world-fixed overlay seen from the turning player;
-       its lines must rotate against camera heading, rather than WITH it.
-       Creature dots already use the camera-relative right/forward basis and
-       must not be horizontally mirrored a second time. */
-    {double ca=-atan2(fy,fx),cs=cos(ca),sn=sin(ca);
-    for(i=0;i<sizeof(mt_lines)/sizeof(mt_lines[0]);i++){
-        double x0=mt_lines[i][0],y0=mt_lines[i][1],x1=mt_lines[i][2],y1=mt_lines[i][3];
-        int ax=xc+(int)lrint(x0*cs-y0*sn),ay=yc+(int)lrint(y0*cs+x0*sn);
-        int bx=xc+(int)lrint(x1*cs-y1*sn),by=yc+(int)lrint(y1*cs+x1*sn);
-        tracker_line_indexed(&canvas,ax,ay,bx,by,0xeau);
-    }}
+    /* FILES 192 is copied BEFORE the compass/sweep/contacts. */
+    if(geometry)tracker_restore_upper(state,&upper);
+    else{tracker_restore_upper(state,&canvas);tracker_draw_compass(state,&canvas,fx,fy);}
 
     /* MAZE4.GAS draws the allscope ring *before* creature dots, so the
        latter stay visible when the two brushes overlap. */
-    tracker_draw_ring(state,&canvas);
+    tracker_draw_ring(state,&canvas); /* R849: retain the original sweep texture. */
 
     /* All native AMPs first, then the multiplayer host's filtered roster.
      * The latter contains only living same-level participants (co-op AND
@@ -2644,9 +3649,18 @@ static void overlay_motion_tracker(AvpAvpGpuState *state,AvpJaguarFramebuffer *f
      * actors. Both use the original BLIPS brush and the same 15-m range. */
     for(i=0;i<AVP_NUM_AMPS+(state?state->map_teammate_count:0u);i++){
         double dx,dy,lat,fwd,mx,my,len;
+        int sx,sy;
+        unsigned phase;
         if(i<AVP_NUM_AMPS){
             const AvpAmp *a=&level1amps[i];
             if(!(a->mode||a->host_static)||!(a->flags&(1u<<AMP_MOTION)))continue;
+            if(native_camera){
+                AvpTrackerContactQ8 contact;
+                if(!avp_tracker_project_world((u32)a->xpos,(u32)a->ypos,camera_x,camera_y,cs,sn,&contact))continue;
+                len=(double)contact.distance/65536.0;
+                sx=contact.x+4;sy=contact.y+3;phase=contact.phase;
+                goto draw_contact;
+            }
             dx=(double)a->xpos/65536.0-px;dy=(double)a->ypos/65536.0-py;
         }else{
             const AvpGpuMapTeammate *a=&state->map_teammates[i-AVP_NUM_AMPS];
@@ -2657,18 +3671,12 @@ static void overlay_motion_tracker(AvpAvpGpuState *state,AvpJaguarFramebuffer *f
         mx=lat*3.0; my=fwd*3.0;
         len=avp_gpu_tracker_contact_metres(lat,fwd);
         if(len>=max_m)continue;
+        sx=xc+(int)lrint(mx*rescale);sy=yc-(int)lrint(my*rescale);
+        phase=avp_gpu_tracker_blip_index((s16)(s32)lrint(lat*256.0),
+                                         (s16)(s32)lrint(fwd*256.0));
+      draw_contact:
         if(len<nearest)nearest=len;
-        {int sx=xc+(int)lrint(mx*rescale),sy=yc-(int)lrint(my*rescale);
-         /* BLIPS is one 64x7 1bpp brush containing eight authored 8x7 cells.
-            The retail selector is deliberately position-derived; use the same
-            stable position bits rather than tying dot animation to host FPS. */
-         /* MAZE1.GAS packs the sprite's CAMERA-space x/z into gmp_xpos.
-          * MAZE4.GAS then selects the BLIPS cell from abs(x)|abs(z).
-          * Absolute world coordinates made a stationary contact change its
-          * apparent animation depending on where the level was placed. */
-         s16 view_x=(s16)(s32)lrint(lat*256.0);
-         s16 view_z=(s16)(s32)lrint(fwd*256.0);
-         unsigned phase=avp_gpu_tracker_blip_index(view_x,view_z);
+        {
          if(!(state&&state->host_hires_tracker_blips_active)){
          if(state&&state->tracker_blips&&state->tracker_blips_size>=56u){
              for(int yy=0;yy<7;yy++)for(int xx=0;xx<8;xx++)
@@ -2687,8 +3695,7 @@ static void overlay_motion_tracker(AvpAvpGpuState *state,AvpJaguarFramebuffer *f
     /* The nearest-contact handoff for tracker SFX happens at the original
        HUD_EV_TRACKER/TC simulation event, not in this presentation function. */
 
-    /* Restore the lower brush at local Y=175, directly adjoining the upper
-       Y=111..174 brush, then print the numbers over its readout window. */
+    /* Retail late blits: FILES 193, 196, then selective FILES 194. */
     tracker_restore_lower(state,&canvas);
 
     /* MAZE4 prints the nearest contact in two 8x9 main digits at local (48,184)
@@ -2703,7 +3710,40 @@ static void overlay_motion_tracker(AvpAvpGpuState *state,AvpJaguarFramebuffer *f
         tracker_draw_hundredths(state,&canvas,hundredths,70,188);
     }
     /* One RMW pass, just as with the original Jaguar HUD bitmap/OP layer. */
-    tracker_composite(state,fb,&canvas);
+    if(geometry){
+        const unsigned w=fb->width,h=fb->height;
+        u8 blocked[TRACKER_TILE_W*TRACKER_TILE_H];
+        avp_tracker_packet_init_r848(packet,w,h,state->hud_active_pal[0][0xeau&31u],0u);
+        for(unsigned y=0;y<TRACKER_TILE_H;y++)for(unsigned x=0;x<TRACKER_TILE_W;x++){
+            unsigned j=y*TRACKER_TILE_W+x;
+            blocked[j]=(u8)(canvas.pixel[j]!=0||tracker_foreground_blocks(state,x+16,y+111));
+            u8 pi=blocked[j]?canvas.pixel[j]:upper.pixel[j];
+            packet[AVP_TRACKER_R848_HEADER+j]=pi?state->hud_active_pal[0][pi&31u]:0u;
+        }
+        s32 cs,sn;tracker_heading_q15(state,fx,fy,&sn,&cs);
+        for(unsigned j=0;j<sizeof tracker_compass_lines/sizeof tracker_compass_lines[0];j++){
+            const int *v=tracker_compass_lines[j];
+            double x0=64.5+2.0*(-v[0]*cs-v[1]*sn)/65536.0,y0=168.5+2.0*(v[1]*cs-v[0]*sn)/65536.0;
+            double x1=64.5+2.0*(-v[2]*cs-v[3]*sn)/65536.0,y1=168.5+2.0*(v[3]*cs-v[2]*sn)/65536.0;
+            avp_tracker_line_r848(packet,w,h,blocked,x0,y0,x1,y1,1);
+        }
+        if(fb->pixels){
+            const int linear=state->host_filter_mode==AVP_TEXFILTER_BILINEAR && (state->host_filter_mask&(1u<<AVP_FILTER_HUD));
+            unsigned x0=avp_tracker_edge_r848(15,w,320),y0=avp_tracker_edge_r848(124,h,228);
+            unsigned x1=avp_tracker_edge_r848(129,w,320),y1=avp_tracker_edge_r848(215,h,228);
+            for(unsigned y=y0;y<y1;y++)for(unsigned x=x0;x<x1;x++){
+                size_t at=(size_t)y*w+x;
+                fb->pixels[at]=avp_tracker_composite_r849(packet,x,y,w,h,linear,fb->pixels[at],hud_rmw_host_callback,state);
+            }
+        }
+    }else if(hires){ /* Allocation failure: do not write native coordinates into a host viewport. */
+        return 0;
+    }else tracker_composite(state,fb,&canvas);
+    free(owned);return 1;
+}
+static void overlay_motion_tracker(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,double px,double py,
+                                   double fx,double fy,double rx,double ry){
+    (void)overlay_motion_tracker_r848(state,fb,px,py,fx,fy,rx,ry,NULL);
 }
 
 /* All HUD positions in HUD.S/MAZE4.GAS are authored for 320x228.  Draw
@@ -2761,7 +3801,7 @@ static void overlay_hud_native(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
                 size_t i=(size_t)(y-14)*320u+(size_t)x;
                 u8 pi=base[i];
                 if(!pi||excluded[i])continue;
-                if(state->host_replace_hud_static&&!hud_dynamic_pixel(sp,x,y))continue;
+                if(state->host_replace_hud_static&&!hud_selected_dynamic_pixel_r850(state,sp,x,y))continue;
                 pi=avp_gpu_weapon_icon_pixel(pi,sp,x,y-14,cur_weps,
                     inwep_no,inwep_bright,outwep_no,outwep_bright);
                 if(sp==2u)pi=avp_gpu_predator_faded_icon(pi,x,y-14,invis_bright,medpak_bright);
@@ -2814,7 +3854,7 @@ static void overlay_hud_native(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
             /* The original indexed HUD picture is overwritten by the
              * scanner brushes before the OP composites it. Suppress the
              * underlying HUD only inside those original brush footprints. */
-            if(pi&&(!state->host_replace_hud_static||hud_dynamic_pixel(sp,x,y))&&
+            if(pi&&(!state->host_replace_hud_static||hud_selected_dynamic_pixel_r850(state,sp,x,y))&&
                !tracker_replaces_main_hud_pixel(sp,show_mt!=0,x,y)&&
                !value_cell&&!energy_cell&&!meter_cell&&!ammo_cell){size_t di=(size_t)y*320u+(size_t)x;
                 hud_rmw_apply_native(state,fb,di,rmwpal[pi&31u]);}
@@ -2906,7 +3946,7 @@ static void overlay_hud_native(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
             }
     }
     if(!defer_map_and_tracker){
-        overlay_automap(state,fb,maze,mw,mh,px,py,fx,fy,rx,ry,NULL,0u);
+        overlay_automap(state,fb,maze,mw,mh,px,py,fx,fy,rx,ry,NULL,0u,NULL);
         overlay_motion_tracker(state,fb,px,py,fx,fy,rx,ry);
     }
 }
@@ -2926,24 +3966,57 @@ static int hmsg_font_bit(const AvpAvpGpuState*state,int x,int y)
     off=(size_t)y*64u+(unsigned)x/8u;b=state->hmsg_font[off];
     return (b&(0x80u>>((unsigned)x&7u)))!=0;
 }
+/* CLUT 241 is HUD palette index 17: the retail 1bpp message objects
+ * are TRANS+RMW, not opaque RGB. Keep R42's solid species colors in the
+ * existing optional Fixed HUD Hue mode (and in ROM-free fixtures). */
+static int hud_messages_use_retail_ink(const AvpAvpGpuState *state)
+{
+    return !state->hud_fixed_hue && state->qconv && state->qconv_size>=131072u;
+}
 static void draw_hud_messages_native(AvpAvpGpuState*state,AvpJaguarFramebuffer*fb)
 {
     static const int line_y[3]={64,87,110};
     unsigned i;int base_x=(player_type==PT_HUMAN)?64:70;
     /* Original HUD_MSG.S still controls the on/off phases.  Colour on the
        PC presentation follows the VIEWER, not the pickup or another player. */
+    const u32 message_control=avp_hudmsg_rgb24();
     const u32 message_rgb=avp_pc_popup_ink_for_step(
-        player_type,avp_hudmsg_rgb24());
+        player_type,message_control);
+    const int retail= hud_messages_use_retail_ink(state);
+    unsigned sp=(unsigned)player_type>>2;
+    if(sp>2u)sp=0u;
+    const u16 message_ink=state->hud_active_pal[sp][17];
     if(!state->hud_msg_valid||!state->hmsg_font)return;
     /* Between illuminated warnings the Jaguar sends colour-zero timer
        records. Its HUD message pixels become invisible during those phases. */
-    if(message_rgb==0u)return;
-    for(i=0;i<3u;i++)if((state->hud_msg_valid&(1u<<i))&&state->hud_msg[i][0]){
+    if(message_rgb==0u || (retail && !message_ink))return;
+    for(i=0;i<3u;i++)if(avp_pc_popup_line_visible(message_control,i)&&
+        (state->hud_msg_valid&(1u<<i))&&state->hud_msg[i][0]){
         const unsigned char *p=(const unsigned char*)state->hud_msg[i];int pen=base_x+(int)state->hud_msg_x[i];
-        while(*p){int g=hmsg_glyph_index(*p++);if(g>=0){int gx=g*13;for(int yy=0;yy<19;yy++)for(int xx=0;xx<12;xx++)if(hmsg_font_bit(state,gx+xx,yy))put(fb,pen+xx,line_y[i]+yy,message_rgb);}pen+=13;}
+        while(*p){int g=hmsg_glyph_index(*p++);if(g>=0){int gx=g*13;for(int yy=0;yy<19;yy++)for(int xx=0;xx<12;xx++)if(hmsg_font_bit(state,gx+xx,yy)){
+            const int x=pen+xx,y=line_y[i]+yy;
+            if(retail){
+                if(x>=0 && y>=0 && (unsigned)x<fb->width && (unsigned)y<fb->height)
+                    hud_rmw_apply_native(state,fb,(size_t)y*fb->width+(unsigned)x,message_ink);
+            }else put(fb,x,y,message_rgb);
+        }}pen+=13;}
     }
 }
 
+
+/* Replay original HUD ink on each actual destination word, in order. */
+static void r558_overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,const u8 *maze,u16 mw,u16 mh,double px,double py,double fx,double fy,double rx,double ry,unsigned level,int wide){
+    AvpJaguarFramebuffer scratch={0};scratch.width=320;scratch.height=228;scratch.pixels=state->hud_native_tiles;
+    R558HudMap m={0};m.scratch=&scratch;m.surface=r557_for(fb);m.stride=fb->width;
+    unsigned cw=wide?avp_host_wide_center_width(fb->height):fb->width;if(!cw||cw>fb->width)cw=fb->width;
+    const unsigned left=(fb->width-cw)/2u;
+    for(unsigned x=0;x<=320;x++)m.xe[x]=left+(unsigned)(((uint64_t)x*cw+319u)/320u);
+    for(unsigned y=0;y<=228;y++)m.ye[y]=(unsigned)(((uint64_t)y*fb->height+227u)/228u);
+    memset(scratch.pixels,0,320u*228u*sizeof(u32));
+    state->host_replace_hud_static=0;state->host_hires_tracker_blips_active=0;state->host_hires_predator_awa_active=0;
+    r558_hud_map=&m;overlay_hud_native(state,&scratch,maze,mw,mh,px,py,fx,fy,rx,ry,level,0);
+    draw_hud_messages_native(state,&scratch);r558_hud_map=NULL;
+}
 
 /* Each of the 320 native HUD columns samples the same host column on
  * every native row. Keep the original centre-of-pixel integer formula,
@@ -3043,16 +4116,29 @@ static int hires_tracker_brush_at(const AvpAvpGpuState *state,unsigned phase,
 }
 static void overlay_tracker_blips_hires(AvpAvpGpuState *state,
     AvpJaguarFramebuffer *fb,double px,double py,double fx,double fy,
-    double rx,double ry,u32 *mask,unsigned stride)
+    double rx,double ry,u32 *mask,unsigned stride,AvpTrackerTapeR824 *tape)
 {
     const double sxscale=(double)fb->width/320.0,syscale=(double)fb->height/228.0;
     const u16 ink=state->hud_active_pal[0][0xecu&31u];
     if(player_type!=PT_HUMAN||!show_mt||fb->width<=320u||fb->height<=228u)return;
+    const int native_camera=tracker_native_camera(state);
+    const u16 heading=tracker_camera_heading(fx,fy);
+    const s32 cs=cos_d0(heading),sn=sin_d0(heading);
+    const u32 camera_x=tracker_camera_position(px),camera_y=tracker_camera_position(py);
     for(unsigned i=0;i<AVP_NUM_AMPS+state->map_teammate_count;i++){
         double dx,dy,lat,forward,cx,cy;
+        unsigned phase;
         if(i<AVP_NUM_AMPS){
             const AvpAmp *a=&level1amps[i];
             if(!(a->mode||a->host_static)||!(a->flags&(1u<<AMP_MOTION)))continue;
+            if(native_camera){
+                const u32 packed=avp_tracker_camera_q8((u32)a->xpos,(u32)a->ypos,camera_x,camera_y,cs,sn);
+                const s16 x=avp_tracker_signed16(packed>>16),z=avp_tracker_signed16(packed);
+                AvpTrackerContactQ8 contact;
+                if(!avp_tracker_project_q8(x,z,&contact))continue;
+                lat=(double)x/256.0;forward=(double)z/256.0;phase=contact.phase;
+                goto project_contact;
+            }
             dx=(double)a->xpos/65536.0-px;dy=(double)a->ypos/65536.0-py;
         }else{
             const AvpGpuMapTeammate *a=&state->map_teammates[i-AVP_NUM_AMPS];
@@ -3061,10 +4147,11 @@ static void overlay_tracker_blips_hires(AvpAvpGpuState *state,
         }
         lat=dx*rx+dy*ry;forward=dx*fx+dy*fy;
         if(avp_gpu_tracker_contact_metres(lat,forward)>=15.0)continue;
+        phase=avp_gpu_tracker_blip_index(
+            (s16)(s32)lrint(lat*256.0),(s16)(s32)lrint(forward*256.0));
+      project_contact:
         avp_gpu_hires_tracker_xy(lat,forward,&cx,&cy);
         cy+=TRACKER_HUD_SCREEN_Y;
-        const unsigned phase=avp_gpu_tracker_blip_index(
-            (s16)(s32)lrint(lat*256.0),(s16)(s32)lrint(forward*256.0));
         int x0=(int)floor((cx-4.0)*sxscale)-1;
         int x1=(int)ceil((cx+4.0)*sxscale)+1;
         int y0=(int)floor((cy-3.0)*syscale)-1;
@@ -3083,14 +4170,30 @@ static void overlay_tracker_blips_hires(AvpAvpGpuState *state,
         if(x1>(int)fb->width)x1=(int)fb->width;
         if(y1>(int)fb->height)y1=(int)fb->height;
         for(int hy=y0;hy<y1;hy++)for(int hx=x0;hx<x1;hx++){
+            /* Match the native replay's floor mapping before considering
+               subpixel ink, so an enhanced contact cannot paint over a
+               foreground texel already composited at host resolution. */
+            if(tracker_foreground_blocks(state,
+                (int)((uint64_t)(unsigned)hx*320u/fb->width),
+                (int)((uint64_t)(unsigned)hy*228u/fb->height)-TRACKER_HUD_SCREEN_Y))continue;
             unsigned covered=0;
             for(unsigned yy=0;yy<2u;yy++)for(unsigned xx=0;xx<2u;xx++){
                 double nx=((double)hx+((double)xx+0.5)/2.0)/sxscale;
                 double ny=((double)hy+((double)yy+0.5)/2.0)/syscale;
                 int bx=(int)floor(nx-(cx-4.0)),by=(int)floor(ny-(cy-3.0));
-                if(hires_tracker_brush_at(state,phase,bx,by))covered++;
+                if(!tracker_foreground_blocks(state,(int)floor(nx),
+                       (int)floor(ny)-TRACKER_HUD_SCREEN_Y) &&
+                   hires_tracker_brush_at(state,phase,bx,by))covered++;
             }
-            if(covered){size_t di=(size_t)hy*fb->width+(unsigned)hx;
+            if(covered){
+                if(tape){
+                    if((unsigned)hx<tape->x||(unsigned)hy<tape->y||(unsigned)hx-tape->x>=tape->w||(unsigned)hy-tape->y>=tape->h){tape->overflow=1;return;}
+                    u32 *v=tape->words+((unsigned)hy-tape->y)*tape->w+(unsigned)hx-tape->x;
+                    unsigned shift=0;while(shift<30u&&((*v>>shift)&7u))shift+=3u;
+                    if(shift==30u){tape->overflow=1;return;}
+                    *v|=(u32)covered<<shift;continue;
+                }
+                size_t di=(size_t)hy*fb->width+(unsigned)hx;
                 u32 old=fb->pixels[di],full=hud_rmw_pixel(state,old,ink);
                 if(covered==4u)fb->pixels[di]=full;
                 else{
@@ -3110,7 +4213,7 @@ static void overlay_tracker_blips_hires(AvpAvpGpuState *state,
  * resolution. Detail 2x/4x/8x uses additional DISPLAY positions between
  * the same three original HP2 samples per 10-Hz update, not new sound data. */
 static void overlay_predator_awa_hires(AvpAvpGpuState *state,
-    AvpJaguarFramebuffer *fb,u32 *mask,unsigned stride)
+    AvpJaguarFramebuffer *fb,u32 *mask,unsigned stride,AvpTrackerTapeR824 *tape)
 {
     const double sx=(double)fb->width/320.0,sy=(double)fb->height/228.0;
     const double basey=(double)AVP_PRED_SCOPE_Y+14.0;
@@ -3153,7 +4256,14 @@ static void overlay_predator_awa_hires(AvpAvpGpuState *state,
                         coverage+=(xx?tx:1.0-tx)*(yy?ty:1.0-ty);
                 }
             }
-            if(coverage>0.0){size_t i=(size_t)y*fb->width+x;
+            if(coverage>0.0){
+                if(tape){
+                    if(x<tape->x||y<tape->y||2u*(x-tape->x)>=tape->w||y-tape->y>=tape->h){tape->overflow=1;return;}
+                    uint64_t bits;double a=coverage>=1.0?1.0:coverage;memcpy(&bits,&a,sizeof(bits));
+                    size_t j=(size_t)(y-tape->y)*tape->w+2u*(x-tape->x);
+                    tape->words[j]=(u32)bits;tape->words[j+1]=(u32)(bits>>32u);continue;
+                }
+                size_t i=(size_t)y*fb->width+x;
                 u32 old=fb->pixels[i],col=hud_rmw_pixel(state,old,ink);
                 if(coverage>=1.0)fb->pixels[i]=col;
                 else{
@@ -3168,12 +4278,59 @@ static void overlay_predator_awa_hires(AvpAvpGpuState *state,
     }
 }
 
+/* Enhanced contacts are drawn at output resolution, so warning glyphs
+ * must be composited AFTER them. A non-RGB sentinel records glyph coverage
+ * even when the underlying native sample happens to equal the text colour. */
+static void overlay_hud_messages_last(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+    u32 *before,u32 *after,AvpHudRmwOps *replay,u32 *mask,unsigned stride)
+{
+    const size_t count=320u*228u;
+    if(!state->hud_msg_valid||!state->hmsg_font||!avp_hudmsg_rgb24())return;
+    const int retail=hud_messages_use_retail_ink(state);
+    if(retail){
+        avp_gpu_hud_sample_native(before,fb);
+#ifdef AVP_HUD_SPARSE_GCC
+        replay=avp_hud_replay_begin(state->host_hud_replay_storage,count,state->host_game_micro_optimization);
+        state->host_hud_replay_active=state->host_hud_replay_storage;
+#else
+        memset(replay,0,count*sizeof(*replay));
+        state->host_hud_replay_active=replay;
+#endif
+    }else memset(before,0xff,count*sizeof(*before));
+    memcpy(after,before,count*sizeof(*after));
+    AvpJaguarFramebuffer native={320u,228u,after};
+    draw_hud_messages_native(state,&native);
+    state->host_hud_replay_active=NULL;
+    if(retail){
+        if(state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
+           (state->host_filter_mask&(1u<<AVP_FILTER_HUD)))
+            hud_filter_replay_r598(state,fb->pixels,fb->width,fb->height,before,after,replay,
+                mask,stride);
+        else avp_gpu_hud_replay_scaled_composite(fb->pixels,fb->width,fb->height,
+                before,after,replay,hud_rmw_host_callback,state,mask,stride);
+        return;
+    }
+    if(state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
+       (state->host_filter_mask&(1u<<AVP_FILTER_HUD))){
+#ifdef AVP_HUD_SPARSE_GCC
+        replay=avp_hud_replay_begin(state->host_hud_replay_storage,count,state->host_game_micro_optimization);
+#else
+        memset(replay,0,count*sizeof(*replay));
+#endif
+        hud_filter_replay_r598(state,fb->pixels,fb->width,fb->height,before,after,replay,
+            mask,stride);
+    }else{
+        avp_gpu_overlay_scaled_composite(fb->pixels,fb->width,fb->height,before,after);
+        if(mask)avp_predator_background_mark_scaled_overlay(mask,stride,fb->width,fb->height,before,after);
+    }
+}
+
 /* One native HUD image drives all scaled output.  Keep original world
  * pixels in the before tile: only pixels modified by the HUD are projected
  * back into the full-resolution framebuffer, so the rest of the scene is
  * never downsampled or overwritten by the overlay. */
-typedef void (*AvpRasterSpanFn)(void *,unsigned,unsigned);
-static void avp_raster_spans(AvpRasterSpanFn fn,void *context,unsigned total,unsigned pixels);
+
+static void avp_native_raster_spans(AvpRasterSpanFn fn,void *context,const AvpJaguarFramebuffer *fb,int columns);
 static void avp_micro_hud_composite(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     const u32 *before,const u32 *after,const AvpHudRmwOps *replay,u32 *mask,unsigned stride)
 {
@@ -3183,6 +4340,134 @@ static void avp_micro_hud_composite(AvpAvpGpuState *state,AvpJaguarFramebuffer *
     pass.width=fb->width;pass.stride=stride;
     avp_micro_hud_replay_init(&pass,fb->height);
     avp_raster_spans(avp_micro_hud_replay_rows,&pass,228u,fb->width*fb->height);
+}
+
+/* R850: isolated widescreen HUD. A single destination-to-art mapping is
+ * authoritative for artwork, exclusion, and live Jaguar ink. R849 and the
+ * frontend remain untouched when this optional mode is not active. */
+#include "wide_hud_geometry_r850.h"
+#define AVP_WIDE_MASK_R850 0x08000000u
+int avp_gpu_wide_hud_active_r850(const AvpAvpGpuState *state,unsigned width,unsigned height)
+{
+    unsigned sp=(unsigned)player_type>>2;
+    if(sp>2u)sp=0u;
+    if(!state||!state->host_widescreen_hud||!state->host_widescreen_fov||
+       !state->host_external_sprites||!width||!height||
+       !avp_host_has_extra_columns(width,height))return 0;
+    const AvpGpuRgbImage *im=state->host_external_sprites->wide_hud[sp];
+    return im&&im->width==427&&im->height==200&&im->rgb&&im->alpha&&
+           state->host_external_sprites->wide_hud_rgba[sp]!=NULL;
+}
+/* One native HUD command capture is shared by standard and widescreen.
+ * Only the presentation layout and authored static art differ. */
+static int capture_hud_r824(AvpAvpGpuState *,const AvpWorldScenePacket *,
+    int,u32 *,size_t,unsigned *,unsigned *,const char **,int);
+int avp_gpu_capture_wide_hud_r850(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth,u32 *words,size_t count,unsigned *left,unsigned *width)
+{
+    if(!state||!scene||!avp_gpu_wide_hud_active_r850(state,scene->width,scene->height))return 0;
+    return capture_hud_r824(state,scene,smooth,words,count,left,width,NULL,0);
+}
+/* The authored widescreen PNG is an ink brush, not an opaque RGB panel.
+ * Use the same Jaguar signed CRY/RMW transformation as the standard HUD
+ * (and the direct OpenGL R854 compositor). PNG alpha is coverage only. */
+static u32 avp_wide_overlay_color_r850(const AvpAvpGpuState *state,u32 backdrop,u32 index_alpha,unsigned sp){
+    const unsigned a=index_alpha>>24u,index=index_alpha&255u;
+    if(!a||!index||index>32u||hud_bright<=-96||sp>=3u)return backdrop;
+    const u32 full=hud_rmw_pixel(state,backdrop,state->hud_active_pal[sp][index-1u]);
+    return a==255u?full:avp_gpu_hires_alpha_blend(backdrop,full,a);
+}
+/* This is the Software and OpenGL compatibility fallback. The normal
+ * OpenGL path consumes the exact same native commands on the GPU instead. */
+static int avp_gpu_overlay_wide_hud_r850(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+    const u8 *maze,u16 mw,u16 mh,double px,double py,double fx,double fy,double rx,double ry,
+    unsigned level,u32 *coverage,unsigned stride)
+{
+    if(!state||!fb||!fb->pixels||!avp_gpu_wide_hud_active_r850(state,fb->width,fb->height))return 0;
+    unsigned sp=(unsigned)player_type>>2;if(sp>2u)sp=0u;
+    const u32 *rgba=state->host_external_sprites->wide_hud_rgba[sp];
+    u32 *commands=malloc(AVP_DIRECT_HUD_WORDS_R794*sizeof(u32));
+    if(!commands)return 0;
+    if(!state->hud_native_tiles){
+        state->hud_native_tiles=calloc(320u*228u*2u,sizeof(u32));
+        if(!state->hud_native_tiles){free(commands);return 0;}
+    }
+    AvpJaguarFramebuffer native={.width=320u,.height=228u,.pixels=state->hud_native_tiles};
+    AvpDirectHudCaptureR794 c={.target=&native,.words=commands};
+    memset(commands,0,AVP_DIRECT_HUD_WORDS_R794*sizeof(u32));
+    const unsigned char saved=state->host_replace_hud_static;
+    state->host_replace_hud_static=2u;
+    direct_hud_r794=&c;
+    overlay_hud_native(state,&native,maze,mw,mh,px,py,fx,fy,rx,ry,level,0);
+    /* Popup ink must not enter the panel-seam command stream. The same
+     * native glyph callback is replayed LAST at centered 4:3 coordinates,
+     * matching the shared OpenGL post-message tape. */
+    direct_hud_r794=NULL;state->host_replace_hud_static=saved;
+    if(c.failed){free(commands);return 0;}
+    for(unsigned y=0;y<fb->height;y++){
+        unsigned ny=avp_wide_hud_native_y_r850(y,fb->height);
+        if(ny<14u||ny>=214u)continue;
+        u32 *row=fb->pixels+(size_t)y*fb->width;
+        for(unsigned x=0;x<fb->width;x++){
+            unsigned ax=avp_wide_hud_art_x_r850(x,fb->width);
+            const int oldnx=avp_wide_hud_native_x_r850(sp,ax,ny);
+            int nx=avp_wide_hud_screen_native_x_r857(sp,x,fb->width,fb->height,ny);
+            unsigned mask=avp_wide_hud_score_cell_r857(sp,oldnx,ny)||
+                (nx>=0&&hud_wide_dynamic_pixel_r850(sp,nx,(int)ny));
+            size_t at=(size_t)y*fb->width+x;
+            u32 result=row[x],original=result;
+            if(!mask)result=avp_wide_overlay_color_r850(state,result,rgba[(ny-14u)*427u+ax],sp);
+            if(nx>=0){
+                const u32 *op=commands+((size_t)ny*320u+(unsigned)nx)*4u;
+                if(op[0]&0x80000000u)result=op[0]&0xffffffu;
+                unsigned n=(op[0]>>24u)&7u;
+                for(unsigned i=0;i<n;i++){
+                    u16 ink=(u16)(op[1u+i/2u]>>((i&1u)*16u));
+                    if(ink)result=hud_rmw_pixel(state,result,ink);
+                }
+            }
+            if(result!=original){row[x]=result;
+                if(coverage)coverage[(size_t)y*stride+x]=1u;
+                AvpNativeCrySurface *ns=r557_for(fb);
+                if(ns)avp_native_cry_set_valid(ns,at,0);
+            }
+        }
+    }
+    /* Native popup glyphs keep their original centered position. Drawing
+     * them through 427-wide art seams split COMBI STICK and DOOR JAMMED.
+     * Reuse this frame's native command allocation, but capture a single
+     * late ink per pixel after the HUD artwork/geometry pass. */
+    if(state->hud_msg_valid&&state->hmsg_font&&avp_hudmsg_rgb24()){
+        memset(commands,0,320u*228u*sizeof(*commands));
+        AvpDirectHudCaptureR794 msg={.target=&native,.words=commands,.single_ink_r841=1};
+        direct_hud_r794=&msg;
+        draw_hud_messages_native(state,&native);
+        direct_hud_r794=NULL;
+        if(msg.failed){free(commands);return 0;}
+        const unsigned center0=(unsigned)(((uint64_t)fb->height*4u+1u)/3u);
+        const unsigned center=center0>fb->width?fb->width:center0;
+        const unsigned left=(fb->width-center)/2u;
+        const unsigned y0=(unsigned)(((uint64_t)64u*fb->height+227u)/228u);
+        const unsigned y1=(unsigned)(((uint64_t)129u*fb->height+227u)/228u);
+        for(unsigned yy=y0;yy<y1&&yy<fb->height;yy++){
+            const unsigned ny=avp_wide_hud_native_y_r850(yy,fb->height);
+            if(ny>=228u)continue;
+            u32 *row=fb->pixels+(size_t)yy*fb->width;
+            for(unsigned xx=left;xx<left+center;xx++){
+                const int nx=avp_wide_hud_popup_x_r865(xx,fb->width,fb->height);
+                if(nx<0||nx>=320)continue;
+                const u32 op=commands[(size_t)ny*320u+(unsigned)nx];
+                if(!op)continue;
+                const size_t at=(size_t)yy*fb->width+xx;
+                row[xx]=(op&0x80000000u)?op&0xffffffu:
+                    hud_rmw_pixel(state,row[xx],(u16)op);
+                if(coverage)coverage[(size_t)yy*stride+xx]=1u;
+                AvpNativeCrySurface *ns=r557_for(fb);
+                if(ns)avp_native_cry_set_valid(ns,at,0);
+            }
+        }
+    }
+    free(commands);return 1;
 }
 
 static void overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
@@ -3195,26 +4480,16 @@ static void overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     u32 *before,*after;
     AvpHudRmwOps *replay=NULL;
     if(!state||!fb||!fb->pixels||!fb->width||!fb->height)return;
+    if(avp_gpu_overlay_wide_hud_r850(state,fb,maze,mw,mh,px,py,fx,fy,rx,ry,logical_level,background_mask,background_stride))return;
     state->host_replace_hud_static=(unsigned char)
         draw_hud_static_png(state,fb,background_mask,background_stride);
     state->host_hires_tracker_blips_active=0u;
     state->host_hires_predator_awa_active=0u;
     if(fb->width==320u&&fb->height==228u){
-        u32 *original=NULL;
-        if(background_mask){
-            if(!state->hud_native_tiles)
-                state->hud_native_tiles=(u32*)malloc(2u*count*sizeof(u32));
-            original=state->hud_native_tiles;
-            if(original)memcpy(original,fb->pixels,count*sizeof(u32));
-            else for(unsigned y=0;y<228u;y++)
-                for(unsigned x=0;x<320u;x++)background_mask[(size_t)y*background_stride+x]=1u;
-        }
+        if(background_mask)avp_vision_coverage_begin(fb->pixels,count);
         overlay_hud_native(state,fb,maze,mw,mh,px,py,fx,fy,rx,ry,logical_level,0);
         draw_hud_messages_native(state,fb);
-        if(original)for(unsigned y=0;y<228u;y++)
-            for(unsigned x=0;x<320u;x++)
-                if(original[(size_t)y*320u+x]!=fb->pixels[(size_t)y*320u+x])
-                    background_mask[(size_t)y*background_stride+x]=1u;
+        if(background_mask)avp_hud_coverage_native_finish(fb->pixels,background_mask,background_stride);
         state->host_replace_hud_static=0u;
         return;
     }
@@ -3225,6 +4500,7 @@ static void overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     before=state->hud_native_tiles;
     after=before+count;
     avp_gpu_hud_sample_native(before,fb);
+    if(background_mask && state->qconv && state->qconv_size>=131072u)avp_vision_coverage_begin(before,count);
     memcpy(after,before,count*sizeof(u32));
     native.width=320u;native.height=228u;native.pixels=after;
     if(state->host_hud_full_resolution){
@@ -3255,21 +4531,22 @@ static void overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
         (state->host_hires_predator_awa||state->host_predator_awa_detail);
     const int hires_blips=hires_output && state->host_hires_tracker_blips &&
                           player_type==PT_HUMAN && show_mt;
-    const int defer=hires_map||hires_scope;
+    const int hires_tracker=hires_output && state->host_hires_motion_tracker && player_type==PT_HUMAN && show_mt;
+    const int defer=hires_map||hires_scope||hires_tracker;
     state->host_hires_tracker_blips_active=(unsigned char)!!hires_blips;
     state->host_hires_predator_awa_active=(unsigned char)!!hires_scope;
     overlay_hud_native(state,&native,maze,mw,mh,px,py,fx,fy,rx,ry,
                        logical_level,defer);
+    if(!defer&&!hires_blips)draw_hud_messages_native(state,&native);
     state->host_hud_replay_active=NULL;
-    if(!defer)draw_hud_messages_native(state,&native);
     /* Invert the same native sampling map and visit only changed OP texels.
      * Sparse first-person sprites no longer require a full high-res screen
      * comparison or a width/height division for each destination pixel. */
     if(replay){
         if(state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
            (state->host_filter_mask & (1u<<AVP_FILTER_HUD)))
-            avp_filter_hud_replay(fb->pixels,fb->width,fb->height,
-                before,after,replay,hud_rmw_host_callback,state,
+            hud_filter_replay_r598(state,fb->pixels,fb->width,fb->height,
+                before,after,replay,
                 background_mask,background_stride);
         else if(state->host_game_micro_optimization && !state->hud_fixed_hue && k_cry_rgb_ready)
             avp_micro_hud_composite(state,fb,before,after,replay,background_mask,background_stride);
@@ -3283,13 +4560,14 @@ static void overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
             avp_predator_background_mark_scaled_overlay(background_mask,background_stride,
                                                          fb->width,fb->height,before,after);
     }
-    if(hires_scope)overlay_predator_awa_hires(state,fb,background_mask,background_stride);
+    if(hires_scope)overlay_predator_awa_hires(state,fb,background_mask,background_stride,NULL);
     if(defer){
         /* Native HUD -> Predator AWA -> map -> Marine radar -> text. If only
          * AWA is enhanced, the ORIGINAL map still overlays the analyzer. */
         if(hires_map)overlay_automap(state,fb,maze,mw,mh,px,py,fx,fy,rx,ry,
-                                      background_mask,background_stride);
+                                      background_mask,background_stride,NULL);
         avp_gpu_hud_sample_native(before,fb);
+        if(background_mask && state->qconv && state->qconv_size>=131072u)avp_vision_coverage_begin(before,count);
         memcpy(after,before,count*sizeof(u32));
 #ifdef AVP_HUD_SPARSE_GCC
         replay=avp_hud_replay_begin(state->host_hud_replay_storage,count,state->host_game_micro_optimization);
@@ -3298,14 +4576,14 @@ static void overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
         memset(replay,0,count*sizeof(*replay));
         state->host_hud_replay_active=replay;
 #endif
-        if(!hires_map)overlay_automap(state,&native,maze,mw,mh,px,py,fx,fy,rx,ry,NULL,0u);
-        overlay_motion_tracker(state,&native,px,py,fx,fy,rx,ry);
+        if(!hires_map)overlay_automap(state,&native,maze,mw,mh,px,py,fx,fy,rx,ry,NULL,0u,NULL);
+        if(!hires_tracker)overlay_motion_tracker(state,&native,px,py,fx,fy,rx,ry);
+        if(!hires_blips&&!hires_tracker)draw_hud_messages_native(state,&native);
         state->host_hud_replay_active=NULL;
-        draw_hud_messages_native(state,&native);
         if(state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
            (state->host_filter_mask & (1u<<AVP_FILTER_HUD)))
-            avp_filter_hud_replay(fb->pixels,fb->width,fb->height,
-                before,after,replay,hud_rmw_host_callback,state,
+            hud_filter_replay_r598(state,fb->pixels,fb->width,fb->height,
+                before,after,replay,
                 background_mask,background_stride);
         else if(state->host_game_micro_optimization && !state->hud_fixed_hue && k_cry_rgb_ready)
             avp_micro_hud_composite(state,fb,before,after,replay,background_mask,background_stride);
@@ -3313,11 +4591,315 @@ static void overlay_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
             before,after,replay,hud_rmw_host_callback,state,
             background_mask,background_stride);
     }
-    if(hires_blips)overlay_tracker_blips_hires(state,fb,px,py,fx,fy,rx,ry,
-                                                background_mask,background_stride);
+    if(hires_tracker)overlay_motion_tracker(state,fb,px,py,fx,fy,rx,ry);
+    if(hires_blips){
+        overlay_tracker_blips_hires(state,fb,px,py,fx,fy,rx,ry,
+                                   background_mask,background_stride,NULL);
+    }
+    if(hires_blips||hires_tracker)overlay_hud_messages_last(state,fb,before,after,replay,background_mask,background_stride);
     state->host_hires_tracker_blips_active=0u;
     state->host_hires_predator_awa_active=0u;
     state->host_replace_hud_static=0u;
+}
+
+/* Record the shared native HUD brush operations, not an image of the
+ * backdrop. GPU applies the original signed CRY ink to actual scene pixels
+ * after damage CLUT. Restrict to modes with exact native replay semantics. */
+/* R821: the layout is also used by the compatibility compositor. Keep
+ * vision/terminal/fade rejection independent of native-command eligibility. */
+/* R833: RGB-derived enhanced modes use the optional GPU coverage/depth
+ * sidecar and explicit HUD write coverage. The native-word experiment
+ * remains on its authoritative software path. */
+int avp_gpu_direct_vision_r829(const AvpAvpGpuState *state){
+    if(player_type!=PT_PREDATOR||!invis_stat||!pred_vision_vmode)return 0;
+    unsigned mode=pred_vision_vmode&6u;
+    if(!state||!state->qconv||state->qconv_size<131072u)return -1;
+    if(mode!=2u&&mode!=6u)return -1;
+    const char *native=getenv("AVP_NATIVE_CRY_EXPERIMENT");
+    if(native&&(!strcmp(native,"1")||!strcmp(native,"auto")))return -1;
+
+    return (int)mode;
+}
+void avp_gpu_direct_vision_styles_r833(const AvpAvpGpuState *state,unsigned *background,unsigned *heat){
+    *background=state?(unsigned)avp_predator_background_style(state->host_enhanced_predator_background,
+        player_type,invis_stat,pred_vision_vmode,xtra_c):0u;
+    *heat=state?(unsigned)avp_predator_vision_style_ex(state->host_enhanced_predator_thermal,
+        state->host_enhanced_predator_electromagnetic,state->host_enhanced_predator_infrared,
+        player_type,invis_stat,pred_vision_vmode,xtra_c):0u;
+}
+int avp_gpu_hud_layout_r821(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    unsigned *left,unsigned *center_width){
+    if(!state||!scene||!left||!center_width||direct_hud_r794||r558_hud_map||
+       state->host_hud_replay_active||state->computer_active||state->map_editor_world_only||
+       !avp_world_scene_complete(scene)||!state->qconv||state->qconv_size<131072u||
+       avp_gpu_direct_vision_r829(state)<0||
+       (fade_level>=0x80&&!avp_gpu_wide_hud_active_r850(state,scene->width,scene->height)))return 0;
+    if(avp_gpu_wide_hud_active_r850(state,scene->width,scene->height)){
+        *left=0u;*center_width=scene->width;return 1;
+    }
+    const unsigned cw=state->host_widescreen_fov&&avp_host_has_extra_columns(scene->width,scene->height)?
+        avp_host_wide_center_width(scene->height):scene->width;
+    if(!cw||cw>scene->width)return 0;
+    *left=(scene->width-cw)/2u;*center_width=cw;return 1;
+}
+static int capture_hud_r824(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth_presentation,u32 *words,size_t word_count,unsigned *left,unsigned *center_width,const char **reason,int tracker){
+    if(reason)*reason="invalid command surface or unsupported vision/fade/state";
+    if(!words||word_count!=AVP_DIRECT_HUD_WORDS_R794||!avp_gpu_hud_layout_r821(state,scene,left,center_width))return 0;
+    unsigned sp=(unsigned)player_type>>2;if(sp>2u)sp=0;
+    const int wide=avp_gpu_wide_hud_active_r850(state,scene->width,scene->height);
+    const unsigned cw=*center_width;
+    if(!wide&&!state->host_hud_full_resolution&&(cw!=320u||scene->height!=228u)){
+        if(reason)*reason="scaled non-replay HUD";
+        return 0;
+    }
+    if(!wide&&host_hud_static_image(state,sp)){if(reason)*reason="replacement HUD artwork";return 0;}
+    if(!wide&&state->host_hud_full_resolution&&scene->height>228u&&cw>320u){
+        if(map_on&&state->host_hires_automap&&tracker!=2&&tracker!=4){if(reason)*reason="high-resolution automap";return 0;}
+        if(sp==0&&show_mt&&state->host_hires_motion_tracker&&tracker!=4&&tracker!=5){if(reason)*reason="high-resolution compass lines";return 0;}
+        if(sp==0&&show_mt&&state->host_hires_tracker_blips&&tracker!=1&&tracker!=4&&tracker!=5){if(reason)*reason="high-resolution motion tracker";return 0;}
+        if(sp==2&&state->predator_scope_valid&&(state->host_hires_predator_awa||state->host_predator_awa_detail)&&tracker!=3&&tracker!=2&&tracker!=5){
+            if(reason)*reason="high-resolution Predator acoustic analyzer";
+            return 0;
+        }
+    }
+    memset(words,0,word_count*sizeof(*words));
+    AvpJaguarFramebuffer native={0};native.width=320;native.height=228;
+    /* Native HUD helpers issue only put() and hud_rmw_apply_native() writes.
+     * Use no backdrop; any future uncaptured pixel access must fail tests. */
+    AvpDirectHudCaptureR794 c={&native,words,0,state->host_filter_mode==AVP_TEXFILTER_BILINEAR&&(state->host_filter_mask&(1u<<AVP_FILTER_HUD))&&(cw!=320u||scene->height!=228u),0};direct_hud_r794=&c;
+    unsigned char replace=state->host_replace_hud_static,blips=state->host_hires_tracker_blips_active,awa=state->host_hires_predator_awa_active;
+    state->host_replace_hud_static=(unsigned char)(wide?2u:0u);state->host_hires_predator_awa_active=(unsigned char)(tracker==3||((tracker==2||tracker==5)&&sp==2u&&state->predator_scope_valid&&(state->host_hires_predator_awa||state->host_predator_awa_detail)));
+    state->host_hires_tracker_blips_active=(unsigned char)(tracker==1||(tracker==4&&state->host_hires_tracker_blips));
+    state->map_smooth_camera=smooth_presentation&&state->have_prev_sim;
+    overlay_hud_native(state,&native,scene->maze,scene->map_width,scene->map_height,
+        scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,scene->right_x,scene->right_y,scene->logical_level,tracker==2||tracker==4||tracker==5);
+    if(tracker==5)overlay_automap(state,&native,scene->maze,scene->map_width,scene->map_height,scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,scene->right_x,scene->right_y,NULL,0,NULL);
+    if(tracker!=2&&tracker!=4&&tracker!=5)draw_hud_messages_native(state,&native);
+    direct_hud_r794=NULL;state->host_replace_hud_static=replace;state->host_hires_tracker_blips_active=blips;state->host_hires_predator_awa_active=awa;
+    if(c.failed){if(reason)*reason="native HUD command overlap/ink capacity";return 0;}
+    if(wide){
+        /* Static PNG gives up ownership to every live native HUD cell.
+         * The same exclusion bit is understood by both GPU and CPU paths. */
+        for(unsigned y=14u;y<214u;y++)for(unsigned x=0u;x<320u;x++)
+            if(hud_wide_dynamic_pixel_r850(sp,(int)x,(int)y))
+                words[((size_t)y*320u+x)*4u]|=AVP_WIDE_MASK_R850;
+    }
+    if(reason)*reason=NULL;
+    return 1;
+}
+int avp_gpu_capture_hud_reason_r821(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth,u32 *words,size_t count,unsigned *left,unsigned *cw,const char **reason){
+    return capture_hud_r824(state,scene,smooth,words,count,left,cw,reason,0);
+}
+int avp_gpu_capture_tracker_r824(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth,u32 *words,size_t count,unsigned *left,unsigned *cw,AvpTrackerTapeR824 *t){
+    if(t)t->map_words_r834=0;
+    /* Messages must be drawn after contacts; leave that case and the
+     * enhanced automap/scope on the existing exact compatibility path. */
+    if(!t||!state||player_type!=PT_HUMAN||!show_mt||
+       (map_on&&state->host_hires_automap)||state->host_hires_motion_tracker||
+       !state->host_hires_tracker_blips||
+       !state->host_hud_full_resolution||(state->hud_msg_valid&&state->hmsg_font&&avp_hudmsg_rgb24())||
+       !avp_gpu_hud_layout_r821(state,scene,left,cw)||*cw<=320u||scene->height<=228u)return 0;
+    if(!capture_hud_r824(state,scene,smooth,words,count,left,cw,NULL,1))return 0;
+    const double sx=(double)*cw/320.0,sy=(double)scene->height/228.0;
+    t->x=(unsigned)ceil(16.0*sx);t->y=(unsigned)ceil((111.0+TRACKER_HUD_SCREEN_Y)*sy);
+    t->w=(unsigned)floor(112.0*sx)-t->x;t->h=(unsigned)floor((200.0+TRACKER_HUD_SCREEN_Y)*sy)-t->y;
+    if(!t->w||!t->h||t->x+t->w>*cw||t->y+t->h>scene->height)return 0;
+    const size_t n=(size_t)t->w*t->h;
+    if(n>t->capacity){u32 *p=realloc(t->words,n*sizeof(*p));if(!p)return 0;t->words=p;t->capacity=n;}
+    memset(t->words,0,n*sizeof(*t->words));t->ink=state->hud_active_pal[0][0xecu&31u];t->overflow=0;
+    AvpJaguarFramebuffer fb={0};fb.width=*cw;fb.height=scene->height;
+    overlay_tracker_blips_hires(state,&fb,scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,
+        scene->right_x,scene->right_y,NULL,0,t);
+    return !t->overflow;
+}
+int avp_gpu_capture_automap_r826(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth,u32 *words,size_t count,unsigned *left,unsigned *cw,AvpTrackerTapeR824 *t){
+    if(t)t->map_words_r834=0;
+    /* Base HUD -> enhanced map -> scanner -> messages. The latter two
+     * cannot be skipped or reordered, so retain compatibility if present. */
+    const int combined=state&&player_type==PT_HUMAN&&show_mt;
+    const int messages=state&&state->hud_msg_valid&&state->hmsg_font&&avp_hudmsg_rgb24();
+    const int enhanced_map=state&&map_on&&state->host_hires_automap;
+    const int full_tracker=combined&&state->host_hires_motion_tracker;
+    /* A popup must never disqualify direct GPU gameplay. Reuse the existing
+     * ordered R841 command packet even when no enhanced automap or radar is
+     * enabled: native HUD -> AWA -> map/scanner -> popup. This also avoids
+     * packing late text over already occupied base-HUD ink cells. */
+    if(!t||!state||(!enhanced_map&&!full_tracker&&!messages)||
+       (!state->host_hud_full_resolution&&!avp_gpu_wide_hud_active_r850(state,scene->width,scene->height))||
+       /* Any species or fixed-hue messages are supported by one native
+        * single-cell ink/opaque-RGB tail after the enhanced map. */
+       !avp_gpu_hud_layout_r821(state,scene,left,cw)||*cw<=320u||scene->height<=228u)return 0;
+    const int x=enhanced_map?map_info.x:0,y=enhanced_map?map_info.y+14:0,w=enhanced_map?map_info.w:1,h=enhanced_map?map_info.h:1;
+    if(x<0||y<0||w<=0||h<=0||x+w>320||y+h>228)return 0;
+    if(!capture_hud_r824(state,scene,smooth,words,count,left,cw,NULL,enhanced_map?(combined?4:2):5))return 0;
+    t->x=avp_gpu_hires_automap_edge((unsigned)x,*cw,320u);
+    t->y=avp_gpu_hires_automap_edge((unsigned)y,scene->height,228u);
+    t->w=avp_gpu_hires_automap_edge((unsigned)(x+w),*cw,320u)-t->x;
+    t->h=avp_gpu_hires_automap_edge((unsigned)(y+h),scene->height,228u)-t->y;
+    if(!t->w||!t->h)return 0;
+    const size_t base=MAP_ROWS_R834+4u*(size_t)t->h;
+    const size_t n=((base+2u*(((unsigned)w+7u)/8u)*(((unsigned)h+7u)/8u)+4u*MAP_GLYPH_MAX_R839+511u)/512u)*512u;
+    if(n>t->capacity){u32 *p=realloc(t->words,n*sizeof(*p));if(!p)return 0;t->words=p;t->capacity=n;}
+    unsigned sp=(unsigned)player_type>>2;if(sp>2u)sp=0;
+    memset(t->words,0,base*sizeof(*t->words));t->map_words_r834=n;t->ink=state->hud_active_pal[sp][0xecu&31u];t->overflow=0;
+    AvpJaguarFramebuffer fb={0};fb.width=*cw;fb.height=scene->height;
+    if(enhanced_map)overlay_automap(state,&fb,scene->maze,scene->map_width,scene->map_height,
+        scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,
+        scene->right_x,scene->right_y,NULL,0,t);
+    else t->words[8]=0x846u;
+    if(t->overflow)return 0;
+    /* Explicit diagnostic only: compare the captured ink tape to the exact
+     * existing high-resolution map on a deterministic nonuniform backdrop. */
+    static _Thread_local int checked;
+    if(enhanced_map&&!checked&&getenv("AVP_OPENGL_MAP_PARITY_R826")){
+        const size_t pixels=(size_t)fb.width*fb.height;
+        u32 *reference=malloc(pixels*sizeof(*reference));if(!reference)return 0;
+        for(size_t i=0;i<pixels;i++)reference[i]=(u32)((i*UINT64_C(2654435761))&0xffffffu);
+        fb.pixels=reference;
+        overlay_automap(state,&fb,scene->maze,scene->map_width,scene->map_height,
+            scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,
+            scene->right_x,scene->right_y,NULL,0,NULL);
+        size_t differences=0;
+        for(unsigned yy=0;yy<fb.height;yy++)for(unsigned xx=0;xx<fb.width;xx++){
+            size_t i=(size_t)yy*fb.width+xx;u32 c=(u32)((i*UINT64_C(2654435761))&0xffffffu);
+            if(xx>=t->x&&xx-t->x<t->w&&yy>=t->y&&yy-t->y<t->h){
+                const u32 *row=t->words+MAP_ROWS_R834+4u*(yy-t->y);
+                uint64_t sx=((uint64_t)row[1]<<32)|row[0],sy=((uint64_t)row[3]<<32)|row[2];
+                uint64_t dx=((uint64_t)t->words[5]<<32)|t->words[4],dy=((uint64_t)t->words[7]<<32)|t->words[6];
+                int ix=(int32_t)((sx+dx*(xx-t->x))>>32),iy=(int32_t)((sy+dy*(xx-t->x))>>32);
+                unsigned nink=0;
+                if(ix>=0&&ix<512&&iy>=0&&iy<512){
+                    unsigned bi=(unsigned)iy*64u+(unsigned)ix/8u,hi=(unsigned)(iy>>3)*64u+(unsigned)(ix>>3);
+                    unsigned bits=(t->words[MAP_BITS_R834+bi/4u]>>((bi&3u)*8u))&255u;
+                    unsigned hatch=(t->words[MAP_HATCH_R834+hi/4u]>>((hi&3u)*8u))&255u;
+                    nink=((bits|(hatch?(0x11u<<(iy&3)):0u))&(128u>>(ix&7)))!=0;
+                }
+                unsigned gx=xx*320u/fb.width-(unsigned)x,gy=yy*228u/fb.height-(unsigned)y;
+                nink+=avp_map_glyph_count_r839(t->words,MAP_ROWS_R834+4u*t->h,gx,gy);
+                for(unsigned j=0;j<nink;j++)c=hud_rmw_pixel(state,c,(u16)t->ink);
+            }
+            differences+=c!=reference[i];
+        }
+        free(reference);fprintf(stderr,"[R834 compact automap parity] %zu pixels, %zu differences.\n",pixels,differences);
+        if(differences)return 0;
+        checked=1;
+    }
+    /* R864: message-only packets use the original 1-cell map sentinel;
+     * only the final native text tail is active, with no synthetic map. */
+    /* R841 map packet tail: native scanner ink, high-resolution contact
+     * tape, final warning ink. All offsets are absolute R32UI words.
+     * The reference order is base -> map -> native scanner -> contacts ->
+     * messages. Never put scanner ink into the earlier native base. */
+    if(combined||messages){
+        const size_t native=320u*228u,base=t->map_words_r834;
+        AvpTrackerTapeR824 contacts={0};
+        if(combined&&state->host_hires_tracker_blips){
+            const double sx=(double)*cw/320.0,sy=(double)scene->height/228.0;
+            contacts.x=(unsigned)ceil(16.0*sx);contacts.y=(unsigned)ceil((111.0+TRACKER_HUD_SCREEN_Y)*sy);
+            contacts.w=(unsigned)floor(112.0*sx)-contacts.x;contacts.h=(unsigned)floor((200.0+TRACKER_HUD_SCREEN_Y)*sy)-contacts.y;
+            if(!contacts.w||!contacts.h)return 0;
+        }
+        const size_t cn=(size_t)contacts.w*contacts.h;
+        const size_t scanner=combined?(full_tracker?avp_tracker_words_r848(*cw,scene->height):native):0u;
+        const size_t total=(base+scanner+cn+(messages?native:0u)+511u)/512u*512u;
+        if(total>512u*8192u)return 0;
+        if(total>t->capacity){u32 *p=realloc(t->words,total*sizeof(*p));if(!p)return 0;t->words=p;t->capacity=total;}
+        memset(t->words+base,0,(total-base)*sizeof(*t->words));
+        size_t at=base;
+        AvpJaguarFramebuffer native_fb={0};native_fb.width=320;native_fb.height=228;
+        if(combined){
+            t->words[10]=(u32)at|(full_tracker?0x80000000u:0u);
+            unsigned char old=state->host_hires_tracker_blips_active;
+            state->host_hires_tracker_blips_active=(unsigned char)!!cn;
+            int ok;
+            if(full_tracker)ok=overlay_motion_tracker_r848(state,&fb,scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,scene->right_x,scene->right_y,t->words+at);
+            else{
+                AvpDirectHudCaptureR794 c={&native_fb,t->words+at,0,0,1};direct_hud_r794=&c;
+                overlay_motion_tracker(state,&native_fb,scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,scene->right_x,scene->right_y);
+                direct_hud_r794=NULL;ok=!c.failed;
+            }
+            state->host_hires_tracker_blips_active=old;if(!ok)return 0;
+            at+=scanner;
+            if(cn){
+                contacts.words=t->words+at;contacts.capacity=cn;contacts.ink=state->hud_active_pal[0][0xecu&31u];
+                t->words[11]=(u32)at;t->words[12]=contacts.x|(contacts.y<<16);t->words[13]=contacts.w|(contacts.h<<16);t->words[14]=contacts.ink;
+                overlay_tracker_blips_hires(state,&fb,scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,scene->right_x,scene->right_y,NULL,0,&contacts);
+                if(contacts.overflow)return 0;
+                at+=cn;
+            }
+        }
+        if(messages){
+            t->words[15]=(u32)at;
+            AvpDirectHudCaptureR794 c={&native_fb,t->words+at,0,0,1};direct_hud_r794=&c;
+            draw_hud_messages_native(state,&native_fb);direct_hud_r794=NULL;
+            if(c.failed)return 0;
+        }
+        t->map_words_r834=total;
+    }
+    /* R858: The shared map packet also carries the *existing* high-resolution
+     * Predator AWA raster. The regular HUD compositor renders AWA first,
+     * then map, then scanner/message ink. This is an extra payload in the
+     * original map command stream, not a second HUD renderer or CPU pass.
+     * Store the self-describing trailer in the last five padded words; map
+     * bitmap begins at offset 16 so it cannot hold more header fields. */
+    if(player_type==PT_PREDATOR&&state->predator_scope_valid&&
+       (state->host_hires_predator_awa||state->host_predator_awa_detail)){
+        AvpTrackerTapeR824 awa={0};
+        awa.x=avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_X,*cw,320u);
+        awa.y=avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_Y+14u,scene->height,228u);
+        const unsigned end_x=avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_X+AVP_PRED_SCOPE_W,*cw,320u);
+        const unsigned end_y=avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_Y+14u+AVP_PRED_SCOPE_H,scene->height,228u);
+        if(end_x<=awa.x||end_y<=awa.y)return 0;
+        awa.w=2u*(end_x-awa.x);awa.h=end_y-awa.y;
+        awa.ink=state->hud_active_pal[2][AVP_PRED_SCOPE_INK&31u];
+        const size_t pixels=(size_t)awa.w*awa.h,offset=t->map_words_r834;
+        if(offset>512u*8192u-5u||pixels>512u*8192u-offset-5u)return 0;
+        const size_t total=(offset+pixels+5u+511u)/512u*512u;
+        if(total>512u*8192u)return 0;
+        if(total>t->capacity){u32 *p=realloc(t->words,total*sizeof(*p));if(!p)return 0;t->words=p;t->capacity=total;}
+        memset(t->words+offset,0,(total-offset)*sizeof(*t->words));
+        awa.words=t->words+offset;awa.capacity=pixels;
+        overlay_predator_awa_hires(state,&fb,NULL,0,&awa);
+        if(awa.overflow)return 0;
+        t->words[total-5u]=0x8580aafa;
+        t->words[total-4u]=(u32)offset;
+        t->words[total-3u]=awa.x|(awa.y<<16u);
+        t->words[total-2u]=awa.w|(awa.h<<16u);
+        t->words[total-1u]=awa.ink;
+        t->map_words_r834=total;
+    }
+    return 1;
+}
+/* Enhanced Predator AWA: exact double coverage, two R32UI texels per
+ * destination pixel. The shader uses the actual post-HUD scene as backdrop.
+ * Map and messages must follow the scope; retain compatibility if present. */
+int avp_gpu_capture_scope_r827(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth,u32 *words,size_t count,unsigned *left,unsigned *cw,AvpTrackerTapeR824 *t){
+    if(t)t->map_words_r834=0;
+    if(!t||!state||player_type!=PT_PREDATOR||!state->predator_scope_valid||
+       !(state->host_hires_predator_awa||state->host_predator_awa_detail)||!state->host_hud_full_resolution||
+       (map_on&&state->host_hires_automap)||
+       !avp_gpu_hud_layout_r821(state,scene,left,cw)||*cw<=320u||scene->height<=228u)return 0;
+    if(!capture_hud_r824(state,scene,smooth,words,count,left,cw,NULL,3))return 0;
+    t->x=avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_X,*cw,320u);
+    t->y=avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_Y+14u,scene->height,228u);
+    t->w=2u*(avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_X+AVP_PRED_SCOPE_W,*cw,320u)-t->x);
+    t->h=avp_gpu_hires_automap_edge(AVP_PRED_SCOPE_Y+14u+AVP_PRED_SCOPE_H,scene->height,228u)-t->y;
+    if(!t->w||!t->h)return 0;
+    const size_t n=(size_t)t->w*t->h;
+    if(n>t->capacity){u32 *p=realloc(t->words,n*sizeof(*p));if(!p)return 0;t->words=p;t->capacity=n;}
+    memset(t->words,0,n*sizeof(*t->words));t->ink=0x10000u|state->hud_active_pal[2][AVP_PRED_SCOPE_INK&31u];t->overflow=0;
+    AvpJaguarFramebuffer fb={0};fb.width=*cw;fb.height=scene->height;
+    overlay_predator_awa_hires(state,&fb,NULL,0,t);
+    return !t->overflow;
+}
+int avp_gpu_capture_hud_r794(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth_presentation,u32 *words,size_t word_count,unsigned *left,unsigned *center_width){
+    return avp_gpu_capture_hud_reason_r821(state,scene,smooth_presentation,words,word_count,left,center_width,NULL);
 }
 
 /* R421: avoid the two widescreen crop transfers for the ordinary point HUD.
@@ -3335,7 +4917,7 @@ static int avp_micro_direct_wide_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer 
        state->hud_fixed_hue || !k_cry_rgb_ready ||
        (state->host_filter_mode==AVP_TEXFILTER_BILINEAR &&
         (state->host_filter_mask&(1u<<AVP_FILTER_HUD))) ||
-       state->host_hires_automap || state->host_hires_tracker_blips ||
+       state->host_hires_automap || state->host_hires_tracker_blips || state->host_hires_motion_tracker ||
        state->host_hires_predator_awa || state->host_predator_awa_detail ||
        host_hud_static_image(state,sp) || width<=320u || fb->height<=228u ||
        (uint64_t)width*fb->height<1920u*1080u)return 0;
@@ -3355,6 +4937,7 @@ static int avp_micro_direct_wide_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer 
     AvpJaguarFramebuffer native={0};
     native.width=320u;native.height=228u;native.pixels=after;
     avp_micro_hud_sample_strided(before,fb->pixels+left,width,fb->height,fb->width);
+    if(mask && state->qconv && state->qconv_size>=131072u)avp_vision_coverage_begin(before,count);
     memcpy(after,before,count*sizeof(u32));
 #ifdef AVP_HUD_SPARSE_GCC
 #else
@@ -3369,8 +4952,8 @@ static int avp_micro_direct_wide_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer 
     state->host_hud_replay_active=ops;
 #endif
     overlay_hud_native(state,&native,maze,mw,mh,px,py,fx,fy,rx,ry,level,0);
-    state->host_hud_replay_active=NULL;
     draw_hud_messages_native(state,&native);
+    state->host_hud_replay_active=NULL;
     AvpMicroHudReplay pass={0};
     pass.host=fb->pixels+left;pass.mask=mask?mask+left:NULL;
     pass.before=before;pass.after=after;pass.rgb=k_cry_rgb;pass.ops=ops;
@@ -3386,12 +4969,16 @@ static int avp_micro_direct_wide_hud(AvpAvpGpuState *state,AvpJaguarFramebuffer 
  * hardware-space RMW modifier to the scene, not to individual HUD glyphs.
  * Normal gameplay takes the zero-cost neutral path. */
 
-typedef struct AvpClutPass {AvpJaguarFramebuffer *fb;AvpDamagePresentationBlend blend;const u8 *q;size_t n;int micro;} AvpClutPass;
+typedef struct AvpClutPass {AvpJaguarFramebuffer *fb;AvpDamagePresentationBlend blend;const u8 *q;size_t n;int micro;const AvpR578Clut *fast;} AvpClutPass;
 static void avp_clut_rows(void *arg,unsigned first,unsigned last)
 {
     const AvpClutPass *p=(const AvpClutPass*)arg;
     u32 *px=p->fb->pixels+(size_t)first*p->fb->width;
     const size_t count=(size_t)(last-first)*p->fb->width;
+    if(p->fast){
+        avp_r578_rgb_span(px,count,p->fast,p->q,k_cry_rgb);
+        return;
+    }
     if(p->blend.weight==256u || p->blend.previous==p->blend.current){
         if(p->blend.current){
             if(p->micro)for(size_t i=0;i<count;i++)
@@ -3405,6 +4992,21 @@ static void avp_clut_rows(void *arg,unsigned first,unsigned last)
     }else for(size_t i=0;i<count;i++)
         px[i]=avp_damage_blend_pixel(px[i],p->blend,p->q,p->n);
 }
+/* R579: split the native steady CLUT pass over the established synchronous
+ * raster pool. Small frames, odd widths and explicit serial mode keep the
+ * existing serial dispatcher. The map and validity bytes are read-only. */
+typedef struct AvpR579NativeClutPass {
+    AvpNativeCrySurface *surface;
+    const u8 *q;
+    unsigned width;
+    AvpR577Clut map;
+} AvpR579NativeClutPass;
+static void avp_r579_native_clut_rows(void *arg,unsigned first,unsigned last)
+{
+    AvpR579NativeClutPass *p=(AvpR579NativeClutPass*)arg;
+    avp_r579_native_clut_span(p->surface,(size_t)first*p->width,
+        (size_t)last*p->width,&p->map,p->q,k_cry_rgb);
+}
 static void apply_game_clut(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,int smooth)
 {
     AvpClutPass pass;
@@ -3416,9 +5018,50 @@ static void apply_game_clut(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,int s
     if(!pass.blend.current && (!pass.blend.previous || pass.blend.weight==256u))return;
     /* Per-pixel pure CRY read-modify-write: rows split across the host
      * raster workers give identical output (native size stays inline). */
+    AvpNativeCrySurface *native=r557_for(fb);
+    if(native && (pass.blend.weight==256u || pass.blend.previous==pass.blend.current)){
+        if(state->host_game_micro_optimization && k_cry_rgb_ready && native->count>=4096u){
+            if(pass.blend.current){
+                AvpR579NativeClutPass job;
+                job.surface=native;job.q=state->qconv;job.width=fb->width;
+                avp_r577_clut_init(&job.map,pass.blend.current);
+                avp_native_raster_spans(avp_r579_native_clut_rows,&job,fb,0);
+            }
+            return;
+        }
+        for(size_t i=0;i<native->count;i++){
+            if(avp_native_cry_valid(native,i))avp_r557_blend(native,i,pass.blend.current,k_cry_rgb);
+            else if(pass.blend.current)fb->pixels[i]=state->host_game_micro_optimization && k_cry_rgb_ready ?
+                avp_micro_cry_rmw(fb->pixels[i],pass.blend.current,state->qconv,state->qconv_size,k_cry_rgb) :
+                avp_jaguar_rmw_xrgb8888(fb->pixels[i],pass.blend.current,state->qconv,state->qconv_size);
+        }
+        return;
+    }
     pass.fb=fb;pass.q=state->qconv;pass.n=state->qconv_size;
     pass.micro=state->host_game_micro_optimization && k_cry_rgb_ready;
+    AvpR578Clut fast;
+    pass.fast=NULL;
+    if(pass.micro && (size_t)fb->width*fb->height>=4096u){
+        avp_r578_init(&fast,pass.blend);
+        pass.fast=&fast;
+    }
     avp_raster_spans(avp_clut_rows,&pass,fb->height,fb->width*fb->height);
+}
+
+/* The crop contains the actual GPU world + actor + weapon RGB pixels,
+ * before CLUT, HUD or host effects. Use the existing Software HUD routines
+ * only on that crop; never retrace or rerasterize the world. */
+int avp_gpu_compose_hud_compat_r821(AvpAvpGpuState *state,const AvpWorldScenePacket *scene,
+    int smooth,AvpJaguarFramebuffer *crop){
+    unsigned left,cw;
+    if(!crop||!crop->pixels||!avp_gpu_hud_layout_r821(state,scene,&left,&cw)||
+       crop->width!=cw||crop->height!=scene->height)return 0;
+    state->map_smooth_camera=smooth&&state->have_prev_sim;
+    apply_game_clut(state,crop,smooth);
+    overlay_hud(state,crop,scene->maze,scene->map_width,scene->map_height,
+        scene->camera_x,scene->camera_y,scene->forward_x,scene->forward_y,
+        scene->right_x,scene->right_y,scene->logical_level,NULL,0);
+    return 1;
 }
 
 /* Predator multispectrum output stage: the original $44C8 RDB.DTA
@@ -3472,12 +5115,146 @@ static void avp_pred_vmode_sample_columns(unsigned columns[320],unsigned width,
 typedef struct AvpVmodePass {
     AvpJaguarFramebuffer *fb;unsigned mode;const u8 *q;size_t n;
     unsigned bounds[321],sample_columns[320];
+    int full_resolution,micro;
 } AvpVmodePass;
+/* R576: packed validity spans. Handle partial bytes at worker boundaries;
+ * native words and validity stay intact during terminal RGB presentation. */
+static inline u32 avp_r576_vmode_pack(u32 v,unsigned mode)
+{
+    return mode==6u ? ((v&0xf800u)<<8)|((v&63u)<<10)|((v&0x7c0u)>>3)
+                    : ((v&255u)<<16)|(v&0xff00u)|(v&255u);
+}
+static inline void avp_r576_native_vmode_span(AvpNativeCrySurface *s,
+    size_t i,size_t end,const u8 *q,unsigned mode)
+{
+    u32 *rgb=s->rgb;
+    const u16 *words=s->words;
+    for(;i<end && (i&7u);i++){
+        const u32 v=avp_native_cry_valid(s,i)?words[i]:avp_micro_damage_base(rgb[i],q);
+        rgb[i]=avp_r576_vmode_pack(v,mode);
+    }
+    for(;end-i>=8u;i+=8u){
+        const unsigned mask=s->valid[i/8u];
+        if(mask==255u){
+            for(unsigned j=0;j<8u;j++)rgb[i+j]=avp_r576_vmode_pack(words[i+j],mode);
+        }else if(!mask){
+            for(unsigned j=0;j<8u;j++)rgb[i+j]=avp_r576_vmode_pack(avp_micro_damage_base(rgb[i+j],q),mode);
+        }else{
+            for(unsigned j=0;j<8u;j++){
+                const u32 v=(mask&(1u<<j))?words[i+j]:avp_micro_damage_base(rgb[i+j],q);
+                rgb[i+j]=avp_r576_vmode_pack(v,mode);
+            }
+        }
+    }
+    for(;i<end;i++){
+        const u32 v=avp_native_cry_valid(s,i)?words[i]:avp_micro_damage_base(rgb[i],q);
+        rgb[i]=avp_r576_vmode_pack(v,mode);
+    }
+}
+/* R581: uniform integral scaling at common display widths. Fixed-size
+ * stores let the compiler vectorize without a variable inner loop. Keep
+ * the old exact span expansion for all other widths. */
+static inline void avp_r581_expand_row(u32 *row,const u32 *samples,
+    unsigned spans,unsigned width,const unsigned bounds[321])
+{
+#define AVP_R581_EXPAND(N) case N: \
+    for(unsigned i=0;i<spans;i++){ \
+        const u32 c=samples[i]; \
+        for(unsigned j=0;j<N;j++)row[(size_t)i*N+j]=c; \
+    } return
+    if(width%spans==0u){
+        switch(width/spans){
+            AVP_R581_EXPAND(4);
+            AVP_R581_EXPAND(6);
+            AVP_R581_EXPAND(8);
+            AVP_R581_EXPAND(12);
+            AVP_R581_EXPAND(16);
+        }
+    }
+#undef AVP_R581_EXPAND
+    avp_pred_vmode_expand_row(row,samples,spans,bounds);
+}
+/* R580: RGB-only original-width TOM presentation uses the exact
+ * reciprocal conversion. Preserve two source words for RGB24 and gather
+ * all samples before writing any destination pixel. Native-word surfaces
+ * retain their existing path (Clang benchmark regression with shared helper). */
+static void avp_r580_sampled_vmode_rows(const AvpVmodePass *p,
+    unsigned first,unsigned last)
+{
+    const unsigned w=p->fb->width;
+    const unsigned spans=p->mode==6u?320u:160u;
+    const unsigned scale=w%spans==0u?w/spans:0u;
+    const int fixed=scale==4u||scale==6u||scale==8u||scale==12u||scale==16u;
+    for(unsigned y=first;y<last;y++){
+        u32 *row=p->fb->pixels+(size_t)y*w;
+        u32 samples[320];
+        if(p->mode==6u){
+            for(unsigned i=0;i<320u;i++){
+                if(p->bounds[i]==p->bounds[i+1u])continue;
+                const u32 v=avp_micro_damage_base(row[p->sample_columns[i]],p->q);
+                samples[i]=((v&0xf800u)<<8)|((v&63u)<<10)|((v&0x7c0u)>>3);
+            }
+        }else{
+            for(unsigned i=0;i<160u;i++){
+                if(p->bounds[i]==p->bounds[i+1u])continue;
+                const u32 a=avp_micro_damage_base(row[p->sample_columns[2u*i]],p->q);
+                const u32 b=avp_micro_damage_base(row[p->sample_columns[2u*i+1u]],p->q);
+                samples[i]=((a&255u)<<16)|(a&0xff00u)|(b&255u);
+            }
+        }
+        if(fixed)avp_r581_expand_row(row,samples,spans,w,p->bounds);
+        else avp_pred_vmode_expand_row(row,samples,spans,p->bounds);
+    }
+}
 static void avp_vmode_rows(void *arg,unsigned first,unsigned last)
 {
     const AvpVmodePass *p=(const AvpVmodePass*)arg;
     AvpJaguarFramebuffer *fb=p->fb;
     const unsigned w=fb->width;
+    AvpNativeCrySurface *surface=r557_for(fb);
+    if(p->full_resolution && p->micro && surface){
+        if(p->mode==6u)avp_r576_native_vmode_span(surface,(size_t)first*w,(size_t)last*w,p->q,6u);
+        else avp_r576_native_vmode_span(surface,(size_t)first*w,(size_t)last*w,p->q,2u);
+        return;
+    }
+    if(p->full_resolution && p->micro && !surface){
+        /* R575: QCONV's exact reciprocal table avoids division and the
+         * co-sited VMODE packing is inlined. The native-word path below
+         * remains authoritative whenever its surface is bound. */
+        u32 *row=fb->pixels+(size_t)first*w;
+        const size_t count=(size_t)(last-first)*w;
+        if(p->mode==6u){
+            for(size_t i=0;i<count;i++){
+                const u32 v=avp_micro_damage_base(row[i],p->q);
+                row[i]=((v&0xf800u)<<8)|((v&63u)<<10)|((v&0x7c0u)>>3);
+            }
+        }else{
+            for(size_t i=0;i<count;i++){
+                const u32 v=avp_micro_damage_base(row[i],p->q);
+                row[i]=((v&255u)<<16)|(v&0xff00u)|(v&255u);
+            }
+        }
+        return;
+    }
+    if(p->full_resolution){
+        /* PC enhancement: each destination pixel is its own virtual TOM
+         * sample. RGB24 uses two co-sited virtual words instead of
+         * combining widely separated scene samples (which loses detail).
+         * The hardware-native packed output remains available below. */
+        for(unsigned y=first;y<last;y++){
+            u32 *row=fb->pixels+(size_t)y*w;
+            for(unsigned x=0;x<w;x++){
+                const u32 c=row[x];
+                const u16 word=surface?avp_native_vmode_word(surface,(size_t)y*w+x,p->q,p->n):avp_jaguar_rgb_to_cry_qconv((u8)(c>>16),(u8)(c>>8),(u8)c,p->q,p->n);
+                row[x]=p->mode==6u?avp_jaguar_vmode_rgb16(word):avp_jaguar_vmode_rgb24(word,word);
+            }
+        }
+        return;
+    }
+    if(p->micro && !surface && p->q && p->n>=131072u){
+        avp_r580_sampled_vmode_rows(p,first,last);
+        return;
+    }
     if(p->mode==6u){
         /* The physical TOM line buffer is 320 words wide even when the
          * optional PC world renderer uses a higher host resolution. */
@@ -3485,7 +5262,7 @@ static void avp_vmode_rows(void *arg,unsigned first,unsigned last)
             u32 native[320];
             for(unsigned i=0;i<320u;i++){
                 u32 c=fb->pixels[(size_t)y*w+p->sample_columns[i]];
-                u16 word=avp_jaguar_rgb_to_cry_qconv((u8)(c>>16),(u8)(c>>8),(u8)c,p->q,p->n);
+                u16 word=surface?avp_native_vmode_word(surface,(size_t)y*w+p->sample_columns[i],p->q,p->n):avp_jaguar_rgb_to_cry_qconv((u8)(c>>16),(u8)(c>>8),(u8)c,p->q,p->n);
                 native[i]=avp_jaguar_vmode_rgb16(word);
             }
             avp_pred_vmode_expand_row(fb->pixels+(size_t)y*w,native,320u,p->bounds);
@@ -3499,13 +5276,19 @@ static void avp_vmode_rows(void *arg,unsigned first,unsigned last)
             for(unsigned i=0;i<160u;i++){
                 u32 c0=fb->pixels[(size_t)y*w+p->sample_columns[i*2u]];
                 u32 c1=fb->pixels[(size_t)y*w+p->sample_columns[i*2u+1u]];
-                u16 first_word=avp_jaguar_rgb_to_cry_qconv((u8)(c0>>16),(u8)(c0>>8),(u8)c0,p->q,p->n);
-                u16 second_word=avp_jaguar_rgb_to_cry_qconv((u8)(c1>>16),(u8)(c1>>8),(u8)c1,p->q,p->n);
+                u16 first_word=surface?avp_native_vmode_word(surface,(size_t)y*w+p->sample_columns[i*2u],p->q,p->n):avp_jaguar_rgb_to_cry_qconv((u8)(c0>>16),(u8)(c0>>8),(u8)c0,p->q,p->n);
+                u16 second_word=surface?avp_native_vmode_word(surface,(size_t)y*w+p->sample_columns[i*2u+1u],p->q,p->n):avp_jaguar_rgb_to_cry_qconv((u8)(c1>>16),(u8)(c1>>8),(u8)c1,p->q,p->n);
                 pairs[i]=avp_jaguar_vmode_rgb24(first_word,second_word);
             }
             avp_pred_vmode_expand_row(fb->pixels+(size_t)y*w,pairs,160u,p->bounds);
         }
     }
+}
+/* The same option is used by normal, split-screen and stereo viewports.
+ * Preserve the exact native-width output, including the RGB24 word pairs. */
+static int avp_predator_full_resolution(const AvpAvpGpuState *state,const AvpJaguarFramebuffer *fb)
+{
+    return state && state->host_hud_full_resolution && fb && fb->width>320u;
 }
 static void present_predator_vmode(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb)
 {
@@ -3520,9 +5303,11 @@ static void present_predator_vmode(AvpAvpGpuState *state,AvpJaguarFramebuffer *f
      * columns are invariant across rows for this host frame; each row is
      * read and rewritten only by itself, so host workers may split rows. */
     pass.fb=fb;pass.mode=mode;pass.q=state->qconv;pass.n=state->qconv_size;
+    pass.full_resolution=avp_predator_full_resolution(state,fb);
+    pass.micro=state->host_game_micro_optimization;
     avp_pred_vmode_span_bounds(pass.bounds,fb->width,mode==6u?320u:160u);
     avp_pred_vmode_sample_columns(pass.sample_columns,fb->width,mode);
-    avp_raster_spans(avp_vmode_rows,&pass,fb->height,fb->width*fb->height);
+    avp_native_raster_spans(avp_vmode_rows,&pass,fb,0);
 }
 
 
@@ -3645,7 +5430,7 @@ static void avp_raster_spans(AvpRasterSpanFn fn,void *context,
     AvpRasterPool *p;
     unsigned n;
     long available;
-    if(pixels<640u*480u || total<4u){fn(context,0,total);return;}
+    if(r557_surface || pixels<640u*480u || total<4u){fn(context,0,total);return;}
     available=sysconf(_SC_NPROCESSORS_ONLN);
     if(available<2){fn(context,0,total);return;}
     n=(unsigned long)available<AVP_RASTER_MAX_THREADS ?
@@ -3689,7 +5474,7 @@ static void avp_raster_spans(AvpRasterSpanFn fn,void *context,
     AvpRasterSpan span[16];
     unsigned n=16,launched=0,i;
     SYSTEM_INFO si;
-    if(pixels<640u*480u || total<4u){fn(context,0,total);return;}
+    if(r557_surface || pixels<640u*480u || total<4u){fn(context,0,total);return;}
     GetSystemInfo(&si);
     if(si.dwNumberOfProcessors<2u){fn(context,0,total);return;}
     if(si.dwNumberOfProcessors<n)n=(unsigned)si.dwNumberOfProcessors;
@@ -3710,7 +5495,242 @@ static void avp_raster_spans(AvpRasterSpanFn fn,void *context,
 }
 #endif
 
+/* R607: reuse the synchronous POSIX raster pool for expensive full-resolution
+ * Infrared scenery. Small views and Win32 retain the serial compositor. */
+static void avp_infrared_full_dispatch_r607(u32 *scene,const u32 *mask,const float *depth,
+                                           unsigned width,unsigned height,int mode)
+{
 #ifndef _WIN32
+    const uint64_t pixels=(uint64_t)width*height;
+    if(scene&&mask&&width>=320u&&height>=64u&&pixels>=1920u*1080u&&pixels<=UINT_MAX){
+        AvpInfraredPassR607 pass={.scene=scene,.mask=mask,.wall_depth=depth,
+            .width=width,.height=height,.draw_distance_mode=mode};
+        avp_predator_infrared_prepare_r607(&pass);
+        avp_raster_spans(avp_predator_infrared_rows_r608,&pass,height,(unsigned)pixels);
+        return;
+    }
+#endif
+    avp_predator_infrared_full_r588(scene,mask,depth,width,height,mode);
+}
+
+/* R609: sampled Infrared has independent output rows too. Keep the
+ * proven serial path for smaller views, native surfaces and Win32. */
+static void avp_infrared_sampled_dispatch_r609(u32 *scene,const u32 *mask,const float *depth,
+                                              unsigned width,unsigned height,int mode)
+{
+#ifndef _WIN32
+    const uint64_t pixels=(uint64_t)width*height;
+    if(!r557_surface&&scene&&mask&&(width==2560u||width==3840u)&&height>=64u&&
+       pixels>=2560u*1440u&&pixels<=UINT_MAX){
+        AvpInfraredPassR607 pass={.scene=scene,.mask=mask,.wall_depth=depth,
+            .width=width,.height=height,.draw_distance_mode=mode};
+        avp_predator_infrared_prepare_r607(&pass);
+        avp_raster_spans(avp_predator_infrared_sampled_rows_r611,&pass,height,(unsigned)pixels);
+        return;
+    }
+#endif
+    avp_predator_infrared_fixed_r596(scene,mask,depth,width,height,mode);
+}
+
+/* R559: bind native color plane in worker TLS, partition on complete
+ * validity bytes. Odd-width surfaces keep the established serial path. */
+typedef struct AvpNativeRasterJob {
+    AvpRasterSpanFn fn; void *context; AvpNativeCrySurface *surface; unsigned grain; int wall_enabled;
+} AvpNativeRasterJob;
+static void avp_native_raster_job(void *arg,unsigned first,unsigned last)
+{
+    const AvpNativeRasterJob *j=(const AvpNativeRasterJob *)arg;
+    AvpNativeCrySurface *previous=r557_surface;
+    const int previous_wall=r563_wall_enabled;
+    r557_surface=j->surface;r563_wall_enabled=j->wall_enabled;
+    j->fn(j->context,first*j->grain,last*j->grain);
+    r557_surface=previous;r563_wall_enabled=previous_wall;
+}
+static void avp_native_raster_spans(AvpRasterSpanFn fn,void *context,
+    const AvpJaguarFramebuffer *fb,int columns)
+{
+    AvpNativeCrySurface *surface=r557_for(fb);
+    const unsigned total=columns?fb->width:fb->height;
+    const unsigned grain=columns?8u:1u;
+    const char *serial=getenv("AVP_NATIVE_CRY_SERIAL");
+    if(!surface || (fb->width&7u) || (serial&&serial[0]=='1'&&!serial[1])){
+        avp_raster_spans(fn,context,total,fb->width*fb->height);return;
+    }
+    AvpNativeRasterJob job={fn,context,surface,grain,r563_wall_enabled};
+    r557_surface=NULL;
+    avp_raster_spans(avp_native_raster_job,&job,total/grain,fb->width*fb->height);
+    r557_surface=surface;
+}
+
+#ifndef _WIN32
+int avp_fullscreen_scale_parallel_r613(const uint32_t *src,unsigned sw,unsigned sh,
+    unsigned stride,uint32_t *dst,unsigned dw,unsigned dh,unsigned x,unsigned y,unsigned w,unsigned h)
+{
+    AvpFullscreenScaleR613 pass;
+    if(!avp_fullscreen_scale_init_r613(&pass,src,sw,sh,stride,dst,dw,dh,x,y,w,h))return 0;
+    const uint64_t pixels=(uint64_t)dw*dh;
+    avp_raster_spans(avp_fullscreen_scale_rows_r613,&pass,dh,
+        pixels>UINT32_MAX?UINT32_MAX:(unsigned)pixels);
+    return 1;
+}
+#if defined(__linux__) && defined(__SSE2__) && defined(__x86_64__)
+void avp_vignette_dispatch_r615(AvpVignetteRowsFn fn,void *context,unsigned rows,unsigned pixels)
+{
+    avp_raster_spans(fn,context,rows,pixels);
+}
+typedef struct AvpScanlinePassR614 {
+    AvpPcScanlines settings; uint32_t *pixels;
+    unsigned pitch,width,height; int sparse;
+} AvpScanlinePassR614;
+static void avp_scanline_rows_r614(void *context,unsigned first,unsigned last)
+{
+    const AvpScanlinePassR614 *p=context;
+    avp_micro_scanline_apply_cycle_rows_r614(&p->settings,p->pixels,p->pitch,
+        p->width,p->height,p->sparse,first,last);
+}
+void avp_micro_scanline_parallel_r614(const AvpPcScanlines *s,uint32_t *pixels,
+    unsigned pitch,unsigned width,unsigned height)
+{
+    if(!avp_scanline_active(s)||!pixels||!width||!height||pitch<width||
+       (size_t)height>SIZE_MAX/sizeof(*pixels)/pitch)return;
+    const uint64_t count=(uint64_t)width*height;
+    if(width<1920u||height<1080u||count>UINT32_MAX||
+       ((s->style==AVP_SCAN_HORIZONTAL||s->style==AVP_SCAN_HORIZONTAL_SOFT) &&
+        s->thickness*2u<=s->spacing)){
+        avp_micro_scanline_apply(s,pixels,pitch,width,height);return;
+    }
+    AvpScanlinePassR614 pass={*s,pixels,pitch,width,height,
+        s->style>=AVP_SCAN_VERTICAL && s->thickness<=s->spacing/2u};
+    avp_raster_spans(avp_scanline_rows_r614,&pass,height,(unsigned)count);
+}
+#endif
+#if defined(__linux__)
+void avp_coverage_dispatch_r618(AvpCoveragePassR618 *p,unsigned height,int enabled)
+{
+    const uint64_t count=(uint64_t)p->width*height;
+    if(enabled && p->width>=2560u && height>=1440u && count<=UINT_MAX){
+        avp_raster_spans(avp_coverage_rows_r618,p,height,(unsigned)count);
+    }else avp_coverage_rows_r618(p,0,height);
+}
+void avp_vision_init_dispatch_r620(AvpVisionInitR620 *p,unsigned h)
+{
+    avp_raster_spans(avp_vision_init_rows_r620,p,h,p->width*h);
+}
+static void avp_static_black_rows_r617(void *context,unsigned first,unsigned last)
+{
+    const AvpMicroFrameCopy *p=context;
+    memset(p->dst+(size_t)first*p->width,0,(size_t)(last-first)*p->width*sizeof(uint32_t));
+}
+/* R623: snapshot is immutable until all workers finish. Do not copy before
+ * a complete overwrite; preserve original CRY arithmetic and high-byte
+ * semantics in the no-modifier and missing-QCONV cases. */
+typedef struct AvpGameplayFadeR623 {
+    const uint32_t *src;
+    uint32_t *dst;
+    unsigned width;
+    const uint8_t *q;
+    AvpR577Clut map;
+    const u32 *lut;
+} AvpGameplayFadeR623;
+static void avp_gameplay_fade_rows_r623(void *context,unsigned first,unsigned last)
+{
+    const AvpGameplayFadeR623 *p=context;
+    const size_t start=(size_t)first*p->width;
+    avp_gameplay_fade_span_r751(p->src+start,p->dst+start,(size_t)(last-first)*p->width,p->q,&p->map,p->lut);
+}
+void avp_gameplay_fade_parallel_r623(const uint32_t *snapshot,uint32_t *dst,
+    unsigned width,unsigned height,uint16_t mod,const uint8_t *q,size_t qsize,int black)
+{
+    if(!snapshot||!dst||!width||!height||(uint64_t)width*height>UINT_MAX ||
+       (size_t)height>SIZE_MAX/sizeof(*dst)/width)return;
+    if(black || !mod || !q || qsize<131072u){
+        AvpMicroFrameCopy pass={snapshot,dst,width};
+        avp_raster_spans(black?avp_static_black_rows_r617:avp_micro_frame_copy_rows,
+                         &pass,height,width*height);
+    }else{
+        AvpGameplayFadeR623 pass={.src=snapshot,.dst=dst,.width=width,.q=q};
+        avp_r577_clut_init(&pass.map,mod);
+        u32 *lut=avp_gameplay_fade_lut_r753((size_t)width*height,&pass.map);
+        pass.lut=lut;
+        avp_raster_spans(avp_gameplay_fade_rows_r623,&pass,height,width*height);
+        free(lut);
+    }
+}
+
+/* R622: only RGB snapshots in the existing large-view cache range.
+ * Probe the prefix serially to avoid waking workers for ordinary nonblack
+ * scenery. The exact black check includes all 32 bits of every word. */
+typedef struct AvpWorldZeroR622 {
+    const uint32_t *pixels;
+    unsigned width;
+    atomic_uint nonzero;
+} AvpWorldZeroR622;
+static int avp_world_zero_r622(const uint32_t *p,size_t n)
+{
+    static const uint32_t zero[256]={0};
+    while(n){
+        const size_t k=n<256u?n:256u;
+        if(memcmp(p,zero,k*sizeof(*p)))return 0;
+        p+=k;n-=k;
+    }
+    return 1;
+}
+static void avp_world_zero_rows_r622(void *arg,unsigned first,unsigned last)
+{
+    AvpWorldZeroR622 *p=arg;
+    if(!atomic_load_explicit(&p->nonzero,memory_order_relaxed) &&
+       !avp_world_zero_r622(p->pixels+(size_t)first*p->width,
+                         (size_t)(last-first)*p->width))
+        atomic_store_explicit(&p->nonzero,1u,memory_order_relaxed);
+}
+int avp_static_world_save_parallel_r622(AvpStaticWorldReuse *c,
+    const uint32_t *pixels,size_t count,const uint16_t *words,const unsigned char *valid)
+{
+    if(!c || c->native_mode || c->black_only_filter || words || valid || c->key.width<1920u ||
+       c->key.height<1080u || c->key.width>2560u || c->key.height>1440u ||
+       !c->observed || !pixels || count!=(size_t)c->key.width*c->key.height)
+        return avp_static_world_save_planes(c,pixels,count,words,valid);
+    c->valid=0;c->rgb_black=0;
+    if(avp_world_zero_r622(pixels,8192u)){
+        AvpWorldZeroR622 scan={pixels,c->key.width,ATOMIC_VAR_INIT(0u)};
+        avp_raster_spans(avp_world_zero_rows_r622,&scan,c->key.height,(unsigned)count);
+        if(!atomic_load_explicit(&scan.nonzero,memory_order_relaxed)){
+            c->rgb_black=1;c->valid=1;return 1;
+        }
+    }
+    if(c->capacity<count){
+        uint32_t *p=realloc(c->pixels,count*sizeof(*p));
+        if(!p)return 0;
+        c->pixels=p;c->capacity=count;
+    }
+    AvpMicroFrameCopy pass={pixels,c->pixels,c->key.width};
+    avp_raster_spans(avp_micro_frame_copy_rows,&pass,c->key.height,(unsigned)count);
+    c->valid=1;return 1;
+}
+int avp_static_world_restore_parallel_r617(AvpStaticWorldReuse *c,
+    uint32_t *pixels,size_t count,uint16_t *words,unsigned char *valid)
+{
+    if(!c || c->native_mode || words || c->key.width<1920u || c->key.height<1080u ||
+       c->key.width>2560u || c->key.height>1440u)
+        return avp_static_world_restore(c,pixels,count,words,valid);
+    /* Exactly the existing RGB validation, before any destination write. */
+    if(!c->valid || !pixels || !count || count!=(size_t)c->key.width*c->key.height ||
+       (!c->rgb_black && (!c->pixels || c->capacity<count)))return 0;
+    AvpMicroFrameCopy pass={c->pixels,pixels,c->key.width};
+    /* Keep temporal stores: sprites and CLUT processing consume this surface
+     * immediately. Disjoint rows and synchronous dispatch preserve ownership. */
+    avp_raster_spans(c->rgb_black?avp_static_black_rows_r617:avp_micro_frame_copy_rows,
+                     &pass,c->key.height,(unsigned)count);
+    return 1;
+}
+#endif
+#if defined(__linux__) && defined(__SSE2__) && defined(__x86_64__)
+void avp_micro_frame_copy_cached_r621(const uint32_t *src,uint32_t *dst,unsigned w,unsigned h)
+{
+    AvpMicroFrameCopy pass={src,dst,w};
+    avp_raster_spans(avp_micro_frame_copy_rows,&pass,h,w*h);
+}
+#endif
 void avp_micro_frame_copy_parallel(const uint32_t *src,uint32_t *dst,unsigned w,unsigned h)
 {
     AvpMicroFrameCopy pass={src,dst,w};
@@ -3725,6 +5745,20 @@ void avp_micro_frame_copy_parallel(const uint32_t *src,uint32_t *dst,unsigned w,
 }
 #endif
 
+/* RGB coverage is independent per pixel. Keep native provenance work and
+ * non-Linux targets on the existing serial kernels. */
+static void avp_coverage_run_r618(AvpCoverageOpR618 op,const AvpJaguarFramebuffer *fb,
+    u32 *background,u32 *heat,int enabled)
+{
+    AvpCoveragePassR618 p={fb->pixels,background,heat,fb->width,op};
+#if defined(__linux__)
+    avp_coverage_dispatch_r618(&p,fb->height,enabled && !r557_for(fb));
+#else
+    (void)enabled;
+    avp_coverage_rows_r618(&p,0,fb->height);
+#endif
+}
+
 typedef struct AvpFloorPass {
     AvpAvpGpuState *state;
     AvpJaguarFramebuffer *fb;
@@ -3736,11 +5770,13 @@ typedef struct AvpFloorPass {
     unsigned flat_rotation[256];
     AvpMaze2Occlusion *clear_depth;
     int clear_color_holes;
+    unsigned quad_cache_enabled;
 } AvpFloorPass;
 static void avp_floor_rows(void *arg,unsigned first,unsigned last)
 {
     const AvpFloorPass *p=(const AvpFloorPass*)arg;
     AvpJaguarFramebuffer *fb=p->fb;
+    AvpNativeCrySurface *native=r557_for(fb);
     unsigned x,y;
     if(p->clear_depth)avp_micro_depth_clear_rows(p->clear_depth,first,last);
     for(y=first;y<last;y++){
@@ -3797,7 +5833,12 @@ static void avp_floor_rows(void *arg,unsigned first,unsigned last)
         const unsigned filter_active=p->state &&
             (p->state->host_filter_mask & (1u<<AVP_FILTER_GEOMETRY)) &&
             (p->state->host_filter_mode||p->state->host_aniso>1u);
-        if(!filter_active && p->state && p->state->host_game_micro_optimization){
+        if(!filter_active && p->state && p->state->host_game_micro_optimization && native && !p->clear_color_holes){
+            avp_r562_native_floor_span(native,(size_t)y*fb->width,fb->width,p->maze,p->mw,p->mh,
+                (unsigned)ceiling,wx,wy,wxstep,wystep,p->flat_tex,p->flat_rotation,row_shades,k_cry_rgb);
+            continue;
+        }
+        if(!filter_active && p->state && p->state->host_game_micro_optimization && !native){
             avp_micro_point_floor_row_impl(fb->pixels+(size_t)y*fb->width,fb->width,
                 p->maze,p->mw,p->mh,(unsigned)ceiling,wx,wy,wxstep,wystep,
                 p->flat_tex,p->flat_rotation,row_shades,k_cry_rgb,p->clear_color_holes);
@@ -3819,6 +5860,20 @@ static void avp_floor_rows(void *arg,unsigned first,unsigned last)
         AvpFilterCryFloorBlock floor_block;
         const AvpGpuRgbImage *floor_bound_texture=NULL;
         unsigned floor_block_ready=0u;
+        unsigned floor_quad_ready=0u;
+        unsigned floor_r625_ready=0u;
+        unsigned floor_r627_ready=0u;
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+        unsigned floor_r629_cry_ready=0u,floor_r629_rgb_ready=0u;
+        unsigned floor_r629_rgb_lut_ready=0u,floor_r632_rgb_af_ready=0u;
+        AvpRgbFloorBlockR632 floor_r632_rgb_af;
+        uint8_t floor_r629_rgb_lut[256];
+#endif
+        AvpFloorMagnifiedCache floor_r627={0};
+#if !defined(_WIN32) && UINTPTR_MAX > UINT32_MAX
+        const int floor_r627_magnified=(fabs(wxstep)+fabs(wystep))*128.0<=0.25;
+#endif
+        AvpFilterFloorQuadR566 floor_quad={0};
         /* R389: avoid repeatedly indexing maze cells and flat bindings
          * while several adjacent output pixels occupy the same cell. */
         AvpFloorRowCellCache cell;
@@ -3826,9 +5881,22 @@ static void avp_floor_rows(void *arg,unsigned first,unsigned last)
         const AvpGpuRgbImage *t=NULL;
         const AvpFilterImage *flat_mip=NULL;
         unsigned flat_rotation=0u;
+        /* R573: with finite increments, repeated binary64 addition is
+         * monotone along each axis. Once outside in the direction of
+         * travel, no later sample can re-enter the rectangular maze.
+         * The general/filtered path already leaves invalid pixels intact.
+         * Depth is cleared above, independently of this early exit. */
+        const int skip_outside=p->state && p->state->host_game_micro_optimization &&
+            isfinite(wxstep) && isfinite(wystep);
         for(x=0;x<fb->width;x++,wx+=wxstep,wy+=wystep){
             int cx,cy;u8 flat;
-            if(!avp_gpu_floor_valid_cell(wx,wy,p->mw,p->mh,&cx,&cy))continue;
+            if(!avp_gpu_floor_valid_cell(wx,wy,p->mw,p->mh,&cx,&cy)){
+                if(skip_outside && ((wx<0.0 && wxstep<=0.0) ||
+                   (wx>=(double)p->mw && wxstep>=0.0) ||
+                   (wy<0.0 && wystep<=0.0) ||
+                   (wy>=(double)p->mh && wystep>=0.0)))break;
+                continue;
+            }
             if(avp_floor_row_cell_cache_update(&cell,cx,cy)){
                 const u8 id=cell.flat;
                 t=p->flat_tex[id];
@@ -3871,8 +5939,22 @@ static void avp_floor_rows(void *arg,unsigned first,unsigned last)
                             case 3u:dd=(AvpFilterDerivatives){-wystep,wxstep,-d_yy,d_yx};break;
                             default:break;
                             }
-                            cached_plan=avp_filter_plan(t,flat_mip,dd,
-                                p->state->host_filter_mode,p->state->host_aniso);
+                            const AvpFilterPlan next_plan=
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+                                p->state->host_game_micro_optimization && fb->width>=1920u && fb->height>=1080u && p->state->host_aniso>1u ?
+                                    avp_filter_plan_r631(t,flat_mip,dd,p->state->host_filter_mode,p->state->host_aniso) :
+#endif
+                                    avp_filter_plan(t,flat_mip,dd,p->state->host_filter_mode,p->state->host_aniso);
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+                            /* A single-tap plan has no directional offsets. If
+                             * the bound texture, flat and LOD are identical,
+                             * the existing worker-local preparation is valid. */
+                            if(p->state->host_game_micro_optimization && fb->width>=1920u && fb->height>=1080u &&
+                               cached_texture==t && cached_flat==flat && cached_plan.taps==1u && next_plan.taps==1u &&
+                               cached_plan.level==next_plan.level && cached_plan.bilinear==next_plan.bilinear)
+                                new_plan=0u;
+#endif
+                            cached_plan=next_plan;
                             cached_flat=flat;cached_texture=t;cached_block=block;
                         }
                         plan=cached_plan;
@@ -3884,9 +5966,69 @@ static void avp_floor_rows(void *arg,unsigned first,unsigned last)
                         floor_block_ready=(unsigned)avp_filter_cry_floor_block_prepare(
                             &floor_block,t,flat_mip,plan,1,k_cry_rgb,shade_lut);
                         floor_bound_texture=t;
+                        floor_quad.valid=0u;
+                        floor_r627.valid=0u;
+                        /* Only substantial magnification of an opaque
+                         * single-tap bilinear source can reuse neighbors. */
+                        floor_quad_ready=p->quad_cache_enabled && floor_block_ready && p->state->host_game_micro_optimization &&
+                            filter_bilinear_only && (t->width>128||t->height>128) &&
+                            fabs(wxstep)*floor_block.width<=0.25 && fabs(wystep)*floor_block.height<=0.25;
+#if !defined(_WIN32) && UINTPTR_MAX > UINT32_MAX
+                        floor_r625_ready= floor_block_ready && filter_bilinear_only &&
+                            p->state->host_game_micro_optimization && fb->width>=1280u && fb->height>=720u &&
+                            floor_block.width==128u && floor_block.height==128u;
+                        floor_r627_ready=floor_r625_ready && floor_r627_magnified;
+#if defined(__linux__)
+                        /* R629: preserve the existing fine-sample and quad caches.
+                         * CRY fallback taps use packed channel arithmetic on GCC.
+                         * RGB base-level opaque bilinear textures use a row shade LUT. */
+                        if(p->state->host_game_micro_optimization && fb->width>=1280u && fb->height>=720u){
+#if (defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && defined(__x86_64__) && defined(__SSE2__))
+                            floor_r629_cry_ready=floor_block_ready && !floor_r625_ready && !floor_quad_ready &&
+                                floor_block.width<=4096u && floor_block.height<=4096u;
+#if defined(__clang__)
+                            /* R632: fixed-camera AF8 regressed despite faster isolated taps.
+                             * Keep the SIMD sampler only at the highest AF setting. */
+                            floor_r629_cry_ready= floor_r629_cry_ready && p->state->host_aniso>=16u;
+#endif
+                            if(floor_r629_cry_ready){
+                                for(unsigned tap=0;tap<floor_block.taps;tap++){
+                                    if(!isfinite(floor_block.u_offset[tap]) || !isfinite(floor_block.v_offset[tap]) ||
+                                       fabs(floor_block.u_offset[tap])>1024.0 || fabs(floor_block.v_offset[tap])>1024.0){
+                                        floor_r629_cry_ready=0u;break;
+                                    }
+                                }
+                            }
+#endif
+                            floor_r629_rgb_ready=filter_bilinear_only && !t->cry16 && !t->alpha && t->rgb &&
+                                t->width>=128 && t->height>=128 && t->width<=4096 && t->height<=4096;
+                            /* R632: the general opaque RGB AF path has the same
+                             * row-invariant fog as the existing bilinear fast path.
+                             * CRY mips and alpha textures stay with their own sampler. */
+                            floor_r632_rgb_af_ready=!floor_block_ready && !filter_bilinear_only &&
+                                p->state->host_aniso>1u &&
+                                avp_filter_rgb_floor_prepare_r632(&floor_r632_rgb_af,t,flat_mip,plan) &&
+                                floor_r632_rgb_af.width>=128u && floor_r632_rgb_af.height>=128u;
+                            if((floor_r629_rgb_ready || floor_r632_rgb_af_ready) && !floor_r629_rgb_lut_ready){
+                                avp_r629_rgb_shade(floor_r629_rgb_lut,floor_shade);
+                                floor_r629_rgb_lut_ready=1u;
+                            }
+                        }
+#endif
+#endif
                     }
                     unsigned alpha=255u;
-                    uint32_t c=floor_block_ready ?
+                    uint32_t c=floor_r627_ready ? avp_floor_magnified_sample(&floor_block,&floor_r627,u,v) : floor_r625_ready ? avp_r625_floor_bilinear_128(&floor_block,u,v) : floor_quad_ready ? avp_filter_floor_quad_r566(&floor_block,&floor_quad,u,v) :
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX
+                        floor_r629_cry_ready ? avp_floor_opaque_filter(&floor_block,u,v) :
+                        floor_r629_rgb_ready ? avp_r629_rgb_floor(t,floor_r629_rgb_lut,u,v) :
+                        #if defined(__GNUC__) && !defined(__clang__)
+                        floor_r632_rgb_af_ready && floor_r632_rgb_af.stride==3u && floor_r632_rgb_af.width>=512u && floor_r632_rgb_af.height>=512u ?
+                            avp_r633_rgb_floor(&floor_r632_rgb_af,floor_r629_rgb_lut,u,v) :
+#endif
+                        floor_r632_rgb_af_ready ? avp_r632_rgb_floor(&floor_r632_rgb_af,floor_r629_rgb_lut,u,v) :
+#endif
+                        floor_block_ready ?
                         avp_filter_cry_floor_block_sample(&floor_block,u,v) :
                         avp_filter_sample_prepared_shaded(t,flat_mip,u,v,plan,
                             1,floor_shade,k_cry_rgb,&alpha,shade_lut);
@@ -3907,6 +6049,13 @@ static void avp_floor_rows(void *arg,unsigned first,unsigned last)
                         default:break;
                         }
                     }
+                    if(native && t->cry16 && !t->alpha && t->width>0 && t->height>0){
+                        const u16 word=t->cry16[(size_t)ty*(unsigned)t->width+(unsigned)tx];
+                        avp_r557_store(native,(size_t)y*fb->width+x,
+                            (u16)((word&0xff00u)|row_shades[word&255u]),k_cry_rgb);
+                        continue;
+                    }
+                    if(native)avp_native_cry_set_valid(native,(size_t)y*fb->width+x,0);
                     fb->pixels[(size_t)y*fb->width+x]=
                         t->width>0 && t->height>0
                         ? avp_gpu_host_flat_sample_inbounds(t,(unsigned)tx,(unsigned)ty,
@@ -4017,7 +6166,7 @@ static void avp_filter_preheat_wall_mips(AvpAvpGpuState *state,const u8 *maze,
         unsigned fid=0;
         const AvpGpuRgbImage *t=NULL;
         unsigned slot;
-        if(!seen_wall[code] || !avp_gpu_wall_texture_file(logical_level,(u8)code,&fid) ||
+        if(!seen_wall[code] || !avp_material_wall_texture_file_r874(state,logical_level,(u8)code,&fid) ||
            fid>=74u || !state->panel_tex[fid].rgb)continue;
         slot=fid;
         t=&state->panel_tex[fid];
@@ -4026,7 +6175,7 @@ static void avp_filter_preheat_wall_mips(AvpAvpGpuState *state,const u8 *maze,
             t=&state->host_world_tex[fid];
         if(fid==16u){
             unsigned ni=0;
-            if(avp_gpu_wall_notice_index(logical_level,(u8)code,&ni) && ni<18u){
+            if(avp_material_wall_notice_index_r874(state,logical_level,(u8)code,&ni) && ni<18u){
                 slot=74u+ni;
                 if(state->host_world_tex_enabled && *state->host_world_tex_enabled &&
                    state->host_notice_tex && state->host_notice_tex[ni].rgb)
@@ -4065,21 +6214,32 @@ static double avp_render_clock_ms(void)
 }
 
 static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*fb,const u8*maze,u16 mw,u16 mh,u32 xpos,u32 ypos,u32 angle,int rom_ok,unsigned logical_level,u64 vblank_counter,int smooth_presentation,int debug_immediate,AvpWorldScenePacket *capture
-#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
-    ,uint32_t *hybrid_world_snapshot,size_t hybrid_world_capacity
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+    ,uint32_t *hybrid_world_snapshot,size_t hybrid_world_capacity,
+    AvpHybridRasterRestore hybrid_restore,void *hybrid_opaque,int *hybrid_result
 #endif
 )
 {
     const char *software_timing=getenv("AVP_SOFTWARE_TIMINGS");
-    const int profile=software_timing && software_timing[0]=='1' &&
-                      software_timing[1]=='\0';
+    const char *void_timing=getenv("AVP_VOID_TRACE");
+    const int void_trace=void_timing && !strcmp(void_timing,"1");
+    const char *stage_timing=getenv("AVP_RENDER_STAGE_TRACE");
+    const int stage_trace=stage_timing && !strcmp(stage_timing,"1");
+    const int profile=stage_trace || void_trace || (software_timing && software_timing[0]=='1' &&
+                      software_timing[1]=='\0');
     double stages[7]={0};
+    int report_void=0;
     if(profile)stages[0]=avp_render_clock_ms();
     u8 interp_maze[64u*64u*8u];size_t maze_bytes=(size_t)mw*(size_t)mh*8u;
     if(state)state->map_smooth_camera=smooth_presentation&&state->have_prev_sim;
     unsigned x,y;double px=(double)xpos/65536.0,py=(double)ypos/65536.0;
+    const int capture_requested=capture!=NULL;
+    if(state && !++state->host_world_render_serial)++state->host_world_render_serial;
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+    if(hybrid_result)*hybrid_result=0;
+#endif
     if(capture)avp_world_scene_invalidate(capture);
-    if(state&&state->computer_active){avp_gpu_computer_present(state,fb);return;}
+    if(state&&state->computer_active){avp_static_world_invalidate(state->host_static_world);avp_gpu_computer_present(state,fb);return;}
     ensure_cry_rgb_table();
     if(state && state->host_filter_cache &&
        (state->host_filter_mode==AVP_TEXFILTER_NEAREST_MIP||state->host_aniso>1u) &&
@@ -4090,11 +6250,26 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
             state->host_world_tex_enabled&&*state->host_world_tex_enabled,
             state->qconv,state->qconv_size);
     }
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
-    if(smooth_presentation&&state->have_prev_sim&&maze&&maze_bytes<=sizeof(interp_maze)&&state->prev_maze_size==maze_bytes){if(state->host_game_micro_optimization && isfinite(state->render_alpha))avp_micro_maze_interp(interp_maze,maze,state->prev_maze,maze_bytes,state->render_alpha);else {memcpy(interp_maze,maze,maze_bytes);for(size_t ci=0;ci<(size_t)mw*(size_t)mh;ci++){size_t o=ci*8u;for(unsigned k=6;k<=7;k++){double q=(double)state->prev_maze[o+k]+((double)maze[o+k]-(double)state->prev_maze[o+k])*state->render_alpha;if(q<0)q=0;if(q>255)q=255;interp_maze[o+k]=(u8)(q+0.5);}}}maze=interp_maze;}
-#else
-    if(smooth_presentation&&state->have_prev_sim&&maze&&maze_bytes<=sizeof(interp_maze)&&state->prev_maze_size==maze_bytes){memcpy(interp_maze,maze,maze_bytes);for(size_t ci=0;ci<(size_t)mw*(size_t)mh;ci++){size_t o=ci*8u;for(unsigned k=6;k<=7;k++){double q=(double)state->prev_maze[o+k]+((double)maze[o+k]-(double)state->prev_maze[o+k])*state->render_alpha;if(q<0)q=0;if(q>255)q=255;interp_maze[o+k]=(u8)(q+0.5);}}maze=interp_maze;}
+    if(smooth_presentation&&state->have_prev_sim&&maze&&maze_bytes<=sizeof(interp_maze)&&state->prev_maze_size==maze_bytes){
+#ifndef _WIN32 /* R569: sparse block interpolation, Linux GCC and Clang */
+        if(state->host_game_micro_optimization && isfinite(state->render_alpha))
+            maze=avp_micro_maze_view(interp_maze,maze,state->prev_maze,maze_bytes,state->render_alpha);
+        else
 #endif
+        {
+            memcpy(interp_maze,maze,maze_bytes);
+            for(size_t ci=0;ci<(size_t)mw*(size_t)mh;ci++){
+                size_t o=ci*8u;
+                for(unsigned k=6;k<=7;k++){
+                    double q=(double)state->prev_maze[o+k]+((double)maze[o+k]-(double)state->prev_maze[o+k])*state->render_alpha;
+                    if(q<0)q=0;
+                    if(q>255)q=255;
+                    interp_maze[o+k]=(u8)(q+0.5);
+                }
+            }
+            maze=interp_maze;
+        }
+    }
     avp_filter_preheat_wall_mips(state,maze,mw,mh,logical_level);
     if(profile)stages[1]=avp_render_clock_ms();
     double a=avp_gpu_heading_radians(angle,state&&state->host_continuous_heading);
@@ -4141,7 +6316,6 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
         }
         if(state->host_thermal_capacity>=frame_pixels){
             thermal_pixels=state->host_thermal_pixels;
-            memset(thermal_pixels,0,frame_pixels*sizeof(u32));
         }
     }
     if(state && !state->map_editor_world_only && frame_pixels &&
@@ -4157,15 +6331,94 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
         if(state->host_predator_background_capacity>=frame_pixels)
             background_mask=state->host_predator_background_mask;
     }
+    const int defer_heat_clear_r620=avp_vision_init_eligible_r620(fb->width,fb->height,
+        state->host_game_micro_optimization,r557_for(fb)!=NULL,background_mask,thermal_pixels);
+    if(thermal_pixels && !defer_heat_clear_r620)
+        memset(thermal_pixels,0,frame_pixels*sizeof(u32));
     /* rgb(0,0,0) is the all-zero XRGB word: one memset instead of a
      * per-pixel loop over the (possibly window-sized) frame. */
     const int textured_floor=state->textures_loaded>0 && logical_level>=1u && logical_level<=15u;
     const int filtered_floor=(state->host_filter_mask & (1u<<AVP_FILTER_GEOMETRY)) &&
         (state->host_filter_mode || state->host_aniso>1u);
-    const int defer_color_clear=avp_micro_floor_defer_color_clear(fb->width,fb->height,
+    const int defer_color_clear=!r557_for(fb) && avp_micro_floor_defer_color_clear(fb->width,fb->height,
         state->host_game_micro_optimization,textured_floor,filtered_floor);
-    if(!defer_color_clear)
+    /* Pre-actor, pre-CLUT, pre-HUD snapshot. Exact interpolated maze bytes
+     * include door motion; retail asset reload invalidates explicitly. */
+    int world_action=AVP_WORLD_MISS;
+    double *zbuf=NULL;AvpMaze2Occlusion *occlusion=NULL;
+    AvpNativeCrySurface *world_native=r557_for(fb);
+    const char *native_cache_off=world_native?getenv("AVP_NATIVE_CRY_NO_WORLD_CACHE"):NULL;
+    /* R598: bilinear retail geometry uses deterministic sampling without
+     * mutable mip-chain dependencies. Cache ONLY exact zero RGB worlds in
+     * this mode; nonblack filtered worlds retain their original raster path. */
+    const int black_only_filter=filtered_floor && !world_native &&
+        state->host_filter_mode==AVP_TEXFILTER_BILINEAR && state->host_aniso<=1u;
+    if(!(native_cache_off && !strcmp(native_cache_off,"1")) &&
+       state->host_static_world_allowed && state->host_game_micro_optimization &&
+       !capture_requested && rom_ok && !state->map_editor_world_only &&
+       state->host_stereo_projection_shift==0.0 && (!filtered_floor || black_only_filter) && textured_floor &&
+       (!state->host_world_tex_enabled || !*state->host_world_tex_enabled) &&
+       maze && mw && mh && mw<=64u && mh<=64u && fb->pixels &&
+       fb->width>=1280u && fb->height>=720u && fb->width<=2560u && fb->height<=1440u){
+        const AvpStaticWorldKey key={fb->width,fb->height,mw,mh,xpos,ypos,angle,
+            logical_level,(u32)state->host_continuous_heading,(u32)host_wide,
+            (u32)state->host_extend_draw_distance,(u32)state->host_extend_fog_distance,
+            (u32)state->host_disable_fog};
+        if(!state->host_static_world)
+            state->host_static_world=calloc(1,sizeof(*state->host_static_world));
+        avp_static_world_set_black_only_filter(state->host_static_world,black_only_filter);
+        world_action=avp_static_world_observe_mode(state->host_static_world,&key,maze,maze_bytes,world_native!=NULL);
+        if(world_action==AVP_WORLD_REUSE){
+            if(state->host_wall_depth && state->host_wall_depth_capacity>=fb->width &&
+               state->maze_occlusion.depth && state->maze_occlusion.width==fb->width &&
+               state->maze_occlusion.height==fb->height &&
+#if defined(__linux__)
+               avp_static_world_restore_parallel_r617(state->host_static_world,fb->pixels,frame_pixels,
+#else
+               avp_static_world_restore(state->host_static_world,fb->pixels,frame_pixels,
+#endif
+                   world_native?world_native->words:NULL,world_native?world_native->valid:NULL)){
+                zbuf=state->host_wall_depth;occlusion=&state->maze_occlusion;
+            }else{
+                state->host_static_world->valid=0;world_action=AVP_WORLD_SAVE;
+            }
+        }
+    }else avp_static_world_invalidate(state->host_static_world);
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+    float *audit_depth=NULL;
+    double *audit_columns=NULL;
+    if(hybrid_restore && hybrid_result && capture && hybrid_world_snapshot &&
+       hybrid_world_capacity>=frame_pixels && !world_native && rom_ok &&
+       textured_floor && (!filtered_floor || black_only_filter) && !state->map_editor_world_only &&
+       state->host_wall_depth && state->host_wall_depth_capacity>=fb->width &&
+       state->maze_occlusion.depth && state->maze_occlusion.width==fb->width &&
+       state->maze_occlusion.height==fb->height){
+        const int restored=hybrid_restore(hybrid_opaque,capture,fb,state);
+        if(restored==1){
+            world_action=AVP_WORLD_REUSE;
+            zbuf=state->host_wall_depth;occlusion=&state->maze_occlusion;
+            *hybrid_result=1;
+        }else if(restored==2){
+            /* Audit only: keep all prior CPU depth/color bytes, then run the
+             * independent original rasterizer before drawing any actors. */
+            audit_depth=malloc(frame_pixels*sizeof(*audit_depth));
+            audit_columns=malloc((size_t)fb->width*sizeof(*audit_columns));
+            if(audit_depth && audit_columns){
+                memcpy(audit_depth,state->maze_occlusion.depth,frame_pixels*sizeof(*audit_depth));
+                memcpy(audit_columns,state->host_wall_depth,(size_t)fb->width*sizeof(*audit_columns));
+                memcpy(hybrid_world_snapshot,fb->pixels,frame_pixels*sizeof(*fb->pixels));
+            }else{free(audit_depth);free(audit_columns);audit_depth=NULL;audit_columns=NULL;}
+            memset(capture->columns,0,(size_t)capture->width*sizeof(*capture->columns));
+            capture->occlusion_enabled=0u;
+        }
+    }
+#endif
+    if(world_action!=AVP_WORLD_REUSE){
+    if(!defer_color_clear){
         memset(fb->pixels,0,(size_t)fb->width*(size_t)fb->height*sizeof(*fb->pixels));
+        AvpNativeCrySurface *clear=r557_for(fb);
+        if(clear){memset(clear->words,0,clear->count*sizeof(u16));memset(clear->valid,255,(clear->count+7u)/8u);}
+    }
 
     /* Retail-style floor/ceiling projection.  The presentation surface keeps
        the original 320:228 ratio; host resolution only increases sampling. */
@@ -4174,6 +6427,8 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
     AvpMaze2Occlusion *prepared_depth=NULL;
     if(textured_floor){
         AvpFloorPass pass;
+        const char *floor_quad_opt=getenv("AVP_FLOOR_QUAD_R566");
+        pass.quad_cache_enabled=floor_quad_opt && !strcmp(floor_quad_opt,"1");
         pass.clear_color_holes=defer_color_clear;
         if(state->host_game_micro_optimization && fb->width>=1280u && fb->height>=720u &&
             avp_gpu_maze2_occlusion_ensure(&state->maze_occlusion,fb->width,fb->height))
@@ -4198,16 +6453,18 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
             unsigned id=0;
             /* The panel image set is immutable during the raster workers.
              * A missing/unloaded flat remains transparent to this pass. */
-            pass.flat_tex[f]=avp_gpu_flat_texture_file(logical_level,(u8)f,&id)&&
+            pass.flat_tex[f]=avp_material_flat_texture_file_r874(state,logical_level,(u8)f,&id)&&
                              id<74u&&state->panel_tex[id].rgb
                              ?(state->host_world_tex && state->host_world_tex_enabled &&
                                *state->host_world_tex_enabled && state->host_world_tex[id].rgb
                                ?&state->host_world_tex[id]:&state->panel_tex[id]):NULL;
-            pass.flat_rotation[f]=avp_gpu_flat_texture_rotation(logical_level,(u8)f);
+            pass.flat_rotation[f]=avp_material_flat_texture_rotation_r874(state,logical_level,(u8)f);
             pass.flat_mip[f]=(state->host_filter_mode==AVP_TEXFILTER_NEAREST_MIP ||
                               state->host_aniso>1u) ?
                 avp_filter_cache_lookup(state->host_filter_cache,pass.flat_tex[f]):NULL;
         }
+        if(r557_for(fb))avp_native_raster_spans(avp_floor_rows,&pass,fb,0);
+        else {
 #if defined(__linux__) || (!defined(_WIN32) && defined(__GNUC__) && !defined(__clang__))
         /* R435: combine oblique scaled sampling with dynamic floor bands.
          * Smaller bands on Linux GCC reduce the remaining tail imbalance;
@@ -4223,6 +6480,7 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
         }else
 #endif
         avp_raster_spans(avp_floor_rows,&pass,fb->height,fb->width*fb->height);
+        }
     }else{
         for(y=0;y<fb->height;y++){uint32_t c=y<fb->height/2?rgb(20,22,24):rgb(38,36,32);for(x=0;x<fb->width;x++)fb->pixels[(size_t)y*fb->width+x]=c;}
     }
@@ -4230,7 +6488,6 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
     if(profile)stages[2]=avp_render_clock_ms();
     /* Source-backed wall/door presentation.  Door state bytes are mutated by
        translated MoveDoors at 10 Hz; this renderer only visualizes them. */
-    {double *zbuf=NULL;AvpMaze2Occlusion *occlusion=NULL;
     /* Same logical depth buffer as before; grow only on window resize. */
     if(state->host_wall_depth_capacity<fb->width){
         double *newbuf=(double*)realloc(state->host_wall_depth,
@@ -4240,7 +6497,11 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
     }
     if(state->host_wall_depth_capacity>=fb->width)
         zbuf=state->host_wall_depth;
-    if(!zbuf)return;
+    if(!zbuf){avp_static_world_invalidate(state->host_static_world);
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+        free(audit_depth);free(audit_columns);
+#endif
+        return;}
     if(prepared_depth){occlusion=prepared_depth;}
     else if(avp_gpu_maze2_occlusion_ensure(&state->maze_occlusion,fb->width,fb->height)){
         avp_gpu_maze2_occlusion_clear(&state->maze_occlusion);
@@ -4254,6 +6515,8 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
         pass.zbuf=zbuf;pass.occlusion=occlusion;
         pass.capture=capture;
         if(capture)capture->occlusion_enabled=(unsigned)(occlusion!=NULL);
+        if(r557_for(fb))avp_native_raster_spans(avp_wall_columns,&pass,fb,1);
+        else {
 #ifndef _WIN32
         /* Disjoint 64-column bands limit cache-line boundary sharing while
          * balancing ray lengths and wall heights. Capture-only and hybrid
@@ -4265,9 +6528,48 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
         }else
 #endif
         avp_raster_spans(avp_wall_columns,&pass,fb->width,fb->width*fb->height);
+        }
     }
+    if(world_action==AVP_WORLD_SAVE && occlusion)
+#if defined(__linux__)
+        (void)avp_static_world_save_parallel_r622(
+#else
+        (void)avp_static_world_save_planes(
+#endif
+            state->host_static_world,fb->pixels,frame_pixels,
+            world_native?world_native->words:NULL,world_native?world_native->valid:NULL);
+    }
+    if(world_native && getenv("AVP_NATIVE_CRY_TRACE"))
+        fprintf(stderr,"[R560 world cache] action=%d valid=%d\n",world_action,
+            state->host_static_world?state->host_static_world->valid:0);
+    /* R598 diagnostic: measure the actual world before actors, CLUT and HUD.
+     * No sampled pixel or final composited black percentage is used as proof.
+     * Opt-in only, at most once per second per rendering thread. */
+#ifndef _WIN32
+    if(void_trace){
+        static _Thread_local double last_void_report;
+        const double now=avp_render_clock_ms();
+        if(now-last_void_report>=1000.0){
+            size_t nonblack=0;
+            for(size_t i=0;i<frame_pixels;i++)
+                nonblack+=(fb->pixels[i]&0xffffffu)!=0u;
+            fprintf(stderr,"[Void world] %.0fms level=%u pose=%u,%u,%u size=%ux%u nonblack=%zu/%zu cache=%d native=%d\n",
+                now,logical_level,xpos,ypos,angle,fb->width,fb->height,
+                nonblack,frame_pixels,world_action,world_native!=NULL);
+            last_void_report=now;report_void=1;
+        }
+    }
+#endif
+    if(profile && world_action==AVP_WORLD_REUSE)stages[2]=stages[1];
     if(profile)stages[3]=avp_render_clock_ms();
-#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+    if(audit_depth){
+        *hybrid_result=occlusion &&
+            !memcmp(audit_depth,occlusion->depth,frame_pixels*sizeof(*audit_depth)) &&
+            !memcmp(audit_columns,zbuf,(size_t)fb->width*sizeof(*audit_columns)) &&
+            !memcmp(hybrid_world_snapshot,fb->pixels,frame_pixels*sizeof(*fb->pixels)) ? 2 : -1;
+        free(audit_depth);free(audit_columns);
+    }
     /* R360: same original CPU world pass, BEFORE any actors/effects/HUD.
      * Opt-in only: the normal Software entry point provides no destination.
      * The GPU uses its own scene source tape, NOT these world RGB pixels. */
@@ -4275,18 +6577,49 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
        hybrid_world_capacity>=frame_pixels)
         memcpy(hybrid_world_snapshot,fb->pixels,frame_pixels*sizeof(uint32_t));
 #endif
-    /* Capture the world before any living/nonliving sprites or HUD. The
-     * scratch becomes a foreground protection mask immediately after the
-     * first-person overlay; no extra CLUT/world rendering pass is needed. */
-    if(background_mask)
-        memcpy(background_mask,fb->pixels,frame_pixels*sizeof(u32));
-    if(!state->map_editor_world_only)
-        draw_amp_layer(state,fb,px,py,fx,fy,rx,ry,focal,zbuf,occlusion,smooth_presentation,thermal_pixels,heat_style);
-    /* zbuf belongs to the viewport and is reused on subsequent frames. */
+    /* XRGB high byte is unused by world and OP color writers. Tag scenery
+     * before actors; opaque or blended actor writes replace the tag even
+     * when the resulting RGB is identical. Never expose tags to CLUT/VMODE. */
+    AvpNativeCrySurface *native=r557_for(fb);
+    if(native){
+        if(getenv("AVP_NATIVE_CRY_TRACE")){
+            size_t valid=0,invalid_nonblack=0;
+            for(size_t i=0;i<native->count;i++){
+                if(avp_native_cry_valid(native,i))valid++;
+                else if(native->rgb[i]&0xffffffu)invalid_nonblack++;
+            }
+            fprintf(stderr,"[R558 native CRY] world valid=%zu RGB-only nonblack=%zu\n",valid,invalid_nonblack);
+        }
+        avp_vision_coverage_begin(fb->pixels,frame_pixels);
     }
+    if(background_mask){
+#if defined(__linux__)
+        if(defer_heat_clear_r620){
+            AvpVisionInitR620 init={fb->pixels,thermal_pixels,fb->width};
+            avp_vision_init_dispatch_r620(&init,fb->height);
+        }else
+#endif
+        if(state->host_game_micro_optimization)
+            avp_coverage_run_r618(AVP_COV_TAG_R618,fb,NULL,NULL,1);
+        else avp_vision_coverage_begin(fb->pixels,frame_pixels);
+    }
+    if(!state->map_editor_world_only)
+        draw_amp_layer(state,fb,px,py,fx,fy,rx,ry,focal,zbuf,occlusion,smooth_presentation,thermal_pixels,heat_style,NULL);
+    /* zbuf belongs to the viewport and is reused on subsequent frames. */
 
     if(state->map_editor_world_only)return; /* The same wall/flat raster, without active game entities or HUD. */
 
+    if(background_mask && state->host_game_micro_optimization){
+        avp_coverage_run_r618(AVP_COV_RETAG_R618,fb,background_mask,NULL,1);
+    }else{
+        if(background_mask)
+            avp_vision_coverage_finish(fb->pixels,background_mask,NULL,frame_pixels,0);
+        if(background_mask||thermal_pixels){
+            if(state->host_game_micro_optimization)
+                avp_coverage_run_r618(AVP_COV_TAG_R618,fb,NULL,NULL,1);
+            else avp_vision_coverage_begin(fb->pixels,frame_pixels);
+        }
+    }
     /* Widescreen: a first-person sprite may protrude beyond the original
      * centered 320 columns.  Paint it over the whole host world at the
      * identical Jaguar-native texel scale; HUD remains 4:3 below. */
@@ -4294,16 +6627,22 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
         overlay_first_person_wide(state,fb,vblank_counter,smooth_presentation);
     else
         overlay_first_person_scaled(state,fb,vblank_counter,smooth_presentation);
-    /* Flag all original-pixel changes from the actor/weapon passes BEFORE
-     * the Jaguar CLUT; the HUD pass separately marks its modified pixels. */
-    if(background_mask)
-        for(size_t k=0;k<frame_pixels;k++)
-            background_mask[k]=(background_mask[k]!=fb->pixels[k])?1u:0u;
-    /* Original first-person weapons paint over the scene. Discard heat
-     * records covered by those pixels BEFORE the retail full-frame CLUT;
-     * otherwise a sprite behind the weapon could shine through it. */
-    if(thermal_pixels)
-        avp_thermal_remove_covered(thermal_pixels,fb->pixels,frame_pixels);
+    /* Every actual OP write clears the tag, even for identical RGB.
+     * Filtered sprite alpha and coverage have already been decided by their
+     * rasterizers. Clear heat and protect scenery before the retail CLUT. */
+    if(background_mask||thermal_pixels){
+        if(state->host_game_micro_optimization)
+            avp_coverage_run_r618(AVP_COV_FINISH_R618,fb,background_mask,thermal_pixels,1);
+        else avp_vision_coverage_finish(fb->pixels,background_mask,thermal_pixels,frame_pixels,1);
+    }
+    if(native){
+        if(getenv("AVP_NATIVE_CRY_TRACE")){
+            size_t covered=0;
+            for(size_t i=0;i<native->count;i++)covered+=(native->rgb[i]>>24)==254u;
+            fprintf(stderr,"[R558 native CRY] actor/weapon authoritative writes=%zu\n",covered);
+        }
+        avp_r557_resolve_rgb_writes(native);
+    }
     apply_game_clut(state,fb,smooth_presentation);
     if(profile)stages[4]=avp_render_clock_ms();
     /* False-color compositing comes after the original blue scene filter,
@@ -4314,9 +6653,9 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
      * Converting already-red RGB pixels back to CRY and through RGB16
      * would modify their red/yellow appearance. Protect the HUD below. */
     if(thermal_pixels){
-        for(size_t k=0;k<frame_pixels;k++)if(thermal_pixels[k])
-            thermal_pixels[k]=(thermal_pixels[k]&0xff000000u)|
-                              (fb->pixels[k]&0x00ffffffu);
+        if(state->host_game_micro_optimization)
+            avp_coverage_run_r618(AVP_COV_HEAT_R618,fb,NULL,thermal_pixels,1);
+        else avp_vision_heat_refresh(thermal_pixels,fb->pixels,frame_pixels);
     }
     /* Presentation-only stereo camera rotation and offsets must not shift
      * the scanner/automap: those belong to the authoritative player camera.
@@ -4331,6 +6670,12 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
     }
     /* The retail HUD itself stays centered and 4:3 on a wide host view.
      * Allocate this crop only for the HUD, AFTER the full-width weapon pass. */
+    u32 *hud_coverage=thermal_pixels?thermal_pixels:background_mask;
+    if(avp_gpu_overlay_wide_hud_r850(state,fb,maze,mw,mh,hud_px,hud_py,hud_fx,hud_fy,hud_rx,hud_ry,logical_level,hud_coverage,fb->width)){
+        /* Widescreen artwork and native live ink composed together. */
+    }else if(native && (fb->width!=320u || fb->height!=228u)){
+        r558_overlay_hud(state,fb,maze,mw,mh,hud_px,hud_py,hud_fx,hud_fy,hud_rx,hud_ry,logical_level,host_wide);
+    }else{
     AvpJaguarFramebuffer op_view={0};
     unsigned op_left=0;
     int direct_hud=0;
@@ -4341,7 +6686,7 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
             op_view.width=center_w;op_view.height=fb->height;
             op_left=(fb->width-center_w)/2u;
             direct_hud=avp_micro_direct_wide_hud(state,fb,center_w,op_left,maze,mw,mh,
-                hud_px,hud_py,hud_fx,hud_fy,hud_rx,hud_ry,logical_level,background_mask);
+                hud_px,hud_py,hud_fx,hud_fy,hud_rx,hud_ry,logical_level,hud_coverage);
             const size_t count=(size_t)center_w*fb->height;
             if(!direct_hud && state->host_hud_crop_capacity<count){
                 u32 *newbuf=(u32*)realloc(state->host_hud_crop_pixels,
@@ -4367,7 +6712,7 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
                    fb->pixels+(size_t)row*fb->width+op_left,
                    (size_t)op_view.width*sizeof(u32));
         overlay_hud(state,&op_view,maze,mw,mh,hud_px,hud_py,hud_fx,hud_fy,hud_rx,hud_ry,
-                    logical_level,background_mask?background_mask+op_left:NULL,fb->width);
+                    logical_level,hud_coverage?hud_coverage+op_left:NULL,fb->width);
         if(parallel_crop){
             AvpMicroStridedCopy pass={op_view.pixels,fb->pixels+op_left,
                 op_view.width,op_view.width,fb->width};
@@ -4379,15 +6724,20 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
                    (size_t)op_view.width*sizeof(u32));
         /* Viewport owns the crop scratch; no per-frame heap free. */
     }else overlay_hud(state,fb,maze,mw,mh,hud_px,hud_py,hud_fx,hud_fy,hud_rx,hud_ry,
-                      logical_level,background_mask,fb->width);
+                      logical_level,hud_coverage,fb->width);
+    }
     if(profile)stages[5]=avp_render_clock_ms();
-    /* Original HUD draws before VMODE. Remove heat records that the HUD
-     * covered, then map surviving heat to the native 320-word output. */
-    if(thermal_pixels)avp_thermal_remove_covered(thermal_pixels,fb->pixels,frame_pixels);
+    /* Every HUD path writes the same coverage sentinel; resolve before VMODE.
+     * No RGB-equality test can distinguish a saturated RMW write from a hole. */
+    if(state->host_game_micro_optimization){
+        if(thermal_pixels)
+            avp_coverage_run_r618(AVP_COV_HUD_R618,fb,background_mask,thermal_pixels,1);
+    }else avp_hud_coverage_resolve(thermal_pixels,background_mask,frame_pixels);
     present_predator_vmode(state,fb);
     /* Native RGB16 video line-buffer output has finished. Recolor ONLY
      * scenery samples, leaving HUD, weapon, pickups and all sprites protected.
      * The independent living-character compositor remains last and unchanged. */
+    const int full_vision=avp_predator_full_resolution(state,fb);
     if(background_mask){
         if(background_style==AVP_VISION_ENHANCED_INFRARED){
             /* RE39 R175: wall depth is already cached by the normal renderer;
@@ -4396,17 +6746,46 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
             const AvpMaze2Occlusion *o=state?&state->maze_occlusion:NULL;
             const float *wall_depth=o&&o->depth&&o->width==fb->width&&
                  o->height==fb->height?o->depth:NULL;
-            avp_predator_infrared_background_composite_depth_rgb16(
+            if(full_vision && state->host_game_micro_optimization)
+                avp_infrared_full_dispatch_r607(fb->pixels,background_mask,wall_depth,
+                    fb->width,fb->height,state->host_extend_draw_distance);
+            else if(full_vision)
+                avp_predator_background_composite_full(fb->pixels,background_mask,wall_depth,
+                    fb->width,fb->height,background_style,state->host_extend_draw_distance);
+            else if(state && state->host_game_micro_optimization)
+                avp_infrared_sampled_dispatch_r609(fb->pixels,background_mask,wall_depth,
+                    fb->width,fb->height,state->host_extend_draw_distance);
+            else avp_predator_infrared_background_composite_depth_rgb16(
                 fb->pixels,background_mask,wall_depth,fb->width,fb->height,
                 state?state->host_extend_draw_distance:0);
+        }else if(full_vision && state->host_game_micro_optimization &&
+                 (background_style==AVP_VISION_ENHANCED_ELECTROMAGNETIC||
+                  background_style==AVP_VISION_ENHANCED_THERMAL)){
+            avp_predator_background_blocks_r596(fb->pixels,background_mask,
+                fb->width,fb->height,background_style);
+        }else if(full_vision){
+            avp_predator_background_composite_full(fb->pixels,background_mask,NULL,
+                fb->width,fb->height,background_style,state->host_extend_draw_distance);
+        }else if(state->host_game_micro_optimization &&
+                 (background_style==AVP_VISION_ENHANCED_ELECTROMAGNETIC||
+                  background_style==AVP_VISION_ENHANCED_THERMAL)){
+            avp_predator_background_fixed_r596(fb->pixels,background_mask,
+                fb->width,fb->height,background_style);
         }else{
             avp_predator_background_composite_rgb16(fb->pixels,background_mask,
                 fb->width,fb->height,background_style);
         }
     }
-    if(thermal_pixels)
-        avp_thermal_composite_vmode(thermal_pixels,fb->pixels,fb->width,fb->height,
+    if(thermal_pixels){
+        if(full_vision && state->host_game_micro_optimization)
+            avp_thermal_composite_blocks_r595(thermal_pixels,fb->pixels,frame_pixels,heat_style);
+        else if(full_vision)avp_thermal_composite_full(thermal_pixels,fb->pixels,frame_pixels,heat_style);
+        else if(state->host_game_micro_optimization)
+            avp_thermal_composite_fixed_r596(thermal_pixels,fb->pixels,fb->width,fb->height,
                                     (unsigned)(pred_vision_vmode&6u),heat_style);
+        else avp_thermal_composite_vmode(thermal_pixels,fb->pixels,fb->width,fb->height,
+                                    (unsigned)(pred_vision_vmode&6u),heat_style);
+    }
     /* The translated MAZESCRN fade is owned by the 68000, but the PC
      * renderer composites the HUD after the 3D CLUT pass.  At the completed
      * fade-to-black endpoint the final video signal must be black, including
@@ -4416,6 +6795,48 @@ static void avp_gpu_render_maze_impl(AvpAvpGpuState*state,AvpJaguarFramebuffer*f
         memset(fb->pixels,0,(size_t)fb->width*(size_t)fb->height*sizeof(*fb->pixels));
     if(profile){
         stages[6]=avp_render_clock_ms();
+#ifndef _WIN32
+        /* R624: stage attribution without the full-frame black-pixel scan
+         * performed by AVP_VOID_TRACE. TLS keeps independent views separate. */
+        if(stage_trace){
+            static _Thread_local double sums[6],maxima[6];
+            static _Thread_local unsigned frames,w,h,level,reuses;
+            if(w!=fb->width || h!=fb->height || level!=logical_level){
+                w=fb->width;h=fb->height;level=logical_level;frames=reuses=0;
+                memset(sums,0,sizeof sums);memset(maxima,0,sizeof maxima);
+            }
+            for(unsigned i=0;i<6;i++){
+                const double d=stages[i+1]-stages[i];
+                sums[i]+=d;if(d>maxima[i])maxima[i]=d;
+            }
+            reuses+=(world_action==AVP_WORLD_REUSE);
+            if(++frames==120u){
+                fprintf(stderr,"[Render stage trace] level=%u %ux%u frames=%u cached=%u mean_ms preheat=%.3f flats=%.3f walls_or_cache=%.3f actors_clut=%.3f hud=%.3f post=%.3f max_ms=%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                    level,w,h,frames,reuses,sums[0]/frames,sums[1]/frames,sums[2]/frames,
+                    sums[3]/frames,sums[4]/frames,sums[5]/frames,
+                    maxima[0],maxima[1],maxima[2],maxima[3],maxima[4],maxima[5]);
+                frames=reuses=0;memset(sums,0,sizeof sums);memset(maxima,0,sizeof maxima);
+            }
+        }
+        if(void_trace){
+            static _Thread_local double sums[6],maxima[6];
+            static _Thread_local unsigned frames;
+            for(unsigned i=0;i<6;i++){
+                const double d=stages[i+1]-stages[i];
+                sums[i]+=d;if(d>maxima[i])maxima[i]=d;
+            }
+            frames++;
+            if(report_void){
+                fprintf(stderr,"[Void stages] frames=%u mean_ms preheat=%.3f flats=%.3f walls_or_cache=%.3f actors_clut=%.3f hud=%.3f post=%.3f max_ms=%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                    frames,sums[0]/frames,sums[1]/frames,sums[2]/frames,
+                    sums[3]/frames,sums[4]/frames,sums[5]/frames,
+                    maxima[0],maxima[1],maxima[2],maxima[3],maxima[4],maxima[5]);
+                memset(sums,0,sizeof sums);memset(maxima,0,sizeof maxima);frames=0;
+            }
+        }
+#else
+        (void)report_void;
+#endif
         if(stages[6]-stages[0]>=100.0){
             fprintf(stderr,"[Software frame spike] %ux%u total=%.1fms "
                 "preheat=%.1f flats=%.1f walls=%.1f "
@@ -4459,26 +6880,25 @@ int avp_gpu_trace_world_rays(AvpAvpGpuState *state,
         return 0;
     if(smooth_presentation && state->have_prev_sim &&
        maze_bytes<=sizeof(interp_maze) && state->prev_maze_size==maze_bytes){
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
+#ifndef _WIN32 /* R569: same interpolation as software rendering */
         if(state->host_game_micro_optimization && isfinite(state->render_alpha))
-            avp_micro_maze_interp(interp_maze,maze,state->prev_maze,maze_bytes,state->render_alpha);
-        else {
+            maze=avp_micro_maze_view(interp_maze,maze,state->prev_maze,maze_bytes,state->render_alpha);
+        else
 #endif
-        memcpy(interp_maze,maze,maze_bytes);
-        for(size_t ci=0;ci<(size_t)mw*mh;ci++) {
-            const size_t o=ci*8u;
-            for(unsigned k=6u;k<=7u;k++) {
-                double q=(double)state->prev_maze[o+k]+
-                    ((double)maze[o+k]-(double)state->prev_maze[o+k])*state->render_alpha;
-                if(q<0.0)q=0.0;
-                if(q>255.0)q=255.0;
-                interp_maze[o+k]=(u8)(q+0.5);
+        {
+            memcpy(interp_maze,maze,maze_bytes);
+            for(size_t ci=0;ci<(size_t)mw*mh;ci++) {
+                const size_t o=ci*8u;
+                for(unsigned k=6u;k<=7u;k++) {
+                    double q=(double)state->prev_maze[o+k]+
+                        ((double)maze[o+k]-(double)state->prev_maze[o+k])*state->render_alpha;
+                    if(q<0.0)q=0.0;
+                    if(q>255.0)q=255.0;
+                    interp_maze[o+k]=(u8)(q+0.5);
+                }
             }
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
+            maze=interp_maze;
         }
-#endif
-        }
-        maze=interp_maze;
     }
     a=avp_gpu_heading_radians(angle,state->host_continuous_heading);
     fx=cos(a);fy=sin(a);rx=-fy;ry=fx;
@@ -4522,17 +6942,95 @@ int avp_gpu_trace_world_wire(AvpAvpGpuState *state,
 /* The public Software entry point remains unchanged, with NO allocated
  * capture or GPU work. An opt-in caller can request the same scene ray data
  * alongside software output for a future pixel-parity harness. */
+/* R559: preserve the existing default until the native path is performance
+ * qualified. Optional auto mode selects the original render size only,
+ * without replacing the established micro-optimized path. */
+static int avp_r559_native_requested(const char *opt,const AvpAvpGpuState *state,
+    const AvpJaguarFramebuffer *fb)
+{
+    if(!opt)return 0;
+    if(strcmp(opt,"auto"))return opt[0]=='1' && !opt[1];
+    return state && fb && fb->width==320u && fb->height==228u &&
+        !state->host_game_micro_optimization;
+}
+
+void avp_gpu_render_maze_native_experiment(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+    const u8 *maze,u16 mw,u16 mh,u32 xpos,u32 ypos,u32 angle,
+    int rom_ok,unsigned logical_level,u64 vblank_counter,
+    int smooth_presentation,int debug_immediate)
+{
+    const char *opt=getenv("AVP_NATIVE_CRY_EXPERIMENT");
+    const char *bench=getenv("AVP_NATIVE_CRY_BENCH");
+    const int measure=bench && bench[0]=='1' && !bench[1];
+    const double start=measure?avp_render_clock_ms():0.0;
+    static _Thread_local double sum_ms[2];
+    static _Thread_local unsigned frames[2];
+    u16 *owned=NULL;AvpNativeCrySurface surface={0};
+    AvpNativeCrySurface *previous=r557_surface;
+    const int previous_wall=r563_wall_enabled;
+    const char *wall_opt=getenv("AVP_NATIVE_CRY_WALL_R563");
+    r563_wall_enabled=wall_opt && !strcmp(wall_opt,"1");
+    r557_surface=NULL;
+    if(avp_r559_native_requested(opt,state,fb) && state && fb && fb->pixels &&
+       fb->width>=320u && fb->height>=228u && fb->width<=4096u && fb->height<=2160u &&
+       ((fb->width==320u&&fb->height==228u)||state->host_hud_full_resolution) && rom_ok &&
+       !smooth_presentation && !debug_immediate && !state->computer_active &&
+       !state->map_editor_world_only && !state->host_stereo_projection_shift &&
+       !state->host_vr_hud_anchor_enabled && !state->other_player_count &&
+       !state->hud_fixed_hue && !state->host_filter_mode && state->host_aniso<=1u &&
+       (!state->host_world_tex_enabled || !*state->host_world_tex_enabled) &&
+       !state->host_hires_automap && !state->host_hires_tracker_blips && !state->host_hires_motion_tracker &&
+       !state->host_hires_predator_awa && !state->host_predator_awa_detail &&
+       !avp_predator_background_style(state->host_enhanced_predator_background,player_type,invis_stat,pred_vision_vmode,xtra_c) &&
+       !avp_predator_vision_style_ex(state->host_enhanced_predator_thermal,state->host_enhanced_predator_electromagnetic,
+          state->host_enhanced_predator_infrared,player_type,invis_stat,pred_vision_vmode,xtra_c) && state->textures_loaded &&
+       state->qconv && state->qconv_size>=131072u){
+        const size_t count=(size_t)fb->width*fb->height;
+        if((fb->width!=320u||fb->height!=228u)&&!state->hud_native_tiles)
+            state->hud_native_tiles=malloc(2u*320u*228u*sizeof(u32));
+        if((fb->width==320u&&fb->height==228u)||state->hud_native_tiles){
+            owned=malloc(count*sizeof(u16)+(count+7u)/8u);
+            if(owned){surface=(AvpNativeCrySurface){fb->pixels,owned,(u8*)(owned+count),count};avp_native_cry_begin(&surface);r557_surface=&surface;}
+        }
+    }
+    avp_gpu_render_maze_impl(state,fb,maze,mw,mh,xpos,ypos,angle,
+        rom_ok,logical_level,vblank_counter,smooth_presentation,debug_immediate,NULL
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+        ,NULL,0u,NULL,NULL,NULL
+#endif
+        );
+    if(owned && getenv("AVP_NATIVE_CRY_TRACE")){
+        size_t valid=0;
+        for(size_t i=0;i<surface.count;i++)valid+=(size_t)avp_native_cry_valid(&surface,i);
+        fprintf(stderr,"[R558 native CRY] final valid=%zu/%zu\n",valid,surface.count);
+    }
+    if(measure){
+        unsigned kind=owned!=NULL;
+        sum_ms[kind]+=avp_render_clock_ms()-start;
+        if(++frames[kind]==120u){
+            fprintf(stderr,"[R559 bench] %s 120 frames mean=%.6fms\n",kind?"native":"RGB",sum_ms[kind]/120.0);
+            frames[kind]=0;sum_ms[kind]=0.0;
+        }
+    }
+    r557_surface=previous;r563_wall_enabled=previous_wall;
+    free(owned);
+}
+
+/* Existing entry point retains the original renderer for all other callers. */
 void avp_gpu_render_maze(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     const u8 *maze,u16 mw,u16 mh,u32 xpos,u32 ypos,u32 angle,
     int rom_ok,unsigned logical_level,u64 vblank_counter,
     int smooth_presentation,int debug_immediate)
 {
+    AvpNativeCrySurface *previous=r557_surface;
+    r557_surface=NULL;
     avp_gpu_render_maze_impl(state,fb,maze,mw,mh,xpos,ypos,angle,
         rom_ok,logical_level,vblank_counter,smooth_presentation,debug_immediate,NULL
-#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
-        ,NULL,0u
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+        ,NULL,0u,NULL,NULL,NULL
 #endif
         );
+    r557_surface=previous;
 }
 
 int avp_gpu_render_maze_capture(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
@@ -4543,13 +7041,13 @@ int avp_gpu_render_maze_capture(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
     if(!packet || !state || !fb)return 0;
     avp_gpu_render_maze_impl(state,fb,maze,mw,mh,xpos,ypos,angle,
         rom_ok,logical_level,vblank_counter,smooth_presentation,debug_immediate,packet
-#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
-        ,NULL,0u
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
+        ,NULL,0u,NULL,NULL,NULL
 #endif
         );
     return avp_world_scene_complete(packet);
 }
-#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) || defined(AVP_GL_GAMEPLAY_BUILD)
 /* Two exact captures from ONE Software render: the original ray packet and
  * the world XRGB pixels at the actor/weapon boundary. The latter is solely an
  * overlay-difference reference: the Vulkan world NEVER samples this image. */
@@ -4564,7 +7062,23 @@ int avp_gpu_render_maze_capture_hybrid(AvpAvpGpuState *state,
        world_pixels<(size_t)fb->width*fb->height)return 0;
     avp_gpu_render_maze_impl(state,fb,maze,mw,mh,xpos,ypos,angle,
         rom_ok,logical_level,vblank_counter,smooth_presentation,
-        debug_immediate,packet,world,world_pixels);
+        debug_immediate,packet,world,world_pixels,NULL,NULL,NULL);
+    return avp_world_scene_complete(packet);
+}
+int avp_gpu_render_maze_capture_hybrid_reuse(AvpAvpGpuState *state,
+    AvpJaguarFramebuffer *fb,const u8 *maze,u16 mw,u16 mh,
+    u32 xpos,u32 ypos,u32 angle,int rom_ok,unsigned logical_level,
+    u64 vblank_counter,int smooth_presentation,int debug_immediate,
+    AvpWorldScenePacket *packet,uint32_t *world,size_t world_pixels,
+    AvpHybridRasterRestore restore,void *opaque,int *result)
+{
+    if(result)*result=0;
+    if(!packet||!state||!fb||!world||!result||!fb->width||!fb->height||
+       fb->height>SIZE_MAX/sizeof(uint32_t)/fb->width||
+       world_pixels<(size_t)fb->width*fb->height)return 0;
+    avp_gpu_render_maze_impl(state,fb,maze,mw,mh,xpos,ypos,angle,
+        rom_ok,logical_level,vblank_counter,smooth_presentation,
+        debug_immediate,packet,world,world_pixels,restore,opaque,result);
     return avp_world_scene_complete(packet);
 }
 #endif

@@ -6,6 +6,7 @@
 #include "local_mp_amp_native.h"
 #include "local_mp_doors_native.h"
 #include "local_mp_retail_maps.h"
+#include "local_mp_world_presentation.h"
 
 /* Per-level original-engine state. The map remains owned by the retail-map
  * store, and must stay leased for the full lifetime of every world visit.
@@ -20,10 +21,11 @@ typedef struct AvpMpNativeWorld {
     AvpMpHudWorldState hud_world;
     uint32_t pad_frame_counter; /* original readpad clock, ticked once/world */
     /* PC multiplayer ONLY: the original puddle has one ALTFRAME bit, but
-     * each of up to 20 actors needs an independent contact-entry sound edge.
+     * each of up to 68 actors needs an independent contact-entry sound edge.
      * Keep that bookkeeping inside the owning level world so unrelated
      * sub-levels and subsequent sessions never share acid cue state. */
     AvpMpActorMask acid_contact_masks[AVP_NUM_AMPS];
+    AvpMpWorldPresentationHistory presentation; /* render-only prior tick */
 } AvpMpNativeWorld;
 
 typedef struct AvpMpNativeScope {

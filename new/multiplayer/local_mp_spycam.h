@@ -4,7 +4,7 @@
 #include "local_mp.h"
 #include "local_mp_input.h"
 /* Viewport-owner identity remains separate from the viewed actor. Slots are
- * ordered P1..P4, then P5..P36 bots; the viewer's own slot stays in the ring.
+ * ordered P1..P4, then P5..P68 bots; the viewer's own slot stays in the ring.
  * Input is a rising edge, not a held key. */
 static inline unsigned avp_mp_spycam_cycle(unsigned viewer,unsigned current,
                                            unsigned actors,AvpMpActorMask eligible,int direction)

@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "pc_scale_integer_r749.h"
 
 /* The host's nearest-neighbour window transfer. Integer DDA produces the
  * same floor(x*source_width/output_width) lookup as the previous renderer,
@@ -24,7 +25,8 @@ static inline void avp_pc_scale_nearest32(const uint32_t *src,unsigned sw,unsign
          * once per scale call, avoiding a DDA for each distinct source row.
          * Very wide windows retain the original constant-memory path. */
         unsigned samples[4096];
-        const int mapped=dw<=4096u && sw!=dw;
+        const unsigned factor=avp_scale_integer_factor_r749(sw,dw);
+        const int mapped=!factor && dw<=4096u && sw!=dw;
         unsigned prev_sy=~0u;
         const uint32_t *prev_out=NULL;
         if(mapped){
@@ -46,6 +48,8 @@ static inline void avp_pc_scale_nearest32(const uint32_t *src,unsigned sw,unsign
                 const uint32_t *in=src+(size_t)sy*sw;
                 if(sw==dw){
                     memcpy(out,in,(size_t)dw*sizeof(*out));
+                }else if(factor){
+                    avp_scale_integer_row_r749(in,out,sw,factor);
                 }else if(mapped){
                     for(unsigned x=0u;x<dw;x++)out[x]=in[samples[x]];
                 }else{

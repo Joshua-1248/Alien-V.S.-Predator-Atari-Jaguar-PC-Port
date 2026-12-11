@@ -2,6 +2,7 @@
 #define AVP_LOCAL_MP_SPY_ENTITY_HISTORY_H
 
 #include "amp.h"
+#include "local_mp_world_presentation.h"
 #include "jaguar/avp_gpu/state.h"
 #include <string.h>
 
@@ -10,6 +11,19 @@
  * spy render, exactly as we already do with its door and weapon history.
  * This is presentation-only. Original AMP simulation and single-player are
  * untouched. */
+/* An actor can stop stepping during a death or duct fade. Its last weapon
+ * sample must not be replayed indefinitely, or borrowed across a transfer. */
+typedef struct AvpMpSpyPoseStamp {
+    uint64_t tick;
+    unsigned level;
+} AvpMpSpyPoseStamp;
+
+static inline int avp_mp_spy_pose_matches(AvpMpSpyPoseStamp stamp,
+    unsigned level,uint64_t tick)
+{
+    return tick && stamp.tick==tick && level && stamp.level==level;
+}
+
 typedef struct AvpMpSpyEntityHistory {
     s32 x[AVP_NUM_AMPS],y[AVP_NUM_AMPS];
     u16 angle[AVP_NUM_AMPS];
@@ -18,7 +32,7 @@ typedef struct AvpMpSpyEntityHistory {
 } AvpMpSpyEntityHistory;
 
 static inline void avp_mp_spy_entities_begin(AvpAvpGpuState *viewer,
-    const AvpAvpGpuState *subject,int subject_history_matches_level,
+    const AvpMpWorldPresentationHistory *world,int world_history_matches_tick,
     const AvpAmp *current,u32 (*generation_at)(unsigned),
     AvpMpSpyEntityHistory *saved)
 {
@@ -29,19 +43,15 @@ static inline void avp_mp_spy_entities_begin(AvpAvpGpuState *viewer,
     memcpy(saved->generation,viewer->amp_prev_generation,
            sizeof saved->generation);
     saved->have_prev_sim=viewer->have_prev_sim;
-    if(subject && subject_history_matches_level && subject->have_prev_sim){
-        memcpy(viewer->amp_prev_x,subject->amp_prev_x,
-               sizeof viewer->amp_prev_x);
-        memcpy(viewer->amp_prev_y,subject->amp_prev_y,
-               sizeof viewer->amp_prev_y);
-        memcpy(viewer->amp_prev_angle,subject->amp_prev_angle,
-               sizeof viewer->amp_prev_angle);
-        memcpy(viewer->amp_prev_generation,subject->amp_prev_generation,
+    if(world && world_history_matches_tick){
+        memcpy(viewer->amp_prev_x,world->x,sizeof viewer->amp_prev_x);
+        memcpy(viewer->amp_prev_y,world->y,sizeof viewer->amp_prev_y);
+        memcpy(viewer->amp_prev_angle,world->angle,sizeof viewer->amp_prev_angle);
+        memcpy(viewer->amp_prev_generation,world->generation,
                sizeof viewer->amp_prev_generation);
     }else{
-        /* Headless bots have no private renderer snapshot. The CURRENT
-         * source-world AMP positions are the only honest reference: never
-         * blend them against the observer's unrelated old level. */
+        /* New/inactive worlds have no preceding tick to interpolate from.
+         * Never blend them against stale or unrelated observer data. */
         for(unsigned i=0;i<AVP_NUM_AMPS;i++){
             viewer->amp_prev_x[i]=current[i].xpos;
             viewer->amp_prev_y[i]=current[i].ypos;

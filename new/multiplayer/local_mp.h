@@ -5,19 +5,17 @@
 #include <stdint.h>
 
 /* This is PC-only state. No original Jaguar globals, symbols or objects. */
-#define AVP_LOCAL_MP_MAX_PLAYERS 4u /* human input and viewports */
-#define AVP_LOCAL_MP_MAX_BOTS 32u
-#define AVP_LOCAL_MP_MAX_ACTORS (AVP_LOCAL_MP_MAX_PLAYERS+AVP_LOCAL_MP_MAX_BOTS)
+#include "local_mp_capacity.h"
 /* Preserve all existing F2 setting row IDs; append the shared Marine shotgun
  * option as an F2 Modifiers-only presentation row. */
-#define AVP_LOCAL_MP_ROWS 104u
+#define AVP_LOCAL_MP_ROWS 168u
+/* R582: append bot 33..64 selectors; original 0..103 IDs stay stable. */
+#define AVP_LOCAL_MP_BOT_SPECIES_33_ROW 104u
+#define AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW 136u
 #define AVP_LOCAL_MP_MARINE_SHOTGUN_ROW 103u
 #define AVP_LOCAL_MP_BOT_SPECIES_17_ROW 70u
 #define AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW 86u
 #define AVP_LOCAL_MP_BOT_LAST_ROW (AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW+16u)
-#define AVP_MP_ACTOR_BIT(slot) (UINT64_C(1) << (slot))
-#define AVP_MP_ACTOR_VALID_MASK (AVP_MP_ACTOR_BIT(AVP_LOCAL_MP_MAX_ACTORS)-UINT64_C(1))
-typedef uint64_t AvpMpActorMask;
 #define AVP_MP_CUSTOM_LEVEL 16u /* PC-only session identity; source art remains mapped explicitly. */
 #define AVP_LOCAL_MP_CUSTOM_NAME_ROW 50u
 #define AVP_LOCAL_MP_CUSTOM_LOAD_ROW 51u
@@ -78,10 +76,11 @@ typedef struct AvpLocalMpSetup {
     unsigned game_mode; /* Co-op default; PC-local deathmatch is opt-in. */
     unsigned dm_score_limit; /* 0=None, otherwise kills. */
     unsigned dm_time_limit; /* 0=None, otherwise minutes. */
-    unsigned dm_fast_movement; /* Deathmatch only; native speed/acceleration x2. */
+    unsigned dm_fast_movement; /* Deathmatch movement step: 0..3 = 1x..4x. */
     unsigned dm_fast_equip; /* Deathmatch only: faster original-weapon presentation. */
     unsigned dm_enemies; /* Default 0: no hostile NPCs in Deathmatch. */
     unsigned dm_level;
+    unsigned prototype_april_r877; /* native session namespace, not a level index */
     unsigned level_explicit; /* F2 user changed Level Select; do not override default co-op. */
     unsigned custom_session_id; /* 0 retail, 16 custom; never index retail arrays with 16. */ /* 1..15 retail, 16 = PC-only custom map, not a Jaguar LEVELS index. */
     char custom_map_stem[96]; /* safe filename stem, selected by map browser. */

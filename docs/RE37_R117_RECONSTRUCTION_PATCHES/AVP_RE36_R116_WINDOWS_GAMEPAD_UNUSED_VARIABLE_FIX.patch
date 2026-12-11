@@ -1,0 +1,15 @@
+--- a/new/multiplayer/tests/test_local_mp_gamepads.c
++++ b/new/multiplayer/tests/test_local_mp_gamepads.c
+@@ -19,11 +19,11 @@
+ int main(void)
+ {
+     AvpMpPadReader r;
+-    AvpMpControllerSample out;
+     memset(&r,0,sizeof(r));r.fd=-1;
+     CHECK(!avp_mp_pad_reader_open(&r,""));
+ #ifndef _WIN32
+     {
++        AvpMpControllerSample out;
+         int fds[2],flags;
+         CHECK(!avp_mp_pad_reader_open(&r,"/dev/null")); /* Not a joystick. */
+         CHECK(pipe(fds)==0);

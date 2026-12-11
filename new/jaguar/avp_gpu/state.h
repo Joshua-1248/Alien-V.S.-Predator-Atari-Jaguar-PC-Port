@@ -2,8 +2,10 @@
 #define AVP_JAGUAR_AVP_GPU_STATE_H
 
 #include "avp_types.h"
+#include "../../multiplayer/local_mp_capacity.h"
 #include "amp.h"
 #include "jaguar/avp_gpu/bridge.h"
+#include "hires_aperture_r869.h"
 #include "jaguar/avp_gpu/hires_sprite_pack.h"
 #include "jaguar/avp_gpu/texture_filter.h"
 #include "jaguar/avp_gpu/sprite_scratch.h"
@@ -31,11 +33,11 @@ typedef struct AvpGpuOtherPlayer {
     s32 x, y;
     u16 angle, creature, animation, frame;
 } AvpGpuOtherPlayer;
-#define AVP_GPU_OTHER_PLAYERS_MAX  (35u + 128u) /* 36 actors incl. viewer, plus corpses. */
+#define AVP_GPU_OTHER_PLAYERS_MAX (AVP_LOCAL_MP_MAX_ACTORS-1u+AVP_MP_CORPSE_LIMIT)
 /* Local-multiplayer same-level player contacts for the automap and Marine
  * tracker. Never changes original automap reveal data or enemy AMP slots. */
 typedef struct AvpGpuMapTeammate { u32 x, y; } AvpGpuMapTeammate;
-#define AVP_GPU_MAP_TEAMMATES 19u /* Other members in 4-human + 16-bot session. */
+#define AVP_GPU_MAP_TEAMMATES (AVP_LOCAL_MP_MAX_ACTORS-1u) /* Every other live actor. */
 
 typedef struct AvpAvpGpuState {
     AvpGpuOtherPlayer other_players[AVP_GPU_OTHER_PLAYERS_MAX];
@@ -54,6 +56,8 @@ typedef struct AvpAvpGpuState {
     /* Optional PC world-only high-resolution textures. These borrowed pointers
      * are shared by local co-op view copies and Map Maker views. */
     const AvpGpuRgbImage *host_world_tex;
+    const AvpHiresApertureR869 *host_world_apertures_r869;
+    const AvpHiresApertureR869 *host_native_apertures_r890; /* borrowed from the mounted prototype pack */
     const AvpGpuRgbImage *host_notice_tex;
     const AvpGpuExternalSprites *host_external_sprites;
     const int *host_world_tex_enabled;
@@ -78,6 +82,7 @@ typedef struct AvpAvpGpuState {
     unsigned char host_hud_full_resolution;
     unsigned char host_replace_hud_static; /* per-pass, never serialized */
     unsigned char host_hires_automap,host_hires_tracker_blips,host_hires_predator_awa;
+    unsigned char host_hires_motion_tracker;
     unsigned char host_predator_awa_detail;
     /* Set only for the current eligible output frame; a half-native split
      * viewport must never suppress its original blips/waveform. */
@@ -113,6 +118,7 @@ typedef struct AvpAvpGpuState {
     u8 *fp_img[52];
     size_t fp_size[52];
     u8 fp_pal[52][208][3];
+    u16 fp_pal_cry[52][208]; /* R558: authoritative retail palette words. */
     unsigned char fp_pal_valid[52];
     int textures_loaded;
 
@@ -291,6 +297,7 @@ typedef struct AvpAvpGpuState {
     int map_editor_world_only; /* PC Map Maker: native walls/flats, no gameplay overlays. */
     double map_editor_pitch; /* PC editor only, shifts projection horizon */
     int host_continuous_heading; /* PC enhancement only; retail rendering remains integer */
+    int host_widescreen_hud; /* R850: independent 427x200 anchored HUD; no Jaguar state modified. */
     int host_widescreen_fov; /* Host-only: additional 3D columns, never a gameplay/ROM rule. */
     double host_stereo_projection_shift; /* Off-axis image-plane tangent; 0 for original Jaguar. */
     int host_vr_hud_anchor_enabled; /* Stereo: HUD/tracker position belongs to original player. */
@@ -307,6 +314,15 @@ typedef struct AvpAvpGpuState {
     size_t host_thermal_capacity;
     u32 *host_predator_background_mask; /* R166 scratch: scenery snapshot then 0=world, 1=foreground. */
     size_t host_predator_background_capacity;
+    /* R527: private single-player world snapshot, never borrowed. */
+    struct AvpStaticWorldReuse *host_static_world;
+    int host_static_world_allowed;
+    /* Host presentation only: every maze render invalidates old depth ownership. */
+    u64 host_world_render_serial;
+    /* Borrowed 12 x 512-byte April material tables. NULL for retail.
+     * Lifetime is the native prototype gameplay session. */
+    const u8 *host_prototype_material_r874;
+    unsigned host_prototype_group_r889; /* 1 April, 2 Alpha, 3 October; 0 retail. */
 } AvpAvpGpuState;
 
 void avp_gpu_state_init(AvpAvpGpuState *state);

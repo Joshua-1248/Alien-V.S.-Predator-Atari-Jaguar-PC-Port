@@ -58,6 +58,10 @@ typedef struct AvpFilterPlan {
 AvpFilterPlan avp_filter_plan(const AvpGpuRgbImage *source,
                               const AvpFilterImage *mips,AvpFilterDerivatives dd,
                               unsigned mode,unsigned aniso);
+/* R631: exact sub-texel shortcut, called only by opt-in host paths. */
+AvpFilterPlan avp_filter_plan_r631(const AvpGpuRgbImage *source,
+                              const AvpFilterImage *mips,AvpFilterDerivatives dd,
+                              unsigned mode,unsigned aniso);
 uint32_t avp_filter_sample_prepared(const AvpGpuRgbImage *source,
                             const AvpFilterImage *mips,double u,double v,
                             AvpFilterPlan plan,int wrap,int shade,
@@ -88,6 +92,27 @@ int avp_filter_cry_wall_column_prepare(AvpFilterCryWallColumn *column,
     const uint32_t *cry_rgb,const uint8_t shade_lut[256]);
 uint32_t avp_filter_cry_wall_column_sample(
     const AvpFilterCryWallColumn *column,double v);
+/* R565: local two-row cache of unrounded horizontal bilinear sums.
+ * Initialize for each prepared opaque single-tap clamped column. */
+typedef struct AvpFilterWallRowSum {
+    unsigned row,r,g,b;
+} AvpFilterWallRowSum;
+typedef struct AvpFilterWallRowCache {
+    AvpFilterWallRowSum slot[2];
+} AvpFilterWallRowCache;
+uint32_t avp_filter_cry_wall_column_cached_r565(
+    const AvpFilterCryWallColumn *column,AvpFilterWallRowCache *cache,double v);
+/* R568: horizontal anisotropic footprint, shared V across all taps.
+ * Cache exact horizontal sums per source row and tap; reset per column. */
+typedef struct AvpFilterWallAfRowR568 {
+    unsigned row;
+    unsigned r[16],g[16],b[16];
+} AvpFilterWallAfRowR568;
+typedef struct AvpFilterWallAfCacheR568 {
+    AvpFilterWallAfRowR568 slot[2];
+} AvpFilterWallAfCacheR568;
+uint32_t avp_filter_cry_wall_horizontal_af_r568(
+    const AvpFilterCryWallColumn *column,AvpFilterWallAfCacheR568 *cache,double v);
 /* R314: on a floor/ceiling scanline, a plan and source mip remain fixed
  * across nearby pixels. Bind opaque CRY16 input and exact
  * anisotropic offsets once per plan block, then vary only the per-pixel UV.
@@ -105,6 +130,15 @@ int avp_filter_cry_floor_block_prepare(AvpFilterCryFloorBlock *block,
     const uint8_t shade_lut[256]);
 uint32_t avp_filter_cry_floor_block_sample(
     const AvpFilterCryFloorBlock *block,double u,double v);
+/* R566: per-row cache of the shaded 2x2 bilinear neighborhood. Reset
+ * whenever source, mip, shade or prepared block changes. Single tap only. */
+typedef struct AvpFilterFloorQuadR566 {
+    int x,y;
+    unsigned valid;
+    uint32_t c[4];
+} AvpFilterFloorQuadR566;
+uint32_t avp_filter_floor_quad_r566(const AvpFilterCryFloorBlock *block,
+    AvpFilterFloorQuadR566 *cache,double u,double v);
 uint32_t avp_filter_sample(const AvpGpuRgbImage *source,const AvpFilterImage *mips,
                             double u,double v,AvpFilterDerivatives dd,
                             unsigned mode,unsigned aniso,int wrap,int shade,
@@ -116,6 +150,16 @@ void avp_filter_hud_replay(uint32_t *host,unsigned w,unsigned h,
                            const uint32_t *before,const uint32_t *after,
                            const AvpHudRmwOps *ops,AvpHudRmwApply apply,void *context,
                            uint32_t *background_mask,unsigned background_stride);
+/* Opt-in only for deterministic, side-effect-free ink callbacks. */
+void avp_filter_hud_replay_r598(uint32_t *host,unsigned w,unsigned h,
+                           const uint32_t *before,const uint32_t *after,
+                           const AvpHudRmwOps *ops,AvpHudRmwApply apply,void *context,
+                           uint32_t *background_mask,unsigned background_stride,int zero_reuse);
+/* R624: use only with the renderer's pure, deterministic ink callback. */
+void avp_filter_hud_replay_r624(uint32_t *host,unsigned w,unsigned h,
+                           const uint32_t *before,const uint32_t *after,
+                           const AvpHudRmwOps *ops,AvpHudRmwApply apply,void *context,
+                           uint32_t *background_mask,unsigned background_stride,int zero_reuse,int balance_rows);
 #ifdef __cplusplus
 }
 #endif

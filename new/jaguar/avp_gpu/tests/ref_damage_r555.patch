@@ -1,0 +1,43 @@
+--- jag_machine.c
++++ jag_machine.c
+@@ -864,6 +864,7 @@
+       return (byte>>sh)&((1u<<bpp)-1u); }
+ }
+ 
++extern void r555_observe(uint64_t field,uint16_t dst,uint16_t ink,uint16_t actual,int injected);
+ static void op_bitmap(JagMachine *m,uint32_t addr,uint64_t p0,uint64_t p1,uint64_t p2,int scaled)
+ {
+     unsigned height=(unsigned)((p0>>14)&0x3FFu);
+@@ -884,6 +885,13 @@
+      * ordinary BITOBJ remains active only with HEIGHT>0.  Preserve the
+      * vertical-step/write-back logic and the unresolved field timing. */
+     if(m->vc<ypos||(height==0u&&(!scaled||((p2>>16)&0xFFu)==0u)))return;
++    if(m->frames>=2600u && m->frames<2640u){
++        static uint64_t seen[0x1000];
++        unsigned slot=(addr>>3)&0xfffu;
++        if(seen[slot]!=m->frames){seen[slot]=m->frames;
++            fprintf(stdout,"OP field=%llu vc=%u addr=%06x depth=%u rmw=%u trans=%u index=%u clut0=%04x clut1=%04x data=%06x width=%u height=%u\n",(unsigned long long)m->frames,m->vc,addr,depth,rmw,trans,index,m->clut[0],m->clut[1],data,n,height);
++        }
++    }
+     if(depth==4u||depth==5u){
+         m->op_deep_bitmap_visits++;
+         if((p1>>48)&1u)m->op_deep_release_visits++;
+@@ -914,7 +922,17 @@
+             if(bpp==24u){op_put_rgb24(m,x,raw);continue;}
+             if(trans&&raw==0u)continue;   /* p.7/p.19: colour zero, 1..16 bpp */
+             if(bpp<=8u)raw=m->clut[(((index>>(bpp-1u))<<bpp)|raw)&255u];
+-            op_put(m,x,(uint16_t)raw,rmw);
++            if(addr==0x7600u && rmw && depth==0u && m->frames>=2600u && m->frames<2632u && x>=0 && x<720){
++                /* Diagnostic only: leave first 5 fields natural, then
++                 * substitute a selected pain ink at the OP input. Guest
++                 * RAM, CLUT and descriptor remain untouched. */
++                static const uint16_t inks[]={0x0f00u,0x1e08u,0x783cu,0xff00u,0xc83cu,0x4708u,0x4778u};
++                int injected=m->frames>=2605u;
++                uint16_t ink=injected?inks[(m->frames-2605u)%7u]:(uint16_t)raw;
++                uint16_t previous=m->lbuf[m->lbuf_write][x];
++                op_put(m,x,ink,rmw);
++                r555_observe(m->frames,previous,ink,m->lbuf[m->lbuf_write][x],injected);
++            }else op_put(m,x,(uint16_t)raw,rmw);
+         }
+         /* TOM Rev.8 pp.15,18: VP+1 odd selects interlaced video.
+          * An unscaled object consumes TWO source rows per displayed line

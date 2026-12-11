@@ -65,6 +65,14 @@ int main(void)
       }
       assert(contact_seen==1&&spray_seen==1&&movement_seen==1);
     }
+    assert(!avp_pc_video_queen_kill_score(v));
+    {int seen=0;for(int i=0;i<menu_count(v);i++)if(menu_id(v,i)==210)seen++;
+     assert(seen==1);}
+    v->menu_index=210;menu_adjust(v,1);assert(avp_pc_video_queen_kill_score(v));
+    v->cfg.queen_kill_score=0;load_settings(v);assert(avp_pc_video_queen_kill_score(v));
+    menu_adjust(v,-1);assert(!avp_pc_video_queen_kill_score(v));
+    v->cfg.queen_kill_score=1;load_settings(v);assert(!avp_pc_video_queen_kill_score(v));
+    puts("PASS: Queen score F12 Enhancements default OFF and persistent toggle");
     /* Existing R59 setting remains an independent toggle. */
     v->menu_index=174;
     menu_adjust(v,1);

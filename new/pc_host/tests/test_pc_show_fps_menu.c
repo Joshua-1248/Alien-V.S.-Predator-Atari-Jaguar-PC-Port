@@ -17,7 +17,9 @@ void avp_pc_audio_set_mix(unsigned music,unsigned sfx,unsigned ambience,
  (void)music_on;(void)ambience_on;(void)hissing_on;}
 void avp_pc_audio_set_speaker_mode(unsigned mode,unsigned subwoofers)
 {(void)mode;(void)subwoofers;}
-s16 cur_level=1;
+s16 cur_level=1,player_type=0;
+u32 x_pos,y_pos,centre_angle;
+u64 avp_pc_now_ns(void){return 1000000000ull;}
 void avp_mazescrn_set_facehug_shake_pain_sounds(int enabled){(void)enabled;}
 void avp_player_set_facehug_pain_sounds(int enabled){(void)enabled;}
 void avp_player_set_pain_sounds(int enabled){(void)enabled;}
@@ -69,7 +71,7 @@ unsigned avp_pc_prototype_textures_apply_search(AvpPcPrototypeTextures *s,
     char *e,size_t f)
 {(void)s;(void)g;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
 
-int main(void)
+int main(int argc,char **argv)
 {
     AvpPcVideo *v=calloc(1,sizeof *v);
     FILE *f; char line[256];int saved=0;
@@ -115,6 +117,28 @@ int main(void)
 #endif
         v->cheat_target=0u;
     }
+    /* R869: level actions and rapid fire use independent target routing. */
+    for(unsigned j=0;j<3;j++){
+        int row=-1;for(int i=0;i<(int)(sizeof(cheat_items)/sizeof(cheat_items[0]));i++)if(cheat_items[i]==212+(int)j)row=i;
+        assert(row>=0);v->menu_page=MENU_CHEATS_NEW;v->menu_cursor=row;
+        v->cheat_target=0;menu_choose(v);
+        if(j<2){unsigned a=j?AVP_PC_ACTION_ACTIVATE_EGGS:AVP_PC_ACTION_OPEN_ALL_DOORS;assert(avp_pc_video_take_actions(v)==a);
+#ifdef AVP_LOCAL_MULTIPLAYER
+            v->cheat_target=2;menu_choose(v);assert(avp_pc_video_take_actions(v)==0);assert(avp_pc_video_take_local_mp_cheat_actions(v,2)==a);
+#endif
+        }else{assert(avp_pc_video_rapid_fire(v,0));assert(!avp_pc_video_rapid_fire(v,2));v->cheat_target=2;menu_choose(v);assert(avp_pc_video_rapid_fire(v,2));menu_choose(v);assert(!avp_pc_video_rapid_fire(v,2));v->cheat_target=0;menu_choose(v);assert(!avp_pc_video_rapid_fire(v,0));}
+    }
+    {
+        int row=-1;for(int i=0;i<(int)(sizeof(cheat_items)/sizeof(cheat_items[0]));i++)if(cheat_items[i]==215)row=i;
+        assert(row>=0);v->menu_page=MENU_CHEATS_NEW;v->menu_cursor=row;
+        v->cheat_target=0;menu_choose(v);assert(avp_pc_video_take_actions(v)==AVP_PC_ACTION_SECURITY_99);
+#ifdef AVP_LOCAL_MULTIPLAYER
+        for(unsigned p=1;p<4;p++){v->cheat_target=p;menu_choose(v);assert(avp_pc_video_take_actions(v)==0);assert(avp_pc_video_take_local_mp_cheat_actions(v,p)==AVP_PC_ACTION_SECURITY_99);}
+#endif
+        puts("PASS R879 security 99 F12 target routing");
+    }
+    v->cheat_target=0;
+    if(argc>1 && !strcmp(argv[1],"--r869-only")){free(v);puts("PASS R869 F12 target routing, open doors, activate eggs, independent Rapid Fire toggles");return 0;}
     assert(!v->cfg.show_fps);
     v->menu_page=MENU_VIDEO;
 #ifdef AVP_LOCAL_MULTIPLAYER

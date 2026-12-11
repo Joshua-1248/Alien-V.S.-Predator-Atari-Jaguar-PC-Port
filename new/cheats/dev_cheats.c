@@ -6,6 +6,7 @@
 #include "mazescrn.h"
 #include "collectables.h"
 #include "doors.h"
+#include "../prototype_levels/prototype_access_r878.h"
 
 static AvpNewHealthMode health_mode;
 static int infinite_ammo;
@@ -33,7 +34,16 @@ void avp_dev_cheats_tracker_borrowed_restore(int borrowed){tracker_cheat_borrowe
 void avp_dev_cheats_tracker_collected(void){tracker_cheat_borrowed=0;}
 void avp_dev_cheats_tracker_restored(void){tracker_cheat_borrowed=0;}
 
-void avp_dev_cheats_adjust_security(int delta){if(player_type==PT_HUMAN){int level=(int)acs_level+delta;if(level<0)level=0;if(level>10)level=10;acs_level=(u8)level;}}
+void avp_dev_cheats_adjust_security(int delta){if(avp_april_access_active_r878()){avp_april_access_adjust_r878(delta,delta);acs_level=(u8)avp_april_access_display_r878();return;}if(player_type==PT_HUMAN){int level=(int)acs_level+delta;if(level<0)level=0;if(level>10)level=acs_level>10u?(delta<0?level:acs_level):10;acs_level=(u8)level;}}
+
+/* R879: explicit cheat, not a change to original clearance progression. */
+void avp_dev_cheats_security_99(void)
+{
+    if(avp_april_access_active_r878()){
+        (void)avp_april_access_set_r878((AvpAprilAccessR878){99,99});
+        acs_level=(u8)avp_april_access_display_r878();
+    }else if(player_type==PT_HUMAN)acs_level=99u;
+}
 
 void avp_dev_cheats_restore_health(void)
 {

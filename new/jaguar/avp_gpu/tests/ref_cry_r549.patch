@@ -1,0 +1,23 @@
+--- jag_machine.c
++++ jag_machine.c
+@@ -864,6 +864,7 @@
+       return (byte>>sh)&((1u<<bpp)-1u); }
+ }
+ 
++extern void r549_observe(uint16_t dst,uint16_t src,uint16_t actual);
+ static void op_bitmap(JagMachine *m,uint32_t addr,uint64_t p0,uint64_t p1,uint64_t p2,int scaled)
+ {
+     unsigned height=(unsigned)((p0>>14)&0x3FFu);
+@@ -914,7 +915,11 @@
+             if(bpp==24u){op_put_rgb24(m,x,raw);continue;}
+             if(trans&&raw==0u)continue;   /* p.7/p.19: colour zero, 1..16 bpp */
+             if(bpp<=8u)raw=m->clut[(((index>>(bpp-1u))<<bpp)|raw)&255u];
+-            op_put(m,x,(uint16_t)raw,rmw);
++            if(addr==0x75a0u && rmw && depth==3u && m->frames>=2600u && x>=0 && x<720){
++                uint16_t previous=m->lbuf[m->lbuf_write][x];
++                op_put(m,x,(uint16_t)raw,rmw);
++                r549_observe(previous,(uint16_t)raw,m->lbuf[m->lbuf_write][x]);
++            }else op_put(m,x,(uint16_t)raw,rmw);
+         }
+         /* TOM Rev.8 pp.15,18: VP+1 odd selects interlaced video.
+          * An unscaled object consumes TWO source rows per displayed line

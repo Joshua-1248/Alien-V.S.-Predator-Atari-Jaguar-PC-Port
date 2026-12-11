@@ -12,6 +12,7 @@
 typedef struct AvpLocalMpSourceFrame {
     const uint32_t *pixels;
     unsigned width, height, pitch; /* pitch in uint32_t pixels */
+    unsigned gpu_drawn; /* GPU viewport already drawn, no host pixels. */
 } AvpLocalMpSourceFrame;
 
 typedef struct AvpLocalMpOutputFrame {

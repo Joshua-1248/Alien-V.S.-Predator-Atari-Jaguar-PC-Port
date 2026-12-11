@@ -10,11 +10,27 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Scoped to a single call on the frontend presentation thread. */
+#if defined(_MSC_VER)
+static __declspec(thread) AvpMenuCaptureR872 *menu_capture_r872;
+#else
+static __thread AvpMenuCaptureR872 *menu_capture_r872;
+#endif
+static void menu_layer_r872(unsigned mode,unsigned role,int x,int y,int w,int h,double sw,double sh)
+{
+    AvpMenuCaptureR872 *c=menu_capture_r872;
+    if(!c||c->count>=3u||w<=0||h<=0||sw<=0||sh<=0)return;
+    c->layer[c->count++]=(AvpMenuLayerR872){mode,role,16u,x,y,w,h,sw,sh};
+}
 static uint32_t rgb(unsigned r,unsigned g,unsigned b){return (r<<16)|(g<<8)|b;}
 static void put(AvpJaguarFramebuffer *fb,int x,int y,uint32_t c)
 {
-    if(x>=0&&y>=0&&(unsigned)x<fb->width&&(unsigned)y<fb->height)
-        fb->pixels[(size_t)y*fb->width+(unsigned)x]=c;
+    if(x>=0&&y>=0&&(unsigned)x<fb->width&&(unsigned)y<fb->height){
+        size_t at=(size_t)y*fb->width+(unsigned)x;
+        fb->pixels[at]=c;
+        if(menu_capture_r872&&menu_capture_r872->ink_active)
+            menu_capture_r872->ink[at]=1u;
+    }
 }
 
 static uint32_t frontend_rgb16_to_host(u16 p);
@@ -474,7 +490,7 @@ static int title_predator_stamp(const AvpAvpGpuState *st,AvpJaguarFramebuffer *f
     for(unsigned y=0u;y<40u;y++){
         const unsigned py=33u+y;
         if(py>=fb->height)break;
-        for(unsigned x=0u;x<160u;x++){
+        for(unsigned x=0u;x<160u && 153u+x<fb->width;x++){
             const u8 *q=im->rgb+((size_t)y*160u+x)*3u;
             fb->pixels[(size_t)py*fb->width+153u+x]=
                 frontend_rgb16_to_host(avp_gpu_rgb16_pack(q[0],q[1],q[2]));
@@ -493,7 +509,7 @@ static int title_alien_stamp(const AvpAvpGpuState *st,AvpJaguarFramebuffer *fb)
     for(unsigned y=0u;y<40u;y++){
         const unsigned py=33u+y;
         if(py>=fb->height)break;
-        for(unsigned x=0u;x<96u;x++){
+        for(unsigned x=0u;x<96u && 15u+x<fb->width;x++){
             const u8 *q=im->rgb+((size_t)y*96u+x)*3u;
             fb->pixels[(size_t)py*fb->width+15u+x]=
                 frontend_rgb16_to_host(avp_gpu_rgb16_pack(q[0],q[1],q[2]));
@@ -857,6 +873,8 @@ static void frontend_blit_select_object(AvpAvpGpuState *state,AvpJaguarFramebuff
     const int source_h=im->height>239?239:im->height;
     h=(source_h*(int)scale+31)/32;
     if(w<1||h<1)return;
+    menu_layer_r872(AVP_MJP_SELECT,role,x0,y0,w,h,
+                    im->width*(double)scale/32.0,im->height*(double)scale/32.0);
     for(int y=0;y<h;y++){
         int dy=y0+y;
         if(dy<0||(unsigned)dy>=fb->height)continue;
@@ -1443,15 +1461,32 @@ void avp_gpu_frontend_present(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,uns
             state,state->frontend_fx_phase);
     }else if(mode==1u&&im&&(state->frontend_fx_active&&state->frontend_fx_kind==2u)){
         frontend_blit_fade(fb,im,state->frontend_fx_phase);
+        if(im->width==320&&im->height==240){
+            menu_layer_r872(mode,role,0,14,320,240,320,240);
+            if(menu_capture_r872&&menu_capture_r872->count)
+                menu_capture_r872->layer[menu_capture_r872->count-1u].brightness=state->frontend_fx_phase;
+        }
     }else if(mode==1u&&im&&state->frontend_dim_active){
         frontend_blit_fade(fb,im,state->frontend_dim_phase);
+        if(im->width==320&&im->height==240){
+            menu_layer_r872(mode,role,0,14,320,240,320,240);
+            if(menu_capture_r872&&menu_capture_r872->count)
+                menu_capture_r872->layer[menu_capture_r872->count-1u].brightness=state->frontend_dim_phase;
+        }
     }else if(im && state->frontend_scene_blank &&
              (mode==AVP_MJP_INTRO||mode==AVP_MJP_ESCAPE)){
         /* Picture object currently shows the cleared $4BE18 buffer. */
     }else if(im){
-        if(frontend_native_mjp_picture(mode,im))
+        if(frontend_native_mjp_picture(mode,im)){
             frontend_blit_native_mjp_picture(fb,im,state->frontend_picture_x);
-        else frontend_blit_image(fb,im,mode==AVP_MJP_TITLE);
+            if(mode!=AVP_MJP_SIM_TERMINATED || state->frontend_terminated_fade_phase==16u)
+                menu_layer_r872(mode,role,state->frontend_picture_x,AVP_INTRO_PICTURE_Y_NTSC,192,144,192,144);
+        }else{
+            frontend_blit_image(fb,im,mode==AVP_MJP_TITLE);
+            if(im->width==320&&im->height==240&&
+               (mode==AVP_MJP_SELECT||mode==AVP_MJP_FAME||mode==AVP_MJP_PRED_WIN||mode==AVP_MJP_ALIEN_WIN))
+                menu_layer_r872(mode,role,0,14,320,240,320,240);
+        }
     }
 
     /* Recorded Jaguar Hall of Fame: the engraved cartridge backdrop fades
@@ -1490,8 +1525,11 @@ void avp_gpu_frontend_present(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,uns
         }
         /* The retail GPU writes the ALIEN permanent mark to three buffers
          * before the independent PREDATOR job starts. */
-        if(tick>=AVP_PC_TITLE_ALIEN_STAMP)title_alien_stamp(state,fb);
-        else if(tick>=AVP_PC_TITLE_ALIEN_FIRST && state->frontend_loaded[0u][3u]){
+        /* If the final stamp is unavailable, retain the last valid OP pose
+         * rather than erase the ALIEN wordmark at the handoff. The ordinary
+         * ROM-backed stamp still replaces the object at its original tick. */
+        if(!(tick>=AVP_PC_TITLE_ALIEN_STAMP && title_alien_stamp(state,fb)) &&
+           tick>=AVP_PC_TITLE_ALIEN_FIRST && state->frontend_loaded[0u][3u]){
             unsigned phase=1u+(tick-AVP_PC_TITLE_ALIEN_FIRST)/2u;
             if(phase>35u)phase=35u;
             const AvpTitleOpPose p=frontend_title_alien_pose(phase);
@@ -1635,6 +1673,16 @@ void avp_gpu_frontend_present(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,uns
                 frontend_credit_text(state,fb,x,y,line);
             }
         }
+    }
+
+    if(menu_capture_r872){
+        if(mode==AVP_MJP_TITLE&&!state->frontend_title_splash&&
+           !state->frontend_title_menu_pending&&state->frontend_title_menu_dim_phase==6u&&
+           !state->frontend_title_depart_active&&state->frontend_loaded[AVP_MJP_TITLE][0])
+            menu_layer_r872(AVP_MJP_TITLE,AVP_MENU_TITLE_R872,0,14,320,240,320,240);
+        if((mode==AVP_MJP_FAME&&(state->frontend_fame_intro_tick<48u||state->frontend_fame_depart_active))||
+           (mode==AVP_MJP_SELECT&&state->frontend_fx_active&&state->frontend_fx_kind!=2u))menu_capture_r872->count=0;
+        menu_capture_r872->ink_active=menu_capture_r872->count!=0u;
     }
 
     if(mode==AVP_MJP_SELECT && !state->frontend_select_brief_active &&
@@ -1837,6 +1885,16 @@ void avp_gpu_frontend_present(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,uns
             fb->pixels[i]=frontend_rgb16_to_host(avp_gpu_rgb16_fraction(p,phase));
         }
     }
+}
+
+void avp_gpu_frontend_present_menu_r872(AvpAvpGpuState *state,AvpJaguarFramebuffer *fb,
+        unsigned mode,s32 choice,AvpMenuCaptureR872 *capture)
+{
+    AvpMenuCaptureR872 *previous=menu_capture_r872;
+    if(capture)memset(capture,0,sizeof *capture);
+    menu_capture_r872=fb&&fb->width==320u&&fb->height==254u?capture:NULL;
+    avp_gpu_frontend_present(state,fb,mode,choice);
+    menu_capture_r872=previous;
 }
 
 int avp_gpu_frontend_transition_done(AvpAvpGpuState *state,unsigned phase)

@@ -88,11 +88,15 @@ enum AvpMpBotGoal {
 
 /* Original AMP.S::amp_acid uses axis-aligned +/- (30<<9) contact. Keep
  * damage hazard coordinates separately from the coarse grid cost field. */
-#define AVP_MP_BOT_MAX_ACID 300u
+/* Match the full expanded PC AMP pool, not just the retail 300 slots.
+ * The host verifies this capacity against its projected AVP_NUM_AMPS. */
+#define AVP_MP_BOT_MAX_ACID 768u
 typedef struct AvpMpBotAcid { uint32_t x,y; } AvpMpBotAcid;
 
 /* Read-only local view of original COLLIDE.S::AMPCollisions blockers. */
-#define AVP_MP_BOT_MAX_NEAR_PROPS 64u
+#define AVP_MP_BOT_WORLD_NEAR_PROPS 64u
+/* Preserve the world-obstacle budget plus every possible other actor. */
+#define AVP_MP_BOT_MAX_NEAR_PROPS (AVP_MP_BOT_WORLD_NEAR_PROPS+AVP_LOCAL_MP_MAX_ACTORS-1u)
 typedef struct AvpMpBotProp { uint32_t x,y,halfwidth; } AvpMpBotProp;
 
 typedef struct AvpMpBotMap {
@@ -101,7 +105,7 @@ typedef struct AvpMpBotMap {
     const uint8_t *wall_flags; /* captured original DOORS.S fullbits[256] */
     const struct AvpDoorLevelMeta *door_meta; /* authored access/airlock records */
     unsigned access_level;
-    const uint8_t *risk; /* 64x64, 0 safe / 1 nearby acid / 2 acid cell / 3 remembered choke */
+    const uint8_t *risk; /* 64x64, 0 safe / 1 nearby acid / 2 single contact / 3 remembered choke / 4..255 stacked contacts (count+2) */
     const uint8_t *prop_risk; /* same grid; source collmap occupancy, route cost */
     unsigned avoid_cell_plus_one; /* per-bot temporary blocked waypoint, 0 none */
 } AvpMpBotMap;
@@ -110,7 +114,7 @@ int avp_mp_bot_pick_refuge(const AvpMpBotMap *map,unsigned sx,unsigned sy,
 
 
 /* Shared PC-only door arbitration across bots in a map, not original door state. */
-#define AVP_MP_BOT_DOOR_CLAIMS 64u
+#define AVP_MP_BOT_DOOR_CLAIMS (2u*AVP_LOCAL_MP_MAX_ACTORS)
 typedef struct AvpMpBotDoorClaim {
     const uint8_t *cells;
     uint32_t offset;
@@ -125,7 +129,7 @@ int avp_mp_bot_door_claim(AvpMpBotDoorClaims *claims,
 
 /* Only ONE active destination/activation owner per original lift shaft.
  * This is bot input arbitration; original DOORS.S owns the actual lift. */
-#define AVP_MP_BOT_LIFT_CLAIMS 32u
+#define AVP_MP_BOT_LIFT_CLAIMS AVP_LOCAL_MP_MAX_ACTORS
 typedef struct AvpMpBotLiftClaim {
     unsigned active,level,x,y,leader,destination;
     uint64_t created,until;
@@ -199,6 +203,9 @@ typedef struct AvpMpBotState {
     unsigned peer_unblock,peer_unblock_level,peer_unblock_index,peer_unblock_center;
     uint32_t peer_unblock_x,peer_unblock_y,peer_unblock_cx,peer_unblock_cy;
     uint64_t peer_unblock_until; /* R494: bounded passive peer-clearance escape */
+    /* R697: same-world committed target sight-loss/reacquisition. */
+    unsigned reacquire_valid,reacquire_slot,reacquire_level,reacquire_hidden;
+    uint64_t reacquire_tick,reacquire_until;
     unsigned peer_melee_align; /* R492: short peer-combat alignment command */
     uint64_t objective_recovery_until;
     /* R497: measured tactical travel stall, independent of damage. */
@@ -220,11 +227,16 @@ typedef struct AvpMpBotState {
     unsigned door_attempts,door_cooldown;
     unsigned door_wait_valid,door_wait_level,door_wait_best;
     uint64_t door_wait_tick;
+    /* Previous planner tick made real opening progress for this remembered foe. */
+    unsigned combat_door_progress,combat_door_slot;
     unsigned facehug_phase; /* 0 first release, 1 press, 2 release */
     unsigned last_motion, recovery_side, recovery_count; /* observed stall response */
     /* R486: actual puddle exits, independent of goal and body heading. */
     struct { uint32_t x,y; uint64_t tick; } acid_exits[16];
     unsigned acid_exit_count,acid_return_blocks,acid_contact_count;
+    unsigned acid_wet_ticks;
+    double acid_rescue_x,acid_rescue_y;
+    unsigned acid_rescue_valid;
     unsigned acid_commit_ticks; /* bounded centerline crossing after an acid-lane stall */
     /* R272: retain a collision-legal lane direction near acid across tactical
      * replans. This applies to navigation inputs only, not attack/damage. */
@@ -237,14 +249,24 @@ typedef struct AvpMpBotState {
     uint64_t acid_progress_tick;
     unsigned cocoon_locked,cocoon_target_slot,cocoon_phase;
     uint64_t cocoon_phase_end,combat_hold_until;
-    uint64_t predator_decloak_tick;
-    unsigned predator_decloak_wait;
+    uint64_t predator_decloak_tick,predator_cloak_tick;
+    unsigned predator_decloak_wait,predator_cloak_pressed;
     uint64_t vent_goal_since,vent_cross_until;
     unsigned vent_goal_valid,vent_goal_level,vent_goal_cell,vent_goal_kind;
     unsigned vent_cross_count,vent_cross_index;
     struct { double x,y; } vent_cross_path[6];
     uint64_t predator_rotation_last_tick,alien_attack_until;
     unsigned predator_weapon_target,alien_attack_choice;
+    /* Native Alien attack commitment, scoped to one visible target and world. */
+    unsigned alien_plan_weapon,alien_plan_target,alien_plan_level,alien_plan_started;
+    unsigned alien_plan_last_completed;
+    uint64_t alien_plan_tick;
+    /* Consecutive visible target samples for melee pursuit; never extrapolate
+     * through loss of sight or a change of target/world. */
+    uint32_t melee_sample_x,melee_sample_y;
+    unsigned melee_sample_target,melee_sample_level,melee_sample_valid;
+    uint64_t melee_sample_tick;
+    unsigned melee_following;
     /* 16 unique four-weapon orders per bot, seeded once per life. */
     unsigned predator_pattern_ready,predator_pattern_start;
     unsigned predator_pattern_stride,predator_pattern_order,predator_pattern_step;
@@ -348,6 +370,17 @@ typedef struct AvpMpBotState {
     uint64_t egg_avoid_until;
 } AvpMpBotState;
 
+/* Visible, currently travelling native Predator projectile. No ownership or
+ * hidden targeting information is supplied to the bot planner. */
+#define AVP_MP_BOT_PROJECTILES 16u
+typedef struct AvpMpBotProjectile { int32_t x,y,vx,vy; } AvpMpBotProjectile;
+/* Observed player melee windup, not an instruction to alter native attacks. */
+#define AVP_MP_BOT_MELEE_WINDUPS 8u
+typedef struct AvpMpBotMeleeWindup {
+    int32_t x,y,vx,vy;
+    uint32_t heading;
+    unsigned fire_in;
+} AvpMpBotMeleeWindup;
 typedef struct AvpMpBotObservation {
     unsigned behavior; /* Balanced=0, Berserker=1, Guerilla=2 */
     unsigned deathmatch; /* Enable random Predator weapon and Alien attack selection */
@@ -367,6 +400,7 @@ typedef struct AvpMpBotObservation {
     unsigned airlock_door_ready; /* Host checked original door open/stationary. */
     unsigned airlock_pressure; /* Source ship exit: center before Use. */
     unsigned evacuation_active; /* Armed Marine self-destruct: bot combat urgency only. */
+    unsigned combat_committed; /* bounded last-sighted engagement, no blind fire */
     unsigned target_visible; /* authoritative original LineOfSight == 0 */
     unsigned tracker_only_target; /* currently owned scanner contact, no optical sight */
     unsigned target_is_marine,target_is_stunned; /* source AMP creature/flags */
@@ -406,7 +440,9 @@ typedef struct AvpMpBotObservation {
     uint32_t melee_x,melee_y;
     unsigned melee_threat,melee_visible; /* nearest visible source melee AMP */
     unsigned player_species; /* 0 Marine, 1 Alien, 2 Predator */
-    unsigned current_weapon; /* original cur_wepno, used for Predator melee selection */
+    unsigned current_weapon; /* original cur_wepno */
+    unsigned alien_weapon_valid,alien_weapon_busy,alien_weapon_equipping;
+    uint16_t alien_charge[3]; /* native tail/claw/bite fatigue bars */
     uint8_t predator_owned; /* retail weapon owned bits 1..4, per actor */
     unsigned marine_inventory_valid; /* absent only from legacy bot smoke views */
     uint8_t marine_owned; /* original per-actor cur_weps, bits 1..4 */
@@ -418,11 +454,19 @@ typedef struct AvpMpBotObservation {
     int player_energy,max_energy,medpak;
     unsigned health_low,health_critical; /* PC-only tactical policy */
     unsigned invis_act,invis_stat,invisflag;
+    unsigned melee_windup_count;
+    AvpMpBotMeleeWindup melee_windups[AVP_MP_BOT_MELEE_WINDUPS];
+    unsigned projectile_count;
+    AvpMpBotProjectile projectiles[AVP_MP_BOT_PROJECTILES];
+    int32_t projectile_actor_vx,projectile_actor_vy;
+    uint32_t projectile_actor_max_speed;
+    int projectile_actor_dec_shift;
     unsigned facehugged; /* original MAZESCRN.S hugkill for this actor */
     int facehug_direction; /* original unstick_dir: >=0 LEFT, <0 RIGHT */
     unsigned acid_count;
     AvpMpBotAcid acid[AVP_MP_BOT_MAX_ACID];
     unsigned prop_count;
+    unsigned prop_saturated; /* World-only obstacle budget exhausted: fail closed. */
     AvpMpBotProp props[AVP_MP_BOT_MAX_NEAR_PROPS];
     AvpMpBotMap map;
     AvpMpBotDoorClaims *door_claims; /* Shared only among bots in current host. */
@@ -435,6 +479,7 @@ typedef struct AvpMpBotObservation {
      * to invalidate a yielding maneuver cached before collisions changed.
      * Default zero preserves the ON case for older isolated test callers. */
     unsigned player_collision_disabled;
+    unsigned fast_movement; /* Native deathmatch movement step (0..3). */
     unsigned nearby_peer_valid,nearby_peer_index;
     uint32_t nearby_peer_x,nearby_peer_y,nearby_peer_heading;
     unsigned active_door_count;
@@ -488,10 +533,18 @@ unsigned avp_mp_bot_alien_campaign_target_level(unsigned current_level);
  * squares for coarse routing. Final steering still uses actor coordinates. */
 void avp_mp_bot_acid_risk_mark(uint8_t risk[AVP_MP_BOT_MAP_CELLS],
                                 uint32_t px,uint32_t py);
+/* Record one live source acid actor and its coarse cost; duplicates are
+ * distinct damage actors. Returns 0 for invalid positions or full storage. */
+int avp_mp_bot_acid_add(AvpMpBotObservation *view,
+                        uint8_t risk[AVP_MP_BOT_MAP_CELLS],
+                        uint32_t px,uint32_t py);
 /* Eight-direction grid search considers BOTH original wall faces, keyed-door
  * restrictions and acid/prop hazards. Diagonals require an open 2x2 square;
  * this only selects player commands, never moves a player or opens a door. */
 int avp_mp_bot_route(const AvpMpBotMap *map,unsigned start_x,unsigned start_y,
+                     unsigned goal_x,unsigned goal_y,AvpMpBotRoute *out);
+/* Explicit zero-heuristic reference for cost comparisons and local probes. */
+int avp_mp_bot_route_dijkstra(const AvpMpBotMap *map,unsigned start_x,unsigned start_y,
                      unsigned goal_x,unsigned goal_y,AvpMpBotRoute *out);
 /* Probe is called on candidate player positions by the host (retail
  * LineOfSight plus source collmap prop clearance). The target is an ALREADY

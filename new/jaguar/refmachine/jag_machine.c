@@ -951,17 +951,19 @@ static void op_bitmap(JagMachine *m,uint32_t addr,uint64_t p0,uint64_t p1,uint64
         }
         /* p.19 REMAINDER: minus one line (1.0 = 0x20); while negative add
            VSCALE, decrementing HEIGHT and advancing DATA by DWIDTH. */
-        /* Rev.8 p.19: each VSCALE addition advances DATA by one DWIDTH,
-         * even after HEIGHT has saturated at zero.  Previously the
-         * `&&nh` loop condition truncated DATA and REMAINDER for small
-         * VSCALE and short objects.  Match the standalone OP writeback
-         * primitive; do not infer scaled-interlaced field phases here. */
+        /* R819: HEIGHT is the remaining source-row index, not an
+         * unlimited saturating counter. Allow the final row while the
+         * remainder is positive, but end the object if the next source
+         * step would move past it. Otherwise the active gate resurrects
+         * the object and reads adjacent RAM (retail ALIEN title). Keep
+         * the established fractional phase; hardware timing is unverified. */
         remv=(int)rem-32;
         while(remv<0){
+            if(!nh){remv=0;break;}
             remv+=(int)vscale;
-            if(nh)nh--;
+            nh--;
             nd+=dwidth;
-            if(!vscale)break; /* unverified VSCALE=0 legacy behavior */
+            if(!vscale)break;
         }
         if(remv<0)remv=0;
         { uint64_t np=p0,np2=p2;

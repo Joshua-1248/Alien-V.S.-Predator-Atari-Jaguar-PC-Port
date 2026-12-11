@@ -22,9 +22,17 @@ int main(void){AvpMpBotState s;AvpMpBotObservation v;AvpMpPlayerCommand c;
     v.invis_stat=v.invisflag=0;v.tick++;avp_mp_bot_step_precise(&s,&v,0,&c);assert(c.actions&FIRE);assert(!(c.actions&CLOAK));
     for(unsigned mode=0;mode<3;mode++){
         setup(&s,&v);if(mode==1){v.invis_act=0;v.invis_stat=1;}if(mode==2){v.invis_act=v.invis_stat=0;}
-        for(unsigned t=1;t<=8;t++){v.tick=t;avp_mp_bot_step_precise(&s,&v,0,&c);if(t<8)assert(!(c.actions&FIRE));else assert(c.actions&FIRE);}
+        for(unsigned t=1;t<=8;t++){v.tick=t;avp_mp_bot_step_precise(&s,&v,0,&c);if(t<8 || mode==0)assert(!(c.actions&FIRE));else assert(c.actions&FIRE);}
         assert(!(c.actions&CLOAK));v.target_visible=0;v.tick++;avp_mp_bot_step_precise(&s,&v,0,&c);assert(!(c.actions&FIRE));
         v.target_visible=1;v.tick++;avp_mp_bot_step_precise(&s,&v,0,&c);assert(!(c.actions&FIRE));
+    }
+    /* Active cloak requires repeated fresh OPTION edges, even without sight. */
+    for(unsigned visible=0;visible<=1;visible++){
+        setup(&s,&v);v.target_visible=visible;v.combat_enemies_nearby=1;
+        for(unsigned t=1;t<=24;t++){
+            v.tick=t;avp_mp_bot_step_precise(&s,&v,0,&c);
+            assert(!!(c.actions&CLOAK)==(t&1u));assert(!(c.actions&FIRE));
+        }
     }
     setup(&s,&v);v.heading=0x80000000u;for(unsigned t=1;t<12;t++){v.tick=t;avp_mp_bot_step_precise(&s,&v,0,&c);assert(!(c.actions&FIRE));}
     setup(&s,&v);v.behavior=0;for(unsigned t=1;t<12;t++){v.tick=t;avp_mp_bot_step_precise(&s,&v,0,&c);assert(!(c.actions&FIRE));}

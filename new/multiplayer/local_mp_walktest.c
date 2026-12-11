@@ -1,3 +1,4 @@
+#include "../prototype_levels/april_panels_r877.h"
 /* RE26/S65: source-driven, one-window live native movement/display smoke.
  * No fabricated enemy, physics, map or player initialization. Clones exactly
  * the original actor state after the retail startup has initialized it.
@@ -27,6 +28,9 @@
 #include "../cheats/damage_gate.h"
 #include "pc/pc_original_cheats.h"
 #include "local_mp_respawn_policy.h"
+#include "local_mp_cocoon_respawn.h"
+#include "local_mp_cocoon_credit.h"
+#include "local_mp_score_credit.h"
 #include "savegame.h"
 #include "eeprom.h"
 #include "local_mp_life.h"
@@ -70,6 +74,18 @@ typedef struct AvpMpDmBotTravelState {
     uint64_t last_progress_tick,best_distance;
 } AvpMpDmBotTravelState;
 
+/* Shared physical observations, not shared bot knowledge. Exact source
+ * snapshots make reuse safe even if a native scope changes world state. */
+typedef struct WalkBotWorldCache {
+    const AvpMpNativeWorld *world;
+    AvpAmp actors[AVP_NUM_AMPS];
+    u16 collmap[AVP_AMP_GRID_W * AVP_AMP_GRID_H];
+    uint8_t acid_risk[4096],prop_risk[4096];
+    AvpMpBotAcid acid[AVP_MP_BOT_MAX_ACID];
+    AvpMpBotProp props[AVP_NUM_AMPS];
+    unsigned acid_count,prop_count,acid_ready;
+} WalkBotWorldCache;
+
 typedef struct AvpMpWalkHost {
     AvpPcVideo *video;
     AvpMpInputConfig profiles;
@@ -79,6 +95,7 @@ typedef struct AvpMpWalkHost {
     AvpMpActorNativeState species_start[3]; /* original per-species initializers */
     uint8_t species_start_ready[3];
     AvpMpNativeWorld initial_world;
+    WalkBotWorldCache bot_world_cache[AVP_MP_RETAIL_LEVELS];
     AvpMpNativeWorld persistent_world[AVP_MP_RETAIL_LEVELS];
     uint8_t persistent_ready[AVP_MP_RETAIL_LEVELS];
     /* Alien campaign's authored Level 15 end Queen must not start merely
@@ -92,12 +109,16 @@ typedef struct AvpMpWalkHost {
     AvpMpRetailMap diagnostic_map;
     AvpMpRetailMap *map;
     int retail_catalog_ready;
+    const u8 *april_materials_r877;
     unsigned level;
     unsigned species;
     unsigned players; /* human renderers P1..P4 */
     unsigned actors; /* human players + standalone bot actors */
     uint8_t random_species[AVP_LOCAL_MP_MAX_ACTORS];
     AvpMpBotState bots[AVP_LOCAL_MP_MAX_ACTORS];
+    AvpMpBotCombatLock combat_lock[AVP_LOCAL_MP_MAX_ACTORS];
+    AvpMpBotHitCue bot_hit[AVP_LOCAL_MP_MAX_ACTORS];
+    AvpMpBotHitCue bot_close_hit[AVP_LOCAL_MP_MAX_ACTORS];
     /* R300: one shared campaign emergency; no solo bot can trigger repeated
      * launch or choose a fresh leader every tick. */
     unsigned evacuation_active;
@@ -162,7 +183,7 @@ typedef struct AvpMpWalkHost {
     u32 spawn_x[AVP_LOCAL_MP_MAX_ACTORS];
     u32 spawn_y[AVP_LOCAL_MP_MAX_ACTORS];
     AvpMpSharedArrivalGrace shared_arrival; /* Existing P1-P4 arrival policy. */
-    AvpMpPeerGrace peer_spawn_grace; /* All 20 actors. */
+    AvpMpPeerGrace peer_spawn_grace; /* All actors. */
     AvpMpEnhancementBuffer host_input_buffer; /* Opt-in P2-P4 sub-tick pulses. */
     u32 last_pad;
     float p1_forward, p1_strafe, p1_turn;
@@ -170,7 +191,7 @@ typedef struct AvpMpWalkHost {
     int p1_analog_enabled, p1_aim_enabled, p1_enhanced_aim, p1_mouse_aim;
     int p1_keyboard_strafe;
     unsigned pending_actions;
-    unsigned terminal_pending_mask;
+    AvpMpActorMask terminal_pending_mask;
     u8 terminal_pending_panel[AVP_LOCAL_MP_MAX_ACTORS];
     u16 terminal_pending_offset[AVP_LOCAL_MP_MAX_ACTORS];
     unsigned pending_cheat_actions[AVP_LOCAL_MP_MAX_ACTORS];
@@ -202,6 +223,7 @@ typedef struct AvpMpWalkHost {
     AvpPcQuickTurn quick_turn[AVP_LOCAL_MP_MAX_ACTORS];
     uint32_t quick_held[AVP_LOCAL_MP_MAX_ACTORS];
     uint32_t prior_weapon_buttons[AVP_LOCAL_MP_MAX_ACTORS];
+    u8 presentation_speed_step[AVP_LOCAL_MP_MAX_ACTORS];
     u32 prev_x[AVP_LOCAL_MP_MAX_ACTORS];
     u32 prev_y[AVP_LOCAL_MP_MAX_ACTORS];
     u32 prev_angle[AVP_LOCAL_MP_MAX_ACTORS];
@@ -211,18 +233,21 @@ typedef struct AvpMpWalkHost {
     u32 live_last_game_angle[AVP_LOCAL_MP_MAX_ACTORS];
     double presentation_alpha;
     AvpMpLife player_life[AVP_LOCAL_MP_MAX_ACTORS];
+    unsigned respawn_retry_vbl[AVP_LOCAL_MP_MAX_ACTORS];
+    unsigned respawn_species_choice[AVP_LOCAL_MP_MAX_ACTORS]; /* species + 1; zero means not rolled */
     AvpMpLife vent_fade[AVP_LOCAL_MP_MAX_ACTORS];
     AvpMpLifeFrame vent_frame[AVP_LOCAL_MP_MAX_PLAYERS];
+    unsigned vent_frame_subject[AVP_LOCAL_MP_MAX_PLAYERS]; /* subject + 1 */
     AvpMpDeathmatch dm;
     unsigned dm_shooter;
     unsigned dm_amp_target; /* actor currently scoped for native AMP AI */
     /* A native AMP slot can be reused: validate its true world-specific
      * generation before crediting projectile hits to a player. */
-    uint8_t dm_projectile_owner[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
+    AvpMpScoreCredit projectile_credit[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
+    AvpMpDelayedScoreWatch delayed_score_watch;
     /* Snapshot the attacker cloak state at projectile creation, not impact.
      * Inherited by explosions and guarded by the existing slot generation. */
     uint8_t dm_projectile_predator_uncloaked[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
-    uint32_t dm_projectile_gen[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
     uint8_t dm_death_credited[AVP_LOCAL_MP_MAX_ACTORS];
     AvpMpKillNotice dm_notices[AVP_LOCAL_MP_MAX_PLAYERS];
     AvpMpDeathCamera death_camera[AVP_LOCAL_MP_MAX_ACTORS];
@@ -238,6 +263,8 @@ typedef struct AvpMpWalkHost {
     unsigned exit_kind[AVP_LOCAL_MP_MAX_ACTORS];
     int8_t amp_locked_player[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
     u32 amp_locked_generation[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
+    AvpMpCocoonCredit cocoon_credit[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
+    AvpMpScoreCredit score_credit[AVP_MP_RETAIL_LEVELS][AVP_NUM_AMPS];
 } AvpMpWalkHost;
 
 /* Make each participant's original Jaguar character from the original
@@ -316,7 +343,7 @@ static int walk_dm_random_spawn(AvpMpWalkHost *t,const AvpMpNativeWorld *world,
     if(!t||!world||!world->map||!actor||!out_x||!out_y)return 0;
     map=(AvpMpBotMap){world->map->bytes+8u,world->map->width,
         world->map->height,world->doors.wall_flags,world->doors.current_meta,
-        actor->player.player_type==PT_HUMAN?99u:actor->access_level,NULL,NULL,0u};
+        t->april_materials_r877?avp_april_access_route_r878((AvpAprilAccessR878){10,10}):actor->player.player_type==PT_HUMAN?99u:actor->access_level,NULL,NULL,0u};
     if(map.width>64u||map.height>64u||!map.width||!map.height||
        !avp_mp_bot_components(&map,components))return 0;
     /* A dead player may be in a detached/invalid floor island. Anchoring
@@ -337,8 +364,14 @@ static int walk_dm_random_spawn(AvpMpWalkHost *t,const AvpMpNativeWorld *world,
                                     &origin_x,&origin_y,&origin_angle))
         return 0;
     if(!walk_spawn_on_retail_map(world->map,origin_x,origin_y) ||
-       SafePos(80,(s32)origin_x,(s32)origin_y,40)!=AVP_COLL_SAFE)
-        return 0; /* Invalid source/custom spawn; never put actor in void. */
+       SafePos(80,(s32)origin_x,(s32)origin_y,40)!=AVP_COLL_SAFE){
+        /* Early prototype starts were authored for smaller collision bounds.
+         * Reuse P1's validated native start, not an arbitrary map island. */
+        if(!t->april_materials_r877||t->retail_maps.level_count!=1u)return 0;
+        origin_x=p?t->spawn_x[0]:actor->player.x_pos;
+        origin_y=p?t->spawn_y[0]:actor->player.y_pos;
+        if(!walk_spawn_on_retail_map(world->map,origin_x,origin_y)||SafePos(80,(s32)origin_x,(s32)origin_y,40)!=AVP_COLL_SAFE)return 0;
+    }
     ax=origin_x>>16;ay=origin_y>>16;
     if(ax>=map.width||ay>=map.height ||
        !components[ay*64u+ax])return 0;
@@ -383,6 +416,11 @@ static int walk_dm_random_spawn(AvpMpWalkHost *t,const AvpMpNativeWorld *world,
             *out_x=sx;*out_y=sy;return 1;
         }
     }
+    if(t->april_materials_r877&&t->retail_maps.level_count==1u){
+        /* A tiny demo or sealed start chamber may have no interior candidate.
+         * The validated authored component is still a legal shared spawn. */
+        *out_x=origin_x;*out_y=origin_y;return 1;
+    }
     return 0;
 }
 static int walk_create_actor(void *user,unsigned p,unsigned species,
@@ -417,8 +455,9 @@ static int walk_create_actor(void *user,unsigned p,unsigned species,
         int found=0;
         const int64_t initial_x=(int64_t)out->player.x_pos;
         const int64_t initial_y=(int64_t)out->player.y_pos;
-        for(unsigned y=1;y+1u<maze_height;y++)
-        for(unsigned x=1;x+1u<maze_width;x++){
+        for(unsigned y=0;y<maze_height;y++)
+        for(unsigned x=0;x<maze_width;x++){
+            if(!(t->april_materials_r877&&t->retail_maps.level_count==1u)&&(!x||!y||x+1u>=maze_width||y+1u>=maze_height))continue;
             u32 sx=((u32)x<<16)|0x8000u,sy=((u32)y<<16)|0x8000u;
             int64_t dx=(int64_t)sx-initial_x,dy=(int64_t)sy-initial_y;
             uint64_t distance=(uint64_t)(dx*dx+dy*dy);
@@ -450,6 +489,7 @@ static int walk_create_actor(void *user,unsigned p,unsigned species,
         out->player.x_vel=out->player.y_vel=0;
     }
     if(t->dm.enabled && species==AVP_MP_MARINE)out->access_level=99u;
+    if(t->dm.enabled && avp_april_access_active_r878())out->april_access=(AvpAprilAccessR878){10,10};
     if(!avp_mp_actor_native_valid(out))return 0;
     t->spawn_x[p]=out->player.x_pos;
     t->spawn_y[p]=out->player.y_pos;
@@ -474,7 +514,7 @@ static int walk_create_level(void *user,unsigned campaign,unsigned level,
     int started=0,actor_started=0,ok=0;
     int deferred_queen=0;
     if(!out || campaign!=t->species || level<1u ||
-       level>AVP_MP_RETAIL_LEVELS)return 0;
+       level>(t->april_materials_r877?t->retail_maps.level_count:AVP_MP_RETAIL_LEVELS))return 0;
     if(t->persistent_ready[level-1u]){
         *out=t->persistent_world[level-1u];
         return avp_mp_native_world_valid(out);
@@ -498,7 +538,8 @@ static int walk_create_level(void *user,unsigned campaign,unsigned level,
     avp_doors_bind_maze(m->bytes+8u,(u16)m->width,(u16)m->height);
     maze_width=(u16)m->width;maze_height=(u16)m->height;
     cur_level=(s16)level;
-    if(!avp_resources_bind_retail_panel_info(t->rom,level,&ids))goto done;
+    if(t->april_materials_r877){if(!avp_april_bind_panels_r877(t->april_materials_r877,level))goto done;if(t->retail_maps.level_count==1u)avp_doors_bind_panel_ids(NULL);}
+    else if(!avp_resources_bind_retail_panel_info(t->rom,level,&ids))goto done;
     ResetAccess();
     ResetDoors();
     /* Preserve the original authored AMP/door initialization. Only suppress
@@ -584,6 +625,10 @@ static int walk_arm_alien_end_queen(AvpMpWalkHost *t,unsigned level)
 }
 
 static int walk_random_level_spawn(AvpMpWalkHost *t,unsigned p);
+static int walk_spawn_allowed_r877(const AvpMpWalkHost *t,unsigned species,unsigned level){
+    return t->april_materials_r877?species<=AVP_MP_PREDATOR&&level>=1u&&level<=t->retail_maps.level_count&&
+        (species!=AVP_MP_PREDATOR||level<6u||level>10u):avp_mp_spawn_level_allowed(species,level);
+}
 static int walk_join(void *u,AvpMpNativeWorld *w,unsigned p,AvpMpActorNativeState *a)
 {
     AvpMpWalkHost *t=(AvpMpWalkHost *)u;
@@ -598,7 +643,7 @@ static int walk_join(void *u,AvpMpNativeWorld *w,unsigned p,AvpMpActorNativeStat
      * fresh-actor join from restarting a Predator inside a vent. Regular
      * scripted transitions are unchanged and use their own door rules. */
     if(t->entering_reset[p] && t->session.setup.custom_session_id!=AVP_MP_CUSTOM_LEVEL &&
-       !avp_mp_spawn_level_allowed(t->session.setup.species[p],w->map->level))
+       !walk_spawn_allowed_r877(t,t->session.setup.species[p],w->map->level))
         return 0;
     if(!avp_levels_start_pose(w->map->level,&x,&y,&angle))return 0;
     if(t->entering[p].new_x>=0){
@@ -650,6 +695,7 @@ static int walk_join(void *u,AvpMpNativeWorld *w,unsigned p,AvpMpActorNativeStat
                     avp_pc_video_marine_start_shotgun(t->video)))return 0;
         if(t->dm.enabled && staged.player.player_type==PT_HUMAN)
             staged.access_level=99u;
+        if(t->dm.enabled && avp_april_access_active_r878())staged.april_access=(AvpAprilAccessR878){10,10};
         if(t->dm.enabled && staged.player.player_type==PT_PREDATOR)
             avp_mp_dm_predator_weapons(&staged.player.cur_weps,&staged.weapon.cur_weps);
     }
@@ -730,7 +776,7 @@ static int walk_join_group(void *u,AvpMpNativeWorld *w,AvpMpActorMask mask,
 }
 /* The co-op host tracks pairs recently placed on the same valid floor
  * point. Original P1-P4 shared-arrival accounting is retained alongside
- * the 16-actor PC-only peer-collision grace for overlapping arrivals. */
+ * the full-roster PC-only peer-collision grace for overlapping arrivals. */
 static void walk_shared_arrival_refresh(AvpMpWalkHost *t,AvpMpActorMask arriving_mask)
 {
     uint8_t present[4]={0};
@@ -747,8 +793,8 @@ static void walk_shared_arrival_refresh(AvpMpWalkHost *t,AvpMpActorMask arriving
             x[p]=a->player.x_pos;y[p]=a->player.y_pos;
         }
     }
-    avp_mp_shared_arrival_update(&t->shared_arrival,present,world_level,x,y,arriving_mask);
-    /* All 20 actors, including headless bots, share the same original
+    avp_mp_shared_arrival_update(&t->shared_arrival,present,world_level,x,y,(unsigned)(arriving_mask&15u));
+    /* All actors, including headless bots, share the same original
      * same-world / PLAYER_WIDTH rule. The reusable helper also handles
      * grace expiry when either actor moves away or changes worlds. */
     {
@@ -765,6 +811,25 @@ static void walk_shared_arrival_refresh(AvpMpWalkHost *t,AvpMpActorMask arriving
             }
         }
         avp_mp_peer_grace_update(&t->peer_spawn_grace,mask,worlds,xs,ys,arriving_mask);
+    }
+}
+/* The native scheduler moves actors sequentially. Retire shared-arrival
+ * grace as soon as the moving actor's bound pose clears a peer, rather
+ * than leaving a stale exemption for later actors in the same tick.
+ * No new grace is granted here; only committed arrivals can grant it. */
+static void walk_peer_arrival_movement(AvpMpWalkHost *t,unsigned p,u32 x,u32 y)
+{
+    if(p>=t->actors || !t->peer_spawn_grace.ignore[p])return;
+    const AvpMpActiveWorld *own=avp_mp_session_player_world(&t->session,p);
+    for(unsigned q=0;q<t->actors;q++){
+        if(!(t->peer_spawn_grace.ignore[p]&AVP_MP_ACTOR_BIT(q)))continue;
+        const AvpMpActorNativeState *peer=t->session.player[q];
+        if(own && peer && own==avp_mp_session_player_world(&t->session,q) &&
+           llabs((long long)(s32)x-(s32)peer->player.x_pos)<AVP_MP_PEER_CLEARANCE &&
+           llabs((long long)(s32)y-(s32)peer->player.y_pos)<AVP_MP_PEER_CLEARANCE)
+            continue;
+        t->peer_spawn_grace.ignore[p]&=~AVP_MP_ACTOR_BIT(q);
+        t->peer_spawn_grace.ignore[q]&=~AVP_MP_ACTOR_BIT(p);
     }
 }
 /* R467: a bot's accepted pressure request is not a license to transfer
@@ -806,7 +871,7 @@ static int walk_bot_airlock_commit_ready(const AvpMpNativeWorld *world,
 /* Derive passengers only from the source map's authored closed chamber,
  * never distance or a visible open door. Keep the initiator's destination
  * as the destination-room anchor and preserve every 16.16 relative offset. */
-static unsigned walk_room_passengers(AvpMpWalkHost *t,unsigned leader,
+static AvpMpActorMask walk_room_passengers(AvpMpWalkHost *t,unsigned leader,
                                      const AvpMpTransitionRequest *request)
 {
     const AvpMpActiveWorld *origin=avp_mp_session_player_world(&t->session,leader);
@@ -831,6 +896,10 @@ static unsigned walk_room_passengers(AvpMpWalkHost *t,unsigned leader,
         int32_t tx,ty;
         if(other!=origin||!b||b->player.player_energy<=0||b->player.game_over||
            avp_mp_life_busy(&t->player_life[p])||
+           /* Duct fades remove the actor from world interactions until
+            * the destination fade-in finishes. Do not carry a temporarily
+            * absent actor into another chamber transaction. */
+           avp_mp_life_busy(&t->vent_fade[p])||
            !avp_mp_chamber_contains(world->map,a->player.x_pos,a->player.y_pos,
                                    b->player.x_pos,b->player.y_pos))continue;
         /* Both players can press the SAME original lift/airlock on one
@@ -887,6 +956,24 @@ static void walk_finish_exit_effect(AvpMpWalkHost *t,unsigned old_level,
     if(t->persistent_ready[old_level-1u] &&
        t->persistent_world[old_level-1u].doors.level_effect_id==handle)
         t->persistent_world[old_level-1u].doors.level_effect_id=0;
+}
+/* The source level owns one chamber effect, not one effect per actor.
+ * A duct/cocoon request does not own that handle. Once a chamber request
+ * is consumed, keep the cue if another chamber request in that same
+ * source world still needs it. This also covers a cancelled death exit. */
+static void walk_release_chamber_effect(AvpMpWalkHost *t,unsigned old_level,
+                                       u32 handle,unsigned kind,int cocoon)
+{
+    if(cocoon || (kind!=AVP_DOORS_EXIT_LIFT && kind!=AVP_DOORS_EXIT_AIRLOCK))return;
+    for(unsigned q=0;q<t->actors;q++){
+        AvpMpTransitionRequest pending;
+        const AvpMpActiveWorld *world=avp_mp_session_player_world(&t->session,q);
+        if(world && world->level==old_level &&
+           (t->exit_kind[q]==AVP_DOORS_EXIT_LIFT || t->exit_kind[q]==AVP_DOORS_EXIT_AIRLOCK) &&
+           avp_mp_transition_peek(&t->transitions,q,&pending) && !pending.use_cocoon)
+            return;
+    }
+    walk_finish_exit_effect(t,old_level,handle);
 }
 /* Voice zero is globally shared, even with four independent original
  * worlds. Retune it only when the co-op party's level membership changes:
@@ -1106,8 +1193,8 @@ static int walk_claim_mp_item(void *u,unsigned level,unsigned slot,s16 type,int 
 static void walk_reset_mp_item_claims(AvpMpWalkHost *t,unsigned p)
 {
     unsigned level,slot;
-    const AvpMpActorMask keep=~(AVP_MP_ACTOR_BIT(p));
     if(!t||p>=AVP_LOCAL_MP_MAX_ACTORS)return;
+    const AvpMpActorMask keep=~(AVP_MP_ACTOR_BIT(p));
     for(level=0;level<AVP_MP_RETAIL_LEVELS;level++)
         for(slot=0;slot<AVP_NUM_AMPS;slot++)
             t->collected_items[level][slot]&=keep;
@@ -1123,9 +1210,11 @@ static int walk_vent_world_present(const AvpMpWalkHost *t,unsigned p)
 }
 static int walk_amp_world_present(void *user,unsigned p)
 {
-    return walk_vent_world_present((const AvpMpWalkHost *)user,p);
+    const AvpMpWalkHost *t=(const AvpMpWalkHost *)user;
+    return walk_vent_world_present(t,p) &&
+        !avp_mp_life_busy(&t->player_life[p]);
 }
-static int walk_is_duct_transfer(unsigned from,const AvpMpTransitionRequest *r);
+static int walk_is_duct_transfer(const AvpMpWalkHost *t,unsigned from,const AvpMpTransitionRequest *r);
 static int walk_bot_shared_lift_pair(const AvpMpWalkHost *t,unsigned p,unsigned q);
 static int walk_actor(void *u,unsigned p)
 {
@@ -1180,7 +1269,7 @@ static int walk_actor(void *u,unsigned p)
                  avp_collision_maze_data(),maze_width,maze_height))result=0;
     /* Save the real preceding weapon pose for every spyable subject,
      * including headless bots. It is presentation data, not game state. */
-    if(!avp_pc_video_local_mp_snapshot_spy_weapon(t->video,p))result=0;
+    if(!avp_pc_video_local_mp_snapshot_spy_weapon(t->video,p,t->session.tick+1u))result=0;
     {
         const AvpMpInputConfig *cfg=avp_pc_video_local_mp_profiles(t->video);
         const AvpMpInputProfile *pref=cfg&&p<AVP_LOCAL_MP_MAX_PLAYERS?
@@ -1201,11 +1290,14 @@ static int walk_actor(void *u,unsigned p)
          * callback, while leaving source PLAYER.S physics untouched. */
         avp_pc_runtime_set_mp_bot_floor_guard(t->session.setup.bot_enabled[p]);
         avp_pc_runtime_set_mp_player_floor_guard(!t->session.setup.bot_enabled[p]);
-        /* Deathmatch Fast Movement is a 2x floor, not a stacking factor.
+        /* Deathmatch Movement Speed is an absolute floor.
          * Never apply a human-only cheat to a bot. */
         const int cheat_fast=p<t->players && !t->session.setup.bot_enabled[p] ?
             avp_pc_video_double_movement(t->video,p):0;
-        avp_player_host_movement_speed(cheat_fast,t->dm.enabled && t->dm.fast_movement);
+        const int match_step=t->dm.enabled?(int)t->dm.fast_movement:0;
+        const int speed_step=cheat_fast>match_step?cheat_fast:match_step;
+        t->presentation_speed_step[p]=(u8)speed_step;
+        avp_player_host_movement_speed(speed_step,match_step!=0);
         avp_pc_runtime_set_mp_fast_sweep_guard(
             (t->dm.enabled && t->dm.fast_movement) || cheat_fast);
         /* Player collisions apply to humans AND native bots in the same
@@ -1249,6 +1341,7 @@ static int walk_actor(void *u,unsigned p)
         if(cheats&AVP_PC_ACTION_GIVE_WEAPONS)avp_dev_cheats_give_weapons();
         if(cheats&AVP_PC_ACTION_SECURITY_UP)avp_dev_cheats_adjust_security(1);
         if(cheats&AVP_PC_ACTION_SECURITY_DOWN)avp_dev_cheats_adjust_security(-1);
+        if(cheats&AVP_PC_ACTION_SECURITY_99)avp_dev_cheats_security_99();
         if(p<t->players)avp_pc_original_cheat_apply(cheats);
     }
     /* R208 single-player already bridges the analog forward/back axis to
@@ -1303,6 +1396,7 @@ static int walk_actor(void *u,unsigned p)
     avp_dev_cheats_before_actor();
     avp_doors_mp_bot_airlock_interlock(t->session.setup.bot_enabled[p]);
     avp_mp_player_native_step_actor();
+    walk_peer_arrival_movement(t,p,x_pos,y_pos);
     avp_doors_mp_bot_airlock_interlock(0);
     avp_dev_cheats_health_tick();
     avp_player_host_double_movement(0); /* Never leak actor P1-P4 mode. */
@@ -1459,12 +1553,12 @@ static int walk_actor(void *u,unsigned p)
         fprintf(stderr,"MP P%u %s death: original sfx=%x, original corpse on level %u.\n",
             p+1u,avp_local_mp_species_name(species),sfx,(unsigned)cur_level);
     }
-    /* COMPUTER.S has one global comp_panel, but any of four Marine actors
+    /* COMPUTER.S has one global comp_panel, but any of the Marine actors
      * can operate a terminal before this shared world tick completes.
      * Latch the actual owner + authored panel offset and clear the shared
      * event so the next actor cannot overwrite the first request. */
     if(comp_panel && player_type==PT_HUMAN && !t->dm.enabled){
-        t->terminal_pending_mask|=(1u<<p);
+        t->terminal_pending_mask|=AVP_MP_ACTOR_BIT(p);
         t->terminal_pending_panel[p]=comp_panel;
         t->terminal_pending_offset[p]=comp_offset;
         comp_panel=0;
@@ -1475,8 +1569,18 @@ static int walk_actor(void *u,unsigned p)
                                      new_x,new_y,use_cocoon))result=0;
         else if(!use_cocoon){
             const AvpMpTransitionRequest *r=&t->transitions.player[p];
-            if(walk_is_duct_transfer((unsigned)cur_level,r))
+            if(walk_is_duct_transfer(t,(unsigned)cur_level,r)){
                 avp_mp_life_begin(&t->vent_fade[p]);
+                /* Pin the actual entrance pose, not a previous 10 Hz sample.
+                 * A queued quick turn must not continue through the fade. */
+                t->prev_x[p]=x_pos;t->prev_y[p]=y_pos;
+                t->prev_angle[p]=centre_angle;
+                avp_pc_quick_turn_cancel(&t->quick_turn[p]);
+                avp_pc_live_heading_reset(&t->live_heading[p]);
+                for(unsigned v=0;v<t->players;v++)
+                    if(t->vent_frame_subject[v]==p+1u)
+                        avp_mp_life_frame_release(&t->vent_frame[v]);
+            }
         }
     }
     /* Original per-actor exit must never leak to the next actor, nor to
@@ -1510,6 +1614,20 @@ static int walk_actor(void *u,unsigned p)
  * and target-lock policy is co-op-specific, not a Jaguar retail rule. Keep
  * a living acquired target while visible. Reacquire nearest visible actor,
  * or nearest living actor if none is visible, and reset on AMP slot reuse. */
+static int walk_score_owner(void *u,const AvpAmp *amp,unsigned slot,
+                            AvpMpActorNativeState **owner)
+{
+    AvpMpWalkHost *t=(AvpMpWalkHost*)u;
+    AvpMpActorNativeState *actors[AVP_LOCAL_MP_MAX_ACTORS]={0};
+    if(!t || slot>=AVP_NUM_AMPS || cur_level<1 ||
+       (unsigned)cur_level>AVP_MP_RETAIL_LEVELS)return 0;
+    for(unsigned p=0;p<t->actors;p++)actors[p]=t->session.player[p];
+    if(avp_mp_amp_native_barrel_score_due(amp))
+        avp_mp_barrel_credit_preserve(&t->projectile_credit[cur_level-1][slot],
+            &t->score_credit[cur_level-1][slot],avp_amp_slot_generation(slot));
+    return avp_mp_score_credit_take(&t->score_credit[cur_level-1][slot],
+        avp_amp_slot_generation(slot),actors,owner);
+}
 static int walk_choose_target(void *u,const AvpAmp *a,unsigned amp_index,
                               AvpMpActorMask mask,const AvpMpActorNativeState *const actors[AVP_LOCAL_MP_MAX_ACTORS])
 {
@@ -1527,13 +1645,23 @@ static int walk_choose_target(void *u,const AvpAmp *a,unsigned amp_index,
         t->amp_locked_generation[level][amp_index]=generation;
         t->amp_locked_player[level][amp_index]=-1;
      }}
+    if(cur_level>=1 && (unsigned)cur_level<=AVP_MP_RETAIL_LEVELS){
+        int owner=avp_mp_cocoon_credit_target(&t->cocoon_credit[cur_level-1][amp_index],
+                                               a,generation,mask,actors);
+        if(owner==AVP_MP_AMP_TARGET_NO_COCOON)return owner;
+        if(owner>=0){
+            if(!walk_amp_world_present(t,(unsigned)owner))return AVP_MP_AMP_TARGET_NO_COCOON;
+            best=visible=(unsigned)owner;
+            goto bind_target;
+        }
+    }
     from.x=a->xpos;from.y=a->ypos;
     for(unsigned i=0;i<AVP_LOCAL_MP_MAX_ACTORS;i++)if(mask&(AVP_MP_ACTOR_BIT(i))){
         const AvpMpActorNativeState *p=actors[i];
         uint64_t dx,dy,d;
         int clear;
         AvpXY to;
-        if(!p||p->player.player_energy<=0||p->player.game_over)continue;
+        if(!walk_amp_world_present(t,i)||!p||p->player.player_energy<=0||p->player.game_over)continue;
         {
             int64_t x=(int64_t)a->xpos-(int64_t)(s32)p->player.x_pos;
             int64_t y=(int64_t)a->ypos-(int64_t)(s32)p->player.y_pos;
@@ -1555,6 +1683,7 @@ static int walk_choose_target(void *u,const AvpAmp *a,unsigned amp_index,
         if(clear && d<visible_dist){visible_dist=d;visible=i;}
     }
     best=visible!=~0u?visible:best;
+bind_target:
     if(best!=~0u){
         const AvpMpTargetCheatFlags flags=avp_mp_target_cheats(&t->profiles,best,
             avp_pc_video_attacks_disabled(t->video),
@@ -1659,6 +1788,7 @@ static int walk_post_actor(void *u,unsigned player)
     if(t->evacuation_active && !t->dm.enabled)
         avp_hud_set_clock((u32)(t->session.tick+1u),10u);
     avp_mazescrn_mp_fast_equip(t->dm.enabled && t->dm.fast_equip);
+    avp_mazescrn_set_rapid_fire(player<t->players && !t->session.setup.bot_enabled[player] && avp_pc_video_rapid_fire(t->video,player));
     avp_weapons_mp_predator_deathmatch(t->dm.enabled && player_type==PT_PREDATOR);
     /* F2 multiplayer runs outside pc_main.c's single-player settings loop.
      * Refresh this PC enhancement for each bound native actor immediately
@@ -1675,12 +1805,24 @@ static int walk_post_actor(void *u,unsigned player)
         AvpMpWeaponEngineState before,after;
         const int watch_marine=player_type==PT_HUMAN &&
             avp_mp_weapon_native_capture(&before);
+        u32 before_cocoon[AVP_NUM_AMPS],before_score[AVP_NUM_AMPS];
+        const int watch_cocoon=cur_level>=1 && (unsigned)cur_level<=AVP_MP_RETAIL_LEVELS;
+        if(watch_cocoon)for(unsigned i=0;i<AVP_NUM_AMPS;i++){
+            before_cocoon[i]=avp_mp_cocoon_credit_before(&amp_data[i],i);
+            before_score[i]=avp_mp_score_credit_before(&amp_data[i],i);
+        }
         UpdtScrOverlays();
+        if(watch_cocoon)for(unsigned i=0;i<AVP_NUM_AMPS;i++){
+            avp_mp_cocoon_credit_after(&t->cocoon_credit[cur_level-1][i],
+                &amp_data[i],i,before_cocoon[i],player,player_type);
+            avp_mp_score_credit_after(&t->score_credit[cur_level-1][i],
+                &amp_data[i],i,before_score[i],player,player_type);
+        }
         if(watch_marine && avp_mp_weapon_native_capture(&after))
             walk_marine_pose_post_weapon(t,player,&before,&after);
     }
     avp_weapons_mp_predator_deathmatch(0);
-    avp_mazescrn_mp_fast_equip(0);
+    avp_mazescrn_mp_fast_equip(0);avp_mazescrn_set_rapid_fire(0);
     t->dm_shooter=AVP_LOCAL_MP_MAX_ACTORS;
     PostFrame();
     avp_dev_cheats_health_tick();
@@ -1742,7 +1884,7 @@ static int walk_snapshot_dying_views(void *u,AvpMpActorMask member_mask)
  * loaded levels, including their saved actors and open doors. */
 static int walk_debug_refresh_bound_level(AvpMpWalkHost *t)
 {
-    const unsigned level=(cur_level>=1 && (unsigned)cur_level<=AVP_MP_RETAIL_LEVELS)?
+    const unsigned level=(cur_level>=1 && (unsigned)(unsigned)cur_level<=AVP_MP_RETAIL_LEVELS)?
         (unsigned)cur_level:0u;
     const AvpMpActiveWorld *p1;
     AvpMpRetailMap *map;
@@ -1789,16 +1931,30 @@ static void walk_refill_protected_actor(void *u,unsigned player,int entering)
     AvpMpWalkHost *t=(AvpMpWalkHost *)u;
     AvpNewHealthMode mode=t && player<t->players?
         avp_pc_video_new_health_mode(t->video,player):AVP_NEW_HEALTH_OFF;
-    if(entering)avp_new_damage_gate_set(mode==AVP_NEW_HEALTH_INVINCIBLE);
+    const int protected_life=t && player<t->actors &&
+        !walk_amp_world_present(t,player);
+    if(entering)avp_new_damage_gate_set(protected_life || mode==AVP_NEW_HEALTH_INVINCIBLE);
     else{
-        avp_new_health_apply(mode,&player_energy,&old_energy,max_energy);
+        if(!protected_life)avp_new_health_apply(mode,&player_energy,&old_energy,max_energy);
         avp_new_damage_gate_set(0);
     }
 }
 static void walk_enemy_sound_scope(void *u,const AvpAmp *a,unsigned level,
                                     int entering)
 {
-    (void)u;
+    AvpMpWalkHost *t=(AvpMpWalkHost *)u;
+    /* This callback brackets each actual native AMP mode, not the target
+     * selection. Track only allocated player projectiles and their blasts. */
+    if(t && level>=1u && level<=AVP_MP_RETAIL_LEVELS){
+        if(entering && a && a>=amp_data && a<amp_data+AVP_NUM_AMPS){
+            unsigned slot=(unsigned)(a-amp_data);
+            avp_mp_delayed_score_begin(&t->delayed_score_watch,
+                &t->projectile_credit[level-1u][slot],slot,amp_data);
+        }else if(!entering){
+            avp_mp_delayed_score_end(&t->delayed_score_watch,
+                t->score_credit[level-1u],amp_data);
+        }
+    }
     if(entering && a && a>=amp_data && a<amp_data+AVP_NUM_AMPS)
         avp_jaguar_fullsynth_mp_set_world_sound_source(level,a->xpos,a->ypos,
                                                         (unsigned)(a-amp_data));
@@ -1852,7 +2008,7 @@ static int walk_world(void *u)
     /* World action, but only for the F12 Activate For player's actual
      * current level. One shared AMP world may contain several players.
      * Execute once in this bound world, never in every loaded level. */
-    if(cur_level>=1 && (unsigned)(unsigned)cur_level<=AVP_MP_RETAIL_LEVELS){
+    if(cur_level>=1 && (unsigned)(unsigned)(unsigned)cur_level<=AVP_MP_RETAIL_LEVELS){
         unsigned applied=0u;
         for(unsigned p=0;p<t->players;p++){
             const unsigned actions=(p==0u?t->pending_actions:t->pending_cheat_actions[p]) & ~applied;
@@ -1866,6 +2022,15 @@ static int walk_world(void *u)
                 (void)avp_amp_dev_clear_hazards();
                 applied|=AVP_PC_ACTION_CLEAR_HAZARDS;
             }
+            if(actions&AVP_PC_ACTION_OPEN_ALL_DOORS){(void)avp_doors_dev_open_all();applied|=AVP_PC_ACTION_OPEN_ALL_DOORS;}
+            if(actions&AVP_PC_ACTION_SPAWN_ENEMY_R898){
+                const AvpMpActorNativeState *a=(const AvpMpActorNativeState *)t->session.player[p];
+                const unsigned choice=avp_pc_video_spawn_enemy_choice_r898(t->video,p);
+                if(a&&a->player.player_energy>0)
+                    (void)avp_amp_dev_spawn_enemy_r898(choice,a->player.x_pos,
+                        a->player.y_pos,a->player.centre_angle);
+            }
+            if(actions&AVP_PC_ACTION_ACTIVATE_EGGS){(void)avp_amp_dev_activate_eggs();applied|=AVP_PC_ACTION_ACTIVATE_EGGS;}
         }
     }
     {uint16_t lx,ly;
@@ -2022,8 +2187,8 @@ static int walk_update_view_contacts(AvpMpWalkHost *t,unsigned p,
              * movement, but NEVER smear a teleported/respawned contact
              * across the map or over an unrelated level. The eligibility
              * check above already rejects dead/different-level players. */
-            if(avp_presentation_interpolate_pose(&prev,&curr,
-                    t->presentation_alpha,&shown)){
+            if(avp_presentation_interpolate_player_pose(&prev,&curr,
+                    t->presentation_alpha,&shown,0,t->presentation_speed_step[q])){
                 presentation[count].x=shown.x;
                 presentation[count].y=shown.y;
             }
@@ -2050,6 +2215,20 @@ static int walk_marine_attack_front(const AvpGpuOtherPlayer *other,
     return fabs(rel)>3.0*pi/4.0;
 }
 
+/* The snapshot belongs to the viewer AND its current subject. Switching
+ * Spycam between two outgoing fades must never reuse the other raster. */
+static int walk_preserve_vent_view(AvpMpWalkHost *t,unsigned viewer,unsigned p,
+                                    AvpLocalMpSourceFrame *out)
+{
+    if(viewer>=t->players || p>=t->actors)return 0;
+    if(t->vent_frame_subject[viewer]!=p+1u){
+        avp_mp_life_frame_release(&t->vent_frame[viewer]);
+        t->vent_frame_subject[viewer]=p+1u;
+    }
+    return avp_mp_life_frame_preserve(&t->vent_frame[viewer],&t->vent_fade[p],
+        (uint32_t *)(uintptr_t)out->pixels,out->width,out->height,out->pitch);
+}
+
 static int walk_draw_view(void *u,AvpMpNativeWorld *world,unsigned p,
                           unsigned viewer,AvpMpActorNativeState *actor,
                           AvpLocalMpSourceFrame *out)
@@ -2058,25 +2237,24 @@ static int walk_draw_view(void *u,AvpMpNativeWorld *world,unsigned p,
     const AvpMpRetailMap *m=world->map;
     u32 rx=x_pos, ry=y_pos, ra=centre_angle;
     (void)actor;
-    if(avp_pc_video_smooth_presentation(t->video) && t->session.tick){
+    if(walk_amp_world_present(t,p) &&
+       avp_pc_video_smooth_presentation(t->video) && t->session.tick){
         const AvpPresentationPose pp={t->prev_x[p],t->prev_y[p],t->prev_angle[p]};
         const AvpPresentationPose cp={x_pos,y_pos,centre_angle};
         AvpPresentationPose rp;
         /* Match single-player's guard: never interpolate a scripted warp,
          * a level transfer or a discontinuous facing change. */
         const int enhanced=actor && actor->player.host_enhanced_analog_aim;
-        if((enhanced ? avp_presentation_interpolate_pose_continuous(&pp,&cp,
-                     t->presentation_alpha,&rp) :
-                      avp_presentation_interpolate_pose(&pp,&cp,
-                     t->presentation_alpha,&rp))){
+        if(avp_presentation_interpolate_player_pose(&pp,&cp,
+                 t->presentation_alpha,&rp,enhanced,t->presentation_speed_step[p])){
             rx=rp.x;ry=rp.y;ra=rp.angle;
         }
     }
     if(avp_pc_video_smooth_presentation(t->video) &&
        t->live_heading[p].active &&
-       !t->quick_turn[p].active && !avp_mp_life_busy(&t->player_life[p]))
+       !t->quick_turn[p].active && walk_amp_world_present(t,p))
         ra=avp_pc_live_heading_word(&t->live_heading[p]);
-    if(t->quick_turn[p].active && !avp_mp_life_busy(&t->player_life[p]))
+    if(t->quick_turn[p].active && walk_amp_world_present(t,p))
         ra=avp_pc_quick_turn_angle(&t->quick_turn[p],avp_pc_now_ns());
     /* Explicitly override smooth presentation after interpolation. The
      * dying player's fixed viewpoint can still see moving enemies/players
@@ -2218,10 +2396,8 @@ static int walk_draw_view(void *u,AvpMpNativeWorld *world,unsigned p,
                                              b->player.centre_angle};
                 AvpPresentationPose rp;
                 const int enhanced=b->player.host_enhanced_analog_aim;
-                if((enhanced ? avp_presentation_interpolate_pose_continuous(&pp,&cp,
-                              t->presentation_alpha,&rp) :
-                               avp_presentation_interpolate_pose(&pp,&cp,
-                              t->presentation_alpha,&rp))){
+                if(avp_presentation_interpolate_player_pose(&pp,&cp,
+                     t->presentation_alpha,&rp,enhanced,t->presentation_speed_step[q])){
                     others[visible].x=(s32)rp.x;
                     others[visible].y=(s32)rp.y;
                     others[visible].angle=(u16)(rp.angle>>16);
@@ -2246,12 +2422,25 @@ static int walk_draw_view(void *u,AvpMpNativeWorld *world,unsigned p,
     if(!walk_update_view_contacts(t,p,viewer,world))return 0;
     avp_pc_video_local_mp_spy_status(t->video,viewer,p,t->dm.enabled,
                        t->dm.kills[p],t->dm.deaths[p]);
+    if(avp_pc_video_local_mp_gpu_attempt_r805(t->video)){
+        unsigned other=0;
+        /* Outgoing vent snapshots still require the original fallback. Kill
+         * notices are now a post-fade native GPU overlay. */
+        if(t->vent_fade[p].phase==AVP_MP_LIFE_FADE_OUT||t->vent_fade[p].phase==AVP_MP_LIFE_WAIT_LEVEL)return 0;
+        unsigned kind=t->dm.enabled?avp_mp_kill_notice_visible_for_viewer(t->dm_notices,t->players,viewer,t->session.tick,&other):0u;
+        const AvpMpActorNativeState *viewer_actor=(const AvpMpActorNativeState *)t->session.player[viewer];
+        avp_pc_video_local_mp_gpu_notice_r842(t->video,viewer,kind,other,viewer_actor?viewer_actor->player.player_type:actor->player.player_type);
+        avp_pc_video_local_mp_gpu_fade_r806(t->video,viewer,t->player_life[p].fade,t->vent_fade[p].fade);
+    }
     if(!avp_pc_video_local_mp_render_actor(t->video,viewer,p,m->bytes+8u,
           (u16)m->width,(u16)m->height,rx,ry,ra,m->level,
-          t->session.tick,out))return 0;
-    if(viewer==p && viewer<t->players &&
-       !avp_mp_life_frame_preserve(&t->vent_frame[viewer],&t->vent_fade[p],
-            (uint32_t *)(uintptr_t)out->pixels,out->width,out->height,out->pitch))
+          t->session.tick,&world->presentation,out))return 0;
+    if(out->gpu_drawn){
+        avp_mp_life_frame_release(&t->vent_frame[viewer]);
+        t->vent_frame_subject[viewer]=p+1u;
+        return 1;
+    }
+    if(!walk_preserve_vent_view(t,viewer,p,out))
         return 0;
     avp_mp_life_apply(&t->player_life[p],(uint32_t *)(uintptr_t)out->pixels,
                       out->width,out->height,out->pitch);
@@ -2328,7 +2517,7 @@ static int walk_init(AvpMpWalkHost *t,AvpPcVideo *v,unsigned level,
                      const AvpMazeCandidate *retail_level,
                      const AvpMazeCandidate *all_mazes,unsigned maze_count,
                      const AvpRomImage *rom,int combat_test,unsigned players,
-                     const AvpLocalMpSetup *requested)
+                     const AvpLocalMpSetup *requested,const u8 *april_materials)
 {
     u8 *source=avp_collision_maze_data();
     size_t size;
@@ -2341,6 +2530,7 @@ static int walk_init(AvpMpWalkHost *t,AvpPcVideo *v,unsigned level,
     avp_amp_set_enemy_number_multiplier(avp_pc_video_enemy_number_multiplier(v));
     avp_amp_set_vent_facehuggers(avp_pc_video_vent_facehuggers(v));
     avp_pc_video_apply_enemy_stats(v);
+    t->april_materials_r877=april_materials;
     t->video=v;t->rom=rom;t->level=level;t->combat_test=combat_test!=0;t->players=players;
     t->species=(unsigned)player_type>>2;
     if(t->species>AVP_MP_PREDATOR)return 0;
@@ -2359,7 +2549,7 @@ static int walk_init(AvpMpWalkHost *t,AvpPcVideo *v,unsigned level,
      * initialization and GPU/audio ownership must also be transactional. */
     if(retail_level){
         AvpMpRetailMapSource sources[AVP_MP_RETAIL_LEVELS]={{0}};
-        unsigned seen=0;
+        unsigned seen=0,expected=april_materials?maze_count:AVP_MP_RETAIL_LEVELS;
         if(!all_mazes||!maze_count||maze_count>64u ||
            retail_level->file_index!=86u+level ||
            retail_level->decoded_size!=size ||
@@ -2378,17 +2568,18 @@ static int walk_init(AvpMpWalkHost *t,AvpPcVideo *v,unsigned level,
             sources[seen].height=m->height;
             ++seen;
         }
-        if(seen!=AVP_MP_RETAIL_LEVELS ||
-           !avp_mp_retail_maps_init(&t->retail_maps,sources,seen))return 0;
+        if(seen!=expected ||
+           !avp_mp_retail_maps_init_count_r877(&t->retail_maps,sources,seen,expected))return 0;
         t->retail_catalog_ready=1;
         /* Parse authored level-specific panel IDs without rebinding DOORS.S
          * or disturbing the currently active game's globals. */
         if(rom&&rom->exact_retail_sha256){
-            for(unsigned i=0;i<AVP_MP_RETAIL_LEVELS;i++)
-                t->bot_panels_ready[i]=(uint8_t)
-                    avp_resources_retail_panel_info(rom,i+1u,
-                         &t->bot_panel_ids[i],t->bot_panel_list[i],NULL);
+            for(unsigned i=0;i<expected;i++)
+                t->bot_panels_ready[i]=(uint8_t)(april_materials?
+                    avp_april_panel_info_r877(april_materials,i+1u,&t->bot_panel_ids[i],t->bot_panel_list[i]):
+                    avp_resources_retail_panel_info(rom,i+1u,&t->bot_panel_ids[i],t->bot_panel_list[i],NULL));
         }
+        if(april_materials&&expected==1u)memset(&t->bot_panel_ids[0],255,sizeof(t->bot_panel_ids[0]));
         t->map=avp_mp_retail_maps_acquire(&t->retail_maps,t->species,level);
         if(!t->map)return 0;
         t->map_leased=1;
@@ -2433,6 +2624,7 @@ static int walk_init(AvpMpWalkHost *t,AvpPcVideo *v,unsigned level,
         t->host.on_acid_contact=walk_player_acid_cue;
         t->host.on_enemy_sound_scope=walk_enemy_sound_scope;
         t->host.on_actor_damage=walk_refill_protected_actor;
+        t->host.score_owner=walk_score_owner;
         t->host.advance_actor_post_world=walk_post_actor;
     }
     t->host.draw_actor=walk_draw;
@@ -2488,18 +2680,18 @@ static int walk_init(AvpMpWalkHost *t,AvpPcVideo *v,unsigned level,
      * transactional destination factory, before the first rendered frame. */
     if(setup.spawn_in_random_level && setup.custom_session_id!=AVP_MP_CUSTOM_LEVEL){
         for(unsigned p=0;p<t->actors;p++)
-            if(!walk_random_level_spawn(t,p))return 0;
+            if(walk_random_level_spawn(t,p)<=0)return 0;
         walk_shared_arrival_refresh(t,AVP_MP_ACTOR_BIT(t->actors)-UINT64_C(1));
     }
     walk_refresh_audio_listeners(t);
     t->dm_shooter=AVP_LOCAL_MP_MAX_ACTORS;
     t->dm_amp_target=AVP_LOCAL_MP_MAX_ACTORS;
-    if(t->dm.enabled){
-        avp_player_set_mp_shot_hook(walk_dm_shot,t);
-        avp_amp_set_mp_projectile_hooks(walk_dm_projectile_spawn,
-            walk_dm_projectile_hit,walk_dm_explosion_spawn,
-            walk_dm_explosion_damage,t);
-    }
+    if(t->dm.enabled)avp_player_set_mp_shot_hook(walk_dm_shot,t);
+    /* Launch/child ownership is useful in co-op too; player-hit routing
+     * remains strictly deathmatch-only. */
+    avp_amp_set_mp_projectile_hooks(walk_dm_projectile_spawn,
+        t->dm.enabled?walk_dm_projectile_hit:NULL,walk_dm_explosion_spawn,
+        t->dm.enabled?walk_dm_explosion_damage:NULL,t);
     if(t->dm.enabled && t->dm.fast_movement)for(unsigned p=0;p<t->actors;p++){
         AvpMpActorNativeState *a=(AvpMpActorNativeState *)t->session.player[p];
         if(a)avp_mp_dm_speed(1,&a->player.max_speed,&a->player.acc_shift);
@@ -2553,6 +2745,8 @@ static int walk_bot_cocoon_candidate(const AvpAmp *a)
     return a && a->mode && a->creature==AC_HUMAN && a->energy<=0 &&
            (a->flags&(1u<<AMP_STUN));
 }
+/* The precise hazard list must never truncate the projected actor pool. */
+typedef char WalkBotAcidCapacityCheck[(AVP_MP_BOT_MAX_ACID>=AVP_NUM_AMPS)?1:-1];
 static void walk_bot_mark_acid(const AvpMpNativeWorld *w,uint8_t risk[4096],
                                AvpMpBotObservation *view)
 {
@@ -2560,18 +2754,10 @@ static void walk_bot_mark_acid(const AvpMpNativeWorld *w,uint8_t risk[4096],
     view->acid_count=0u;
     for(unsigned i=0;i<AVP_NUM_AMPS;i++){
         const AvpAmp *a=&w->amp.actors[i];
-        unsigned x,y;
         /* The dying Alien remains AC_ALIEN while its original mode performs
-         * contact acid damage. Do not confuse presentation blood sprites
-         * with the source damage-causing acid puddle. */
-        if(!avp_amp_is_acid_puddle(a))continue;
-        x=(u32)a->xpos>>16;y=(u32)a->ypos>>16;
-        if(x>=64u||y>=64u)continue;
-        if(view->acid_count<AVP_MP_BOT_MAX_ACID){
-            AvpMpBotAcid *hz=&view->acid[view->acid_count++];
-            hz->x=(u32)a->xpos;hz->y=(u32)a->ypos;
-        }
-        avp_mp_bot_acid_risk_mark(risk,(u32)a->xpos,(u32)a->ypos);
+         * contact acid damage. Only genuine damage-causing actors qualify. */
+        if(avp_amp_is_acid_puddle(a))
+            (void)avp_mp_bot_acid_add(view,risk,(u32)a->xpos,(u32)a->ypos);
     }
 }
 /* Original COLLIDE.S::coll_widths: registered AMP collision halfwidths.
@@ -2594,15 +2780,13 @@ static uint32_t walk_bot_amp_halfwidth(unsigned creature)
     };
     return creature<40u ? (uint32_t)width[creature] : 0u;
 }
-static void walk_bot_mark_props(const AvpMpNativeWorld *world,
-                               AvpMpBotObservation *view,
-                               uint8_t prop_risk[4096])
+static void walk_bot_cache_props(const AvpMpNativeWorld *world,
+                                 WalkBotWorldCache *cache)
 {
     uint8_t observed[AVP_NUM_AMPS]={0};
-    memset(prop_risk,0,4096u);
-    view->prop_count=0u;
-    /* COLLIDE.S consults registered grid IDs, NOT every rendered sprite.
-     * An inactive/collected or stale grid ID cannot block the player. */
+    memset(cache->prop_risk,0,sizeof cache->prop_risk);
+    cache->prop_count=0u;
+    /* Preserve row-major order, owner validity and halfwidth rules. */
     for(unsigned y=0;y<64u;y++)for(unsigned x=0;x<64u;x++){
         unsigned owner=world->amp.collmap[y*64u+x];
         const AvpAmp *a;
@@ -2614,15 +2798,47 @@ static void walk_bot_mark_props(const AvpMpNativeWorld *world,
         half=walk_bot_amp_halfwidth(a->creature);
         if(!half)continue;
         observed[owner-1u]=1u;
-        prop_risk[y*64u+x]=1u;
-        if(view->prop_count<AVP_MP_BOT_MAX_NEAR_PROPS &&
-           walk_bot_distance(view->x,view->y,
-                   (u32)a->xpos,(u32)a->ypos)<
-                   ((uint64_t)3u<<16)*((uint64_t)3u<<16)){
-            AvpMpBotProp *p=&view->props[view->prop_count++];
-            p->x=(u32)a->xpos;p->y=(u32)a->ypos;p->halfwidth=half;
-        }
+        cache->prop_risk[y*64u+x]=1u;
+        cache->props[cache->prop_count++]=(AvpMpBotProp){(u32)a->xpos,(u32)a->ypos,half};
     }
+}
+static void walk_bot_world_observe(WalkBotWorldCache *cache,
+    const AvpMpNativeWorld *world,unsigned species,AvpMpBotObservation *view,
+    uint8_t acid_risk[4096],uint8_t prop_risk[4096])
+{
+    if(cache->world!=world ||
+       memcmp(cache->actors,world->amp.actors,sizeof cache->actors) ||
+       memcmp(cache->collmap,world->amp.collmap,sizeof cache->collmap)){
+        cache->world=world;
+        memcpy(cache->actors,world->amp.actors,sizeof cache->actors);
+        memcpy(cache->collmap,world->amp.collmap,sizeof cache->collmap);
+        cache->acid_ready=0u;
+        walk_bot_cache_props(world,cache);
+    }
+    if(species==AVP_MP_ALIEN){
+        memset(acid_risk,0,4096u);view->acid_count=0u;
+    }else{
+        if(!cache->acid_ready){
+            walk_bot_mark_acid(world,cache->acid_risk,view);
+            cache->acid_count=view->acid_count;
+            memcpy(cache->acid,view->acid,cache->acid_count*sizeof cache->acid[0]);
+            cache->acid_ready=1u;
+        }
+        /* Private choke memory can modify this grid. Never mutate the
+         * shared base map or leak one bot's personal memory. */
+        memcpy(acid_risk,cache->acid_risk,4096u);
+        view->acid_count=cache->acid_count;
+        memcpy(view->acid,cache->acid,cache->acid_count*sizeof cache->acid[0]);
+    }
+    memcpy(prop_risk,cache->prop_risk,4096u);
+    view->prop_count=0u;
+    for(unsigned i=0;i<cache->prop_count && view->prop_count<AVP_MP_BOT_WORLD_NEAR_PROPS;i++){
+        const AvpMpBotProp *p=&cache->props[i];
+        if(walk_bot_distance(view->x,view->y,p->x,p->y)<
+            ((uint64_t)3u<<16)*((uint64_t)3u<<16))
+            view->props[view->prop_count++]=*p;
+    }
+    view->prop_saturated=(view->prop_count>=AVP_MP_BOT_WORLD_NEAR_PROPS);
 }
 static int walk_bot_source_los(AvpMpNativeWorld *world,
                                 u32 x,u32 y,u32 tx,u32 ty)
@@ -2825,12 +3041,95 @@ static void walk_bot_patrol(AvpMpWalkHost *t,unsigned p,
  * or is detected by an actually-owned Marine motion tracker in 15-m range.
  * Stale contacts only supply their LAST OBSERVED POSITION for four seconds.
  * This policy applies to both original AMP enemies and Deathmatch players. */
+/* R698: only visible travelling native bolts/discs in this world. The
+ * generation-owned launch credit prevents avoiding one's own shot or a
+ * harmless co-op teammate shot; retired impact modes are not threats. */
+static void walk_bot_projectiles(AvpMpWalkHost *t,unsigned p,
+    AvpMpNativeWorld *world,const AvpMpActorNativeState *actor,
+    AvpMpBotObservation *v)
+{
+    const unsigned level=world->map->level;
+    uint64_t distances[AVP_MP_BOT_PROJECTILES];
+    if(!v->map.cells || level<1u || level>AVP_MP_RETAIL_LEVELS)return;
+    v->projectile_actor_vx=actor->player.x_vel;
+    v->projectile_actor_vy=actor->player.y_vel;
+    /* Bot max_speed already contains the match's Fast Movement rule. */
+    v->projectile_actor_max_speed=t->dm.enabled && t->dm.fast_movement ?
+        (uint32_t)((uint64_t)actor->player.max_speed*(t->dm.fast_movement+1u)/2u):actor->player.max_speed;
+    v->projectile_actor_dec_shift=actor->player.dec_shift;
+    for(unsigned i=0;i<AVP_NUM_AMPS;i++){
+        const AvpAmp *a=&world->amp.actors[i];
+        if(a->creature==AC_BOLT){
+            if(a->mode!=pre_flame_on && a->mode!=flame_on)continue;
+        }else if(a->creature==AC_SMART){
+            if(a->mode!=pre_discmove && a->mode!=discmove)continue;
+        }else continue;
+        if(a->animseq==AS_HIDDEN || (!a->xvector && !a->yvector))continue;
+        if(a->flags&(1u<<AMP_PLAYER)){
+            const AvpMpScoreCredit *c=&t->projectile_credit[level-1u][i];
+            if(!t->dm.enabled || !avp_mp_score_credit_matches(c,world->amp.slot_generation[i]) ||
+               c->actor_plus_one==p+1u)continue;
+        }
+        const uint64_t d=walk_bot_distance(v->x,v->y,(u32)a->xpos,(u32)a->ypos);
+        if(d>(5ULL*65536u)*(5ULL*65536u) ||
+           !avp_bot_in_view_or_nearby(v->heading,v->x,v->y,(u32)a->xpos,(u32)a->ypos,3u) ||
+           !walk_bot_source_los(world,v->x,v->y,(u32)a->xpos,(u32)a->ypos))continue;
+        unsigned n=v->projectile_count;
+        if(n==AVP_MP_BOT_PROJECTILES){
+            if(d>=distances[n-1u])continue;
+            --n;
+        }else ++v->projectile_count;
+        while(n && d<distances[n-1u]){
+            distances[n]=distances[n-1u];v->projectiles[n]=v->projectiles[n-1u];--n;
+        }
+        distances[n]=d;
+        v->projectiles[n]=(AvpMpBotProjectile){a->xpos,a->ypos,a->xvector,a->yvector};
+    }
+}
+/* R699: hostile live player windups only. A nearby threat is noticed even
+ * from the rear, but never through a wall or while the attacker is cloaked. */
+static void walk_bot_melee_windups(AvpMpWalkHost *t,unsigned p,
+    AvpMpNativeWorld *world,AvpMpBotObservation *v)
+{
+    if(!t->dm.enabled || v->player_species==AVP_MP_MARINE)return;
+    uint64_t distances[AVP_MP_BOT_MELEE_WINDUPS];
+    for(unsigned q=0;q<t->actors;q++){
+        if(q==p || avp_mp_life_busy(&t->player_life[q]) ||
+           !walk_vent_world_present(t,q) ||
+           avp_mp_session_player_world(&t->session,q)!=avp_mp_session_player_world(&t->session,p))continue;
+        const AvpMpActorNativeState *e=t->session.player[q];
+        if(!e || e->player.player_energy<=0 || e->player.game_over || e->player.invisflag)continue;
+        const unsigned fire=avp_mp_melee_pending_fire(&e->weapon,e->player.player_type);
+        if(!fire)continue;
+        const uint64_t d=walk_bot_distance(v->x,v->y,e->player.x_pos,e->player.y_pos);
+        if(d>(2ULL*65536u)*(2ULL*65536u) ||
+           !walk_bot_source_los(world,v->x,v->y,e->player.x_pos,e->player.y_pos))continue;
+        unsigned n=v->melee_windup_count;
+        if(n==AVP_MP_BOT_MELEE_WINDUPS){if(d>=distances[n-1])continue;--n;}
+        else ++v->melee_windup_count;
+        while(n && d<distances[n-1]){
+            distances[n]=distances[n-1];v->melee_windups[n]=v->melee_windups[n-1];--n;
+        }
+        distances[n]=d;
+        v->melee_windups[n]=(AvpMpBotMeleeWindup){(int32_t)e->player.x_pos,
+            (int32_t)e->player.y_pos,e->player.x_vel,e->player.y_vel,e->player.centre_angle,fire};
+    }
+}
 static void walk_bot_scan_contacts(AvpMpWalkHost *t,unsigned p,
     const AvpMpNativeWorld *world,const AvpMpActorNativeState *actor,
     const AvpMpBotObservation *v)
 {
     AvpMpBotContact *contacts=t->contacts[p];
     const unsigned level=world->map->level;
+    AvpMpBotCombatLock *lock=&t->combat_lock[p];
+    const AvpMpBotState *prior=&t->bots[p];
+    const unsigned melee=v->player_species==AVP_MP_ALIEN ||
+        (v->player_species==AVP_MP_PREDATOR &&
+         (v->current_weapon==1u || v->current_weapon==4u));
+    const unsigned memory=v->behavior==AVP_MP_BOT_BERSERKER?120u:AVP_BOT_MEMORY_TICKS;
+    avp_mp_bot_lock_door_progress(lock,melee,level,
+        prior->physical_valid && prior->physical_level==level && prior->combat_door_progress,
+        prior->combat_door_slot,prior->physical_tick,v->tick);
     const int tracker=v->player_species==AVP_MP_MARINE &&
                       actor->hudview.show_mt!=0;
     for(unsigned i=0;i<AVP_NUM_AMPS;i++){
@@ -2863,7 +3162,7 @@ static void walk_bot_scan_contacts(AvpMpWalkHost *t,unsigned p,
         avp_bot_trail_sample(trail,level,world->amp.slot_generation[i],v->tick,x,y);
         avp_bot_contact_update_budget(&contacts[i],level,
             world->amp.slot_generation[i],v->tick,x,y,sight,radar,
-            v->behavior==AVP_MP_BOT_BERSERKER?120u:AVP_BOT_MEMORY_TICKS);
+            avp_mp_bot_lock_contact_budget(lock,melee,level,i,memory));
         if(!sight&&!radar){
             AvpMpBotTrailPoint crumb;
             if(avp_bot_trail_visible(trail,level,world->amp.slot_generation[i],
@@ -2889,8 +3188,15 @@ static void walk_bot_scan_contacts(AvpMpWalkHost *t,unsigned p,
         /* New local-multiplayer motion contacts obey the original scanner
          * range. No opponent position is learned through a wall beyond 15 m. */
         radar=tracker && avp_bot_motion_range(v->x,v->y,x,y);
+        /* A recent real PvP hit provides directional awareness for its
+         * actual source only, still within optical range and native LOS. */
+        const int hit_source=(avp_mp_bot_hit_recent(&t->bot_hit[p],q,level,
+            1u+t->dm.deaths[q],v->tick) ||
+            avp_mp_bot_hit_recent(&t->bot_close_hit[p],q,level,
+                1u+t->dm.deaths[q],v->tick)) &&
+            avp_bot_nearby_peripheral(v->x,v->y,x,y,AVP_BOT_SIGHT_TILES);
         sight=!enemy->player.invisflag &&
-            avp_bot_in_view(v->heading,v->x,v->y,x,y) &&
+            (hit_source || avp_bot_in_view(v->heading,v->x,v->y,x,y)) &&
             walk_bot_source_los((AvpMpNativeWorld *)world,v->x,v->y,x,y);
         /* Invisible Predator players leave no retroactively discoverable
          * optical trail. Marine motion-tracker contacts remain independent. */
@@ -2899,7 +3205,7 @@ static void walk_bot_scan_contacts(AvpMpWalkHost *t,unsigned p,
                                  1u+t->dm.deaths[q],v->tick,x,y);
         avp_bot_contact_update_budget(c,level,1u+t->dm.deaths[q],
                                 v->tick,x,y,sight,radar,
-            v->behavior==AVP_MP_BOT_BERSERKER?120u:AVP_BOT_MEMORY_TICKS);
+            avp_mp_bot_lock_contact_budget(lock,melee,level,AVP_NUM_AMPS+q,memory));
         if(!sight&&!radar && !enemy->player.invisflag){
             AvpMpBotTrailPoint crumb;
             if(avp_bot_trail_visible(&t->player_trails[q],level,
@@ -3771,7 +4077,7 @@ static unsigned walk_bot_airlock_seat(const AvpMpWalkHost *t,unsigned p,
     for(unsigned q=0;q<t->actors;q++)if(q!=p &&
        !t->session.setup.bot_enabled[q] &&
        avp_mp_session_player_world(&t->session,q)==here &&
-       !avp_mp_life_busy(&t->player_life[q])){
+       !avp_mp_life_busy(&t->player_life[q]) && walk_vent_world_present(t,q)){
         const AvpMpActorNativeState *a=
             (const AvpMpActorNativeState*)t->session.player[q];
         if(!a||a->player.player_energy<=0||a->player.game_over)continue;
@@ -4074,7 +4380,7 @@ static void walk_bot_coordinate_airlock(AvpMpWalkHost *t,unsigned p,
     for(unsigned q=0;q<t->actors;q++)if(q!=p &&
        !t->session.setup.bot_enabled[q] &&
        avp_mp_session_player_world(&t->session,q)==here &&
-       !avp_mp_life_busy(&t->player_life[q])){
+       !avp_mp_life_busy(&t->player_life[q]) && walk_vent_world_present(t,q)){
         const AvpMpActorNativeState *a=(const AvpMpActorNativeState*)
                                     t->session.player[q];
         if(a && a->player.player_energy>0 && !a->player.game_over &&
@@ -4148,7 +4454,7 @@ static void walk_bot_coordinate_airlock(AvpMpWalkHost *t,unsigned p,
         for(unsigned q=0;q<t->actors;q++)if(q!=p &&
            !t->session.setup.bot_enabled[q] &&
            avp_mp_session_player_world(&t->session,q)==here &&
-           !avp_mp_life_busy(&t->player_life[q])){
+           !avp_mp_life_busy(&t->player_life[q]) && walk_vent_world_present(t,q)){
             const AvpMpActorNativeState *a=
                 (const AvpMpActorNativeState*)t->session.player[q];
             if(!a || a->player.player_energy<=0 || a->player.game_over ||
@@ -4693,6 +4999,57 @@ static int walk_bot_visible_corpse_supply(AvpMpWalkHost *t,unsigned p,
     v->target_y=(c->y&0xffff0000u)|0x8000u;
     return 1;
 }
+/* R648: shared pickups remain available per player. A nearby friendly
+ * bot with a matching final intent raises cost by two cardinal steps,
+ * never reserves the item. Do not use hostile DM intentions. */
+static unsigned walk_bot_supply_crowd_cost(AvpMpWalkHost *t,unsigned p,
+    const AvpMpNativeWorld *world,const AvpMpBotObservation *v,unsigned slot)
+{
+    if(t->dm.enabled || !t->session.setup.player_collisions || slot>=AVP_NUM_AMPS)return 0u;
+    const AvpAmp *amp=&world->amp.actors[slot];
+    const unsigned level=world->map->level;
+    const u32 x=(u32)amp->xpos,y=(u32)amp->ypos;
+    if((v->x>>16)==(x>>16) && (v->y>>16)==(y>>16))return 0u;
+    const uint64_t own=walk_bot_distance(v->x,v->y,x,y);
+    for(unsigned q=0;q<t->actors;q++){
+        if(q==p || !t->session.setup.bot_enabled[q])continue;
+        const AvpMpBotPickupMemory *m=&t->pickup_memory[q];
+        if(!m->active || m->level!=level || m->slot!=slot ||
+           m->generation!=world->amp.slot_generation[slot] ||
+           m->target_x!=x || m->target_y!=y ||
+           v->tick<m->last_progress_tick || v->tick-m->last_progress_tick>=40u)continue;
+        const AvpMpActorNativeState *peer=t->session.player[q];
+        if(!peer || peer->player.player_energy<=0 || peer->player.game_over ||
+           avp_mp_life_busy(&t->player_life[q]) || !walk_vent_world_present(t,q) ||
+           !walk_mp_item_available(t,q,level,slot,amp))continue;
+        const AvpMpActiveWorld *active=avp_mp_session_player_world(&t->session,q);
+        if(!active || active->context!=world)continue;
+        const uint64_t d=walk_bot_distance(peer->player.x_pos,peer->player.y_pos,x,y);
+        if(d<=(UINT64_C(4)<<32) && (d<own || (d==own && q<p)))return 20u;
+    }
+    return 0u;
+}
+/* A consumed or recycled object is not a failed navigation attempt. */
+static int walk_bot_pickup_intent_live(AvpMpWalkHost *t,unsigned p,
+    const AvpMpNativeWorld *world)
+{
+    const AvpMpBotPickupMemory *m=&t->pickup_memory[p];
+    const unsigned level=world->map->level;
+    if(!m->active || m->level!=level)return 0;
+    if(m->slot<AVP_NUM_AMPS){
+        const AvpAmp *amp=&world->amp.actors[m->slot];
+        return (amp->mode || amp->host_static) && !(amp->flags&(1u<<AMP_COLLECT)) &&
+            world->amp.slot_generation[m->slot]==m->generation &&
+            (u32)amp->xpos==m->target_x && (u32)amp->ypos==m->target_y &&
+            walk_mp_item_available(t,p,level,m->slot,amp);
+    }
+    if(m->slot<WALK_BOT_CORPSE_SLOT_BASE ||
+       !walk_bot_corpse_available(t,p,level,m->slot-WALK_BOT_CORPSE_SLOT_BASE))return 0;
+    const AvpMpCorpse *c=&t->corpses.records[m->slot-WALK_BOT_CORPSE_SLOT_BASE];
+    return (unsigned)c->death_tick==m->generation &&
+        ((c->x&0xffff0000u)|0x8000u)==m->target_x &&
+        ((c->y&0xffff0000u)|0x8000u)==m->target_y;
+}
 /* R472: Empty Marines must not lose supply/escape objectives to combat,
  * low-priority loot or squad regrouping. Use only real available items.
  * Preserve native exit/lift coordination by choosing before its planner. */
@@ -4738,7 +5095,7 @@ static void walk_bot_empty_marine(AvpMpWalkHost *t,unsigned p,
            !walk_bot_supply_useful(actor,v,level,amp))continue;
         if(!avp_mp_bot_route(&v->map,sx,sy,(u32)amp->xpos>>16,
                (u32)amp->ypos>>16,&route) || !route.valid)continue;
-        uint64_t cost=route.cost;
+        uint64_t cost=(uint64_t)route.cost+walk_bot_supply_crowd_cost(t,p,world,v,i);
         /* Avoid supply routes that immediately lead into a nearby threat.
          * Use the first genuine route step, not the final item's angle. */
         if(danger<((uint64_t)3u<<16)*((uint64_t)3u<<16) &&
@@ -4952,6 +5309,7 @@ static void walk_bot_commands(AvpMpWalkHost *t,
      * against the same last few health points. */
     unsigned choke_reserved[AVP_NUM_AMPS]={0};
     t->lift_board_tick=tick;
+    for(unsigned i=0;i<AVP_MP_RETAIL_LEVELS;i++)t->bot_world_cache[i].world=NULL;
     for(unsigned p=0;p<t->actors;p++)if(t->session.setup.bot_enabled[p]){
         const AvpMpActorNativeState *a=(const AvpMpActorNativeState *)t->session.player[p];
         const AvpMpActiveWorld *here=avp_mp_session_player_world(&t->session,p);
@@ -4979,6 +5337,9 @@ static void walk_bot_commands(AvpMpWalkHost *t,
                 t->bots[p].healing_valid=0u;t->bots[p].healing_retry_tick=0u;
                 t->bots[p].healing_scan_level=t->bots[p].healing_scan_cursor=0u;
             }
+            t->combat_lock[p].valid=0u;
+            t->bot_hit[p].source_plus_one=0u;
+            t->bot_close_hit[p].source_plus_one=0u;
             t->bots[p].damage_observed=0u;
             t->bots[p].damage_react_until=0u;
             t->lift_intent[p].level=0u;
@@ -5012,7 +5373,14 @@ static void walk_bot_commands(AvpMpWalkHost *t,
         }
         view.player_species=species;
         view.deathmatch=t->dm.enabled;
+        view.fast_movement=t->dm.enabled?t->dm.fast_movement:0u;
         view.current_weapon=(unsigned)(a->weapon.cur_wepno>0 ? a->weapon.cur_wepno : 0);
+        if(species==AVP_MP_ALIEN){
+            view.alien_weapon_valid=1u;
+            view.alien_weapon_busy=a->weapon.wep_animptr!=NULL;
+            view.alien_weapon_equipping=a->weapon.wep_desel || a->weapon.mp_equip_phase;
+            for(unsigned i=0;i<3u;i++)view.alien_charge[i]=a->weapon.ammo_info[i].cur;
+        }
         if(species==AVP_MP_PREDATOR)view.predator_owned=a->weapon.cur_weps;
         if(species==AVP_MP_MARINE){
             view.marine_inventory_valid=1u;
@@ -5052,13 +5420,14 @@ static void walk_bot_commands(AvpMpWalkHost *t,
         if(world->map && t->retail_catalog_ready){
             /* Alien players are acid-immune. Do not spend route-planning
                cost or steering time on their own species' puddles. */
-            if(species==1u){memset(acid_risk,0,sizeof acid_risk);view.acid_count=0u;}
-            else walk_bot_mark_acid(world,acid_risk,&view);
-            walk_bot_mark_props(world,&view,prop_risk);
+            const unsigned cache_slot=here->level>=1u && here->level<=AVP_MP_RETAIL_LEVELS
+                ?here->level-1u:0u;
+            walk_bot_world_observe(&t->bot_world_cache[cache_slot],world,species,
+                                   &view,acid_risk,prop_risk);
             view.map=(AvpMpBotMap){
                 world->map->bytes+8u,world->map->width,world->map->height,
                 world->doors.wall_flags,world->doors.current_meta,
-                a->access_level,acid_risk,prop_risk,0u};
+                t->april_materials_r877?avp_april_access_route_r878(a->april_access):a->access_level,acid_risk,prop_risk,0u};
             acid_chokes=avp_mp_bot_acid_route_memory(&t->bots[p],&view,acid_risk);
         }
         /* Player collision exemptions match the SAME per-actor original
@@ -5100,13 +5469,8 @@ static void walk_bot_commands(AvpMpWalkHost *t,
             AvpMpBotPickupMemory *memory=&t->pickup_memory[p];
             uint32_t cost=UINT32_MAX;
             const unsigned cell=(view.y>>16)*64u+(view.x>>16);
-            if(memory->active && memory->level==world->map->level &&
-               ((memory->slot<AVP_NUM_AMPS &&
-                world->amp.slot_generation[memory->slot]==memory->generation) ||
-                (memory->slot>=WALK_BOT_CORPSE_SLOT_BASE &&
-                 walk_bot_corpse_available(t,p,world->map->level,
-                     memory->slot-WALK_BOT_CORPSE_SLOT_BASE) &&
-                 (unsigned)t->corpses.records[memory->slot-WALK_BOT_CORPSE_SLOT_BASE].death_tick==memory->generation)) &&
+            if(!walk_bot_pickup_intent_live(t,p,world))memory->active=0u;
+            if(memory->active &&
                view.map.cells && (tick&3u)==0u &&
                cell!=memory->last_route_cell){
                 AvpMpBotRoute path={0};
@@ -5360,6 +5724,7 @@ static void walk_bot_commands(AvpMpWalkHost *t,
                 }
                 dist=walk_bot_distance(view.x,view.y,(u32)amp->xpos,(u32)amp->ypos);
                 estimate=dist/((uint64_t)65536u*65536u)+prio*90u;
+                if(weapon)estimate+=2u*walk_bot_supply_crowd_cost(t,p,world,&view,i);
                 /* Bound Dijkstra work to the eight most promising source
                    pickups on this tick; retain nearest candidate per rank. */
                 for(at=0;at<count && candidates[at].estimate<=estimate;at++);
@@ -5969,6 +6334,92 @@ static void walk_bot_commands(AvpMpWalkHost *t,
                 }
             }
         }
+        /* Stick with a live observed opponent, rather than chasing the nearest
+         * attacker each tick. Preserve explicit rescue and cocoon priorities. */
+        {
+            AvpMpBotCombatLock *lock=&t->combat_lock[p];
+            AvpMpBotContact *contacts=t->contacts[p];
+            const unsigned count=AVP_NUM_AMPS+t->actors;
+            const int melee_lock=species==AVP_MP_ALIEN ||
+                (species==AVP_MP_PREDATOR &&
+                 (view.current_weapon==1u || view.current_weapon==4u));
+            int keep=avp_mp_bot_lock_keep_budget(lock,contacts,count,here->level,tick,
+                avp_mp_bot_lock_budget(lock,melee_lock));
+            /* The initial selector may have picked a different target.
+             * Still release an inspected old clue, never camp empty floor. */
+            if(keep && melee_lock){
+                AvpMpBotContact *c=&contacts[lock->slot];
+                if(!c->sight && !c->tracker && tick>=c->last_seen_tick &&
+                   tick-c->last_seen_tick>=10u &&
+                   walk_bot_distance(view.x,view.y,c->x,c->y)<
+                       ((uint64_t)32768u*32768u)){
+                    avp_bot_contact_investigated(c);lock->valid=0u;keep=0;
+                    if(view.goal==AVP_MP_BOT_HOSTILE && view.target_slot==lock->slot &&
+                       view.hostile_target && !view.target_visible){
+                        view.has_target=view.hostile_target=0u;
+                        walk_bot_patrol(t,p,&view,world->map->level);
+                    }
+                }
+            }
+            const unsigned hit=t->bot_hit[p].source_plus_one;
+            const int hit_valid=t->dm.enabled && hit && hit<=t->actors &&
+                avp_mp_bot_hit_recent(&t->bot_hit[p],hit-1u,here->level,
+                    1u+t->dm.deaths[hit-1u],tick) &&
+                contacts[AVP_NUM_AMPS+hit-1u].sight &&
+                contacts[AVP_NUM_AMPS+hit-1u].serial==t->bot_hit[p].serial;
+            const int close_hit=t->dm.enabled && avp_mp_bot_close_hit_preempts(
+                &t->bot_close_hit[p],lock,AVP_NUM_AMPS,t->actors,here->level,
+                tick,view.x,view.y,contacts);
+            if(((view.goal==AVP_MP_BOT_HOSTILE && view.hostile_target) ||
+                ((keep || hit_valid || close_hit) && (view.goal==AVP_MP_BOT_PATROL ||
+                 view.goal==AVP_MP_BOT_FOLLOW || view.goal==AVP_MP_BOT_INVESTIGATE))) &&
+               !view.other_player_alien_trapped && !view.other_player_swarmed &&
+               !view.retreat_to_teammate && !view.marine_unarmed &&
+               !(view.melee_threat==AVP_MP_BOT_THREAT_FACEHUG && view.melee_visible)){
+                if(keep && lock->slot<AVP_NUM_AMPS &&
+                   (!walk_bot_hostile(&world->amp.actors[lock->slot]) ||
+                    world->amp.actors[lock->slot].creature==AC_EGG))keep=0;
+                if(keep && lock->slot>=AVP_NUM_AMPS && !t->dm.enabled)keep=0;
+                if(close_hit){
+                    const unsigned i=AVP_NUM_AMPS+t->bot_close_hit[p].source_plus_one-1u;
+                    avp_mp_bot_lock_acquire(lock,&contacts[i],i,here->level,tick);
+                    keep=lock->valid;
+                }
+                if(!keep && hit_valid){
+                    const unsigned i=AVP_NUM_AMPS+hit-1u;
+                    avp_mp_bot_lock_acquire(lock,&contacts[i],i,here->level,tick);
+                    keep=lock->valid;
+                }
+                if(keep){
+                    view.goal=AVP_MP_BOT_HOSTILE;view.has_target=view.hostile_target=1u;
+                    const unsigned i=lock->slot;
+                    const AvpMpBotContact *c=&contacts[i];
+                    view.target_slot=i;view.target_x=c->x;view.target_y=c->y;
+                    view.target_visible=c->sight;view.tracker_only_target=c->tracker&&!c->sight;
+                    view.target_is_stunned=0u;view.target_energy_positive=1u;
+                    view.target_is_egg=view.target_egg_unopened=0u;
+                    view.target_heading_valid=view.target_health_valid=0u;
+                    if(i<AVP_NUM_AMPS){
+                        const AvpAmp *enemy=&world->amp.actors[i];
+                        view.target_is_marine=enemy->creature==AC_HUMAN;
+                        view.target_is_alien=enemy->creature==AC_ALIEN || enemy->creature==AC_ACRAWL;
+                        view.target_is_stunned=!!(enemy->flags&(1u<<AMP_STUN));
+                    }else{
+                        const AvpMpActorNativeState *enemy=t->session.player[i-AVP_NUM_AMPS];
+                        view.target_is_marine=enemy->player.player_type==PT_HUMAN;
+                        view.target_is_alien=enemy->player.player_type==PT_ALIEN;
+                    }
+                    view.combat_committed=1u;
+                }else{
+                    lock->valid=0u;
+                    if(view.target_slot<count && (view.target_slot>=AVP_NUM_AMPS ||
+                        (walk_bot_hostile(&world->amp.actors[view.target_slot]) &&
+                         world->amp.actors[view.target_slot].creature!=AC_EGG)))
+                        avp_mp_bot_lock_acquire(lock,&contacts[view.target_slot],view.target_slot,here->level,tick);
+                    view.combat_committed=lock->valid;
+                }
+            }else lock->valid=0u;
+        }
         /* The real current facing of an OPTICALLY SIGHTED opponent can
          * justify a Guerilla flank. Do not disclose a heading for old
          * breadcrumbs, motion-tracker contacts or other unseen actors. */
@@ -6230,14 +6681,16 @@ static void walk_bot_commands(AvpMpWalkHost *t,
         if(view.marine_unarmed && !t->evacuation_active)
             walk_bot_empty_marine(t,p,a,world,&view,walk_bot_trail_los,world);
         walk_bot_coordinate_lift(t,p,world,&view,tick);
-        /* R278 scanner-only tracking must not rewrite the movement goal
+        /* A briefly occluded combat lock outranks old scanner investigation.
+         * R278 scanner-only tracking must not rewrite the movement goal
          * with a new hidden target coordinate each 10-Hz tick. Retain the
          * previous LIVE scanner contact and its waypoint for a short search
          * commitment. A visible fight, player rescue or elevator trip
          * immediately cancels the commitment. */
         {
             AvpMpBotState *memory=&t->bots[p];
-            if(!view.marine_unarmed && view.goal==AVP_MP_BOT_HOSTILE && view.hostile_target &&
+            if(!view.combat_committed && !view.marine_unarmed &&
+               view.goal==AVP_MP_BOT_HOSTILE && view.hostile_target &&
                !view.target_visible && !(view.other_player_alien_trapped || view.other_player_swarmed) &&
                !view.melee_visible && memory->tracker_seek_valid &&
                tick<memory->tracker_seek_until &&
@@ -6264,7 +6717,7 @@ static void walk_bot_commands(AvpMpWalkHost *t,
                 }
             }
             view.tracker_only_target=0u;
-            if(view.goal==AVP_MP_BOT_HOSTILE && view.hostile_target &&
+            if(!view.combat_committed && view.goal==AVP_MP_BOT_HOSTILE && view.hostile_target &&
                !view.target_visible && view.target_slot<AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS){
                 const AvpMpBotContact *seen=&t->contacts[p][view.target_slot];
                 if(seen->tracker && !seen->sight){
@@ -6660,6 +7113,8 @@ static void walk_bot_commands(AvpMpWalkHost *t,
          * updates. A reused AMP slot must never inherit the old cooldown. */
         avp_mp_bot_egg_watch(&t->bots[p],&view,
             view.target_slot<AVP_NUM_AMPS?world->amp.slot_generation[view.target_slot]:0u);
+        walk_bot_projectiles(t,p,world,a,&view);
+        walk_bot_melee_windups(t,p,world,&view);
         avp_mp_bot_step_precise(&t->bots[p],&view,a->player.max_avel,&cmds[p]);
         /* PRIVATE R292 field-test-only diagnostics, NOT a release change. */
         if(getenv("AVP_BOT_PLAYTEST_TRACE") && (tick%5u==0u || getenv("AVP_BOT_TRACE_EVERY_TICK")))
@@ -6759,11 +7214,29 @@ static void walk_dm_apply_hit(AvpMpWalkHost *t,unsigned shooter,
         else avp_new_health_apply(mode,&victim->player.player_energy,&victim->player.old_energy,victim->player.max_energy);
         return;
     }
+    if(new_energy>0 && shooter!=target && t->session.setup.bot_enabled[target]){
+        const AvpMpActiveWorld *w=avp_mp_session_player_world(&t->session,target);
+        if(w && w==avp_mp_session_player_world(&t->session,shooter)){
+            avp_mp_bot_hit_record(&t->bot_hit[target],&t->combat_lock[target],
+                shooter,AVP_NUM_AMPS,w->level,1u+t->dm.deaths[shooter],
+                t->lift_board_tick);
+            const AvpMpActorNativeState *source=t->session.player[shooter];
+            const uint64_t radius=AVP_MP_BOT_CLOSE_HIT_RADIUS;
+            if(source && walk_bot_distance(scoped?x_pos:victim->player.x_pos,
+                scoped?y_pos:victim->player.y_pos,
+                (avp_mp_actor_scope_active() && t->dm_shooter==shooter)?x_pos:source->player.x_pos,
+                (avp_mp_actor_scope_active() && t->dm_shooter==shooter)?y_pos:source->player.y_pos)<=radius*radius){
+                avp_mp_bot_hit_record(&t->bot_close_hit[target],&t->combat_lock[target],
+                    shooter,AVP_NUM_AMPS,w->level,1u+t->dm.deaths[shooter],
+                    t->lift_board_tick);
+            }
+        }
+    }
     if(new_energy<=0 && !(target<t->players && avp_pc_video_original_god_player(t->video,target))){
         avp_mp_dm_kill(&t->dm,shooter,target);
         t->dm_death_credited[target]=1u;
         /* Scored PvP event, once per death: show each human participant
-         * their own message. Bot IDs are retained up to player #36. */
+         * their own message. Bot IDs are retained up to player #68. */
         avp_mp_kill_notice_record(t->dm_notices,t->players,t->actors,
                                   shooter,target,t->session.tick);
         fprintf(stderr,"Deathmatch: P%u eliminated P%u, score=%u (P%u deaths=%u).\n",
@@ -6787,26 +7260,26 @@ static int walk_dm_projectile_slot(const AvpAmp *a,unsigned *level,unsigned *slo
 static int walk_dm_projectile_owner(AvpMpWalkHost *t,const AvpAmp *a)
 {
     unsigned level,slot;
-    if(!t||!t->dm.enabled||!walk_dm_projectile_slot(a,&level,&slot) ||
-       t->dm_projectile_gen[level][slot]!=avp_amp_slot_generation(slot))return -1;
-    return t->dm_projectile_owner[level][slot] ?
-        (int)t->dm_projectile_owner[level][slot]-1:-1;
+    if(!t||!walk_dm_projectile_slot(a,&level,&slot))return -1;
+    const AvpMpScoreCredit *c=&t->projectile_credit[level][slot];
+    return avp_mp_score_credit_matches(c,avp_amp_slot_generation(slot)) ?
+        (int)c->actor_plus_one-1:-1;
 }
 static void walk_dm_register_projectile(AvpMpWalkHost *t,const AvpAmp *a,
-                                        unsigned owner,unsigned predator_uncloaked)
+                                        unsigned owner,s16 species,unsigned predator_uncloaked)
 {
     unsigned level,slot;
     if(!t||owner>=t->actors||!walk_dm_projectile_slot(a,&level,&slot))return;
-    t->dm_projectile_owner[level][slot]=(uint8_t)(owner+1u);
+    avp_mp_projectile_credit_register(&t->projectile_credit[level][slot],
+        slot,owner,species);
     t->dm_projectile_predator_uncloaked[level][slot]=(uint8_t)!!predator_uncloaked;
-    t->dm_projectile_gen[level][slot]=avp_amp_slot_generation(slot);
 }
 static void walk_dm_projectile_spawn(void *user,const AvpAmp *a)
 {
     AvpMpWalkHost *t=(AvpMpWalkHost *)user;
     if(t && a && t->dm_shooter<t->actors &&
        (a->flags&(1u<<AMP_PLAYER)))
-        walk_dm_register_projectile(t,a,t->dm_shooter,
+        walk_dm_register_projectile(t,a,t->dm_shooter,player_type,
             player_type==PT_PREDATOR && !invisflag);
 }
 static void walk_dm_explosion_spawn(void *user,const AvpAmp *bolt,const AvpAmp *explosion_amp)
@@ -6814,10 +7287,12 @@ static void walk_dm_explosion_spawn(void *user,const AvpAmp *bolt,const AvpAmp *
     AvpMpWalkHost *t=(AvpMpWalkHost *)user;
     int owner=walk_dm_projectile_owner(t,bolt);
     if(owner>=0){
-        unsigned level,slot,uncloaked=0u;
-        if(walk_dm_projectile_slot(bolt,&level,&slot))
-            uncloaked=t->dm_projectile_predator_uncloaked[level][slot];
-        walk_dm_register_projectile(t,explosion_amp,(unsigned)owner,uncloaked);
+        unsigned level,slot;
+        if(walk_dm_projectile_slot(bolt,&level,&slot)){
+            const AvpMpScoreCredit c=t->projectile_credit[level][slot];
+            walk_dm_register_projectile(t,explosion_amp,(unsigned)owner,c.species,
+                t->dm_projectile_predator_uncloaked[level][slot]);
+        }
     }
 }
 static int walk_dm_projectile_hit(void *user,const AvpAmp *a)
@@ -6827,7 +7302,7 @@ static int walk_dm_projectile_hit(void *user,const AvpAmp *a)
     unsigned best=AVP_LOCAL_MP_MAX_ACTORS;
     uint64_t best_distance=UINT64_MAX;
     int damage;
-    if(!t||owner<0||t->dm.finished ||
+    if(!t||!t->dm.enabled||owner<0||t->dm.finished ||
        !(damage=avp_mp_dm_projectile_damage(a->creature)))return 0;
     /* Projectiles stay in their native world even if their shooter exits
      * that level before impact. Source world/slot/generation is authoritative. */
@@ -6857,7 +7332,9 @@ static int walk_dm_explosion_damage(void *user,const AvpAmp *a)
 {
     AvpMpWalkHost *t=(AvpMpWalkHost *)user;
     int owner=walk_dm_projectile_owner(t,a);
-    if(!t||owner<0)return 0;
+    /* Barrel ownership is for NPC scoring only: preserve the pre-existing
+     * native barrel player-damage path rather than enable a new PvP rule. */
+    if(!t||!t->dm.enabled||owner<0||a->creature==AC_DRUM)return 0;
     for(unsigned q=0;q<t->actors;q++)if(
         avp_mp_session_player_world(&t->session,q) &&
         avp_mp_session_player_world(&t->session,q)->level==(unsigned)cur_level &&
@@ -6960,9 +7437,9 @@ static int walk_run_terminal(AvpMpWalkHost *t,unsigned p)
     int terminal_ui_unavailable=0;
     const AvpRuntimeOps *runtime=avp_runtime_ops();
     unsigned offset;
-    if(!t||p>=t->actors||!(t->terminal_pending_mask&(1u<<p)))return 0;
+    if(!t||p>=t->actors||!(t->terminal_pending_mask&AVP_MP_ACTOR_BIT(p)))return 0;
     offset=t->terminal_pending_offset[p];
-    t->terminal_pending_mask&=~(1u<<p);
+    t->terminal_pending_mask&=~AVP_MP_ACTOR_BIT(p);
     if(t->dm.enabled)return 1; /* Never enter a terminal UI in Deathmatch. */
     active=avp_mp_session_player_world(&t->session,p);
     actor=(AvpMpActorNativeState *)t->session.player[p];
@@ -7050,7 +7527,11 @@ static int walk_run_terminal(AvpMpWalkHost *t,unsigned p)
     if(runtime && runtime->play_sfx)runtime->play_sfx(runtime->user,AVP_FX_COMPE);
     /* COMPUTER.S itself manages original CLUT, text rendering, menus,
      * countdown arming, first aid and the escape-pod launch event. */
-    Computer();
+    if(avp_pc_runtime_run_interruptible(Computer)){
+        if(avp_computer_active())RestoreCDisplay();
+        comp_panel=0;
+        goto done;
+    }
     if(runtime && runtime->play_sfx)runtime->play_sfx(runtime->user,AVP_FX_COMPD);
     destructed=destruct_flag!=0;
     launched=launch_flag!=0;
@@ -7103,16 +7584,17 @@ static int walk_random_level_spawn(AvpMpWalkHost *t,unsigned p)
     unsigned candidates[AVP_MP_RETAIL_LEVELS];
     if(!t || p>=t->actors || !t->retail_catalog_ready ||
        t->session.setup.custom_session_id==AVP_MP_CUSTOM_LEVEL)return 0;
-    for(unsigned i=0;i<AVP_MP_RETAIL_LEVELS;i++)candidates[i]=i+1u;
-    for(unsigned i=AVP_MP_RETAIL_LEVELS-1u;i>0;i--){
+    unsigned count=t->april_materials_r877?t->retail_maps.level_count:AVP_MP_RETAIL_LEVELS;
+    for(unsigned i=0;i<count;i++)candidates[i]=i+1u;
+    for(unsigned i=count-1u;i>0;i--){
         unsigned j=(unsigned)(avp_random()%(i+1u));
         unsigned tmp=candidates[i];candidates[i]=candidates[j];candidates[j]=tmp;
     }
-    for(unsigned i=0;i<AVP_MP_RETAIL_LEVELS;i++){
+    for(unsigned i=0;i<count;i++){
         const unsigned level=candidates[i];
         /* Do not choose duct levels for Predator first-spawn OR respawn.
          * Keep the original shuffled candidate order for all species. */
-        if(!avp_mp_spawn_level_allowed(t->session.setup.species[p],level))
+        if(!walk_spawn_allowed_r877(t,t->session.setup.species[p],level))
             continue;
         const AvpMpActiveWorld *current=avp_mp_session_player_world(&t->session,p);
         int ok=0;
@@ -7130,17 +7612,29 @@ static int walk_random_level_spawn(AvpMpWalkHost *t,unsigned p)
         t->random_level_entry[p]=0;
         t->entering_reset[p]=0;
         memset(&t->entering[p],0,sizeof t->entering[p]);
+        if(t->session.faulted)return -1;
         if(ok){
             AvpMpActorNativeState *actor=(AvpMpActorNativeState *)t->session.player[p];
-            if(!walk_clear_arrival_enemies(t,AVP_MP_ACTOR_BIT(p)))return 0;
+            /* A committed arrival is not a retryable failed join. */
+            if(!walk_clear_arrival_enemies(t,AVP_MP_ACTOR_BIT(p)))return -1;
             if(actor){t->spawn_x[p]=actor->player.x_pos;t->spawn_y[p]=actor->player.y_pos;}
             return 1;
         }
     }
     return 0;
 }
+/* Keep the roll private until the destination transaction succeeds. A
+ * refused join must not reroll the species or advance the RNG again. */
+static unsigned walk_respawn_species_choice(AvpMpWalkHost *t,unsigned p,
+                                            u16 (*roll)(void))
+{
+    if(!t->respawn_species_choice[p])
+        t->respawn_species_choice[p]=1u+(unsigned)(roll()%3u);
+    return t->respawn_species_choice[p]-1u;
+}
 static int walk_respawn(AvpMpWalkHost *t,unsigned p)
 {
+    if(!t || p>=AVP_LOCAL_MP_MAX_ACTORS || p>=t->actors)return 0;
     AvpMpActorNativeState *a=(AvpMpActorNativeState *)t->session.player[p];
     AvpMpRespawnPlan plan;
     if(!a || !avp_mp_respawn_plan(a,
@@ -7153,7 +7647,7 @@ static int walk_respawn(AvpMpWalkHost *t,unsigned p)
      * and the existing campaign-start option remains authoritative in co-op. */
     if(t->random_species[p] && t->session.setup.random_species_on_respawn){
         static const unsigned species_level[3]={3u,14u,15u};
-        const unsigned next=(unsigned)(avp_random()%3u);
+        const unsigned next=walk_respawn_species_choice(t,p,avp_random);
         if(!t->species_start_ready[next])return 0;
         t->session.setup.species[p]=next;
         plan.kind=AVP_MP_RESPAWN_SPECIES_START;
@@ -7170,13 +7664,15 @@ static int walk_respawn(AvpMpWalkHost *t,unsigned p)
     const AvpMpActiveWorld *death_world=avp_mp_session_player_world(&t->session,p);
     const int predator_duct_restart=death_world &&
         (t->dm.enabled || t->session.setup.spawn_in_random_level) &&
-        !avp_mp_spawn_level_allowed(t->session.setup.species[p],death_world->level);
+        !walk_spawn_allowed_r877(t,t->session.setup.species[p],death_world->level);
     if((t->session.setup.respawn_on_random_level || predator_duct_restart) &&
        t->session.setup.custom_session_id!=AVP_MP_CUSTOM_LEVEL){
-        if(!walk_random_level_spawn(t,p))return 0;
+        const int result=walk_random_level_spawn(t,p);
+        if(result<=0)return result;
         a=(AvpMpActorNativeState *)t->session.player[p];
         t->prev_x[p]=a->player.x_pos;t->prev_y[p]=a->player.y_pos;
         t->prev_angle[p]=a->player.centre_angle;
+        avp_pc_video_local_mp_invalidate_spy_weapon(t->video,p);
         if(t->dm.enabled && t->dm.fast_movement)
             avp_mp_dm_speed(1,&a->player.max_speed,&a->player.acc_shift);
         t->dm_death_credited[p]=0u;
@@ -7190,53 +7686,37 @@ static int walk_respawn(AvpMpWalkHost *t,unsigned p)
         ++t->completed_respawns;
         return 1;
     }
-    if(t->dm.enabled || t->session.setup.spawn_in_random_level){
+    if(t->dm.enabled || t->session.setup.spawn_in_random_level ||
+       (t->april_materials_r877&&plan.kind!=AVP_MP_RESPAWN_COCOON)){
         const AvpMpActiveWorld *current=avp_mp_session_player_world(&t->session,p);
         if(!current)return 0;
         plan.kind=AVP_MP_RESPAWN_SPECIES_START;
-        plan.target_level=current->level;
+        plan.target_level=t->april_materials_r877&&!t->dm.enabled&&t->session.setup.respawn_campaign_start?t->level:current->level;
         plan.new_x=plan.new_y=-1;
     }
     {const AvpMpActiveWorld *current=avp_mp_session_player_world(&t->session,p);
      if(!current)return 0;
      if(plan.target_level!=current->level){
         /* Cross-world respawn first performs the same transactional move
-         * as a real exit; no other world loses its doors/enemies. The
-         * destination join reconstructs the original fresh actor loadout
-         * with the supplied species-start and honor/shotgun policy. */
+         * as a real exit; no other world loses its doors/enemies. A
+         * species restart restores its original loadout; a cocoon join
+         * retains the old Alien state until native HUD consumption commits. */
         if(!t->retail_catalog_ready)return 0;
-        if(plan.kind==AVP_MP_RESPAWN_COCOON){
-            /* Cocoon consumption mutates the original HUD inventory. Until
-             * the detached transaction can roll back its side effects, do
-             * not consume a life if a different world must be loaded. */
-            return 0;
-        }
         memset(&t->entering[p],0,sizeof(t->entering[p]));
         t->entering[p].valid=1;
         t->entering[p].target_level=(s16)plan.target_level;
         t->entering[p].new_x=plan.new_x;
         t->entering[p].new_y=plan.new_y;
-        t->entering_reset[p]=1;
-        {int moved=avp_mp_session_move(&t->session,p,plan.target_level);
+        t->entering[p].use_cocoon=plan.kind==AVP_MP_RESPAWN_COCOON;
+        t->entering_reset[p]=plan.kind!=AVP_MP_RESPAWN_COCOON;
+        {int moved=plan.kind==AVP_MP_RESPAWN_COCOON ?
+            avp_mp_cocoon_respawn_transfer(&t->session,p,&plan) :
+            avp_mp_session_move(&t->session,p,plan.target_level);
          memset(&t->entering[p],0,sizeof(t->entering[p]));
          t->entering_reset[p]=0;
-         if(!moved)return 0;}
+         if(moved<=0)return moved;}
         a=(AvpMpActorNativeState *)t->session.player[p];
-        if(!walk_clear_arrival_enemies(t,AVP_MP_ACTOR_BIT(p)))return 0;
-        t->prev_x[p]=a->player.x_pos;t->prev_y[p]=a->player.y_pos;
-        t->prev_angle[p]=a->player.centre_angle;
-        /* The death fade is allowed to hold the camera only until the
-         * transactional destination join has completed. Previously this
-         * cross-world return skipped the release, permanently freezing view. */
-        avp_mp_death_camera_end(&t->death_camera[p]);
-        walk_shared_arrival_refresh(t,AVP_MP_ACTOR_BIT(p));
-        t->collected_keycards[p]=0;
-        walk_reset_mp_item_claims(t,p);
-        memset(t->contacts[p],0,sizeof t->contacts[p]);
-        ++t->completed_respawns;
-        fprintf(stderr,"MP P%u cross-level respawn: level %u, camera released.\n",
-                p+1u,plan.target_level);
-        return 1;
+        goto respawn_committed;
      }}
     if(plan.kind==AVP_MP_RESPAWN_COCOON){
         AvpMpNativeScope scope={0};
@@ -7252,13 +7732,17 @@ static int walk_respawn(AvpMpWalkHost *t,unsigned p)
         if(!avp_mp_native_actor_enter(&scope,a)){
             (void)avp_mp_native_world_leave(&scope,world);return 0;
         }
+        const AvpCocoonState consumed=cocoon_data[AVP_MAX_COCOONS-1];
         UseCocoon();  /* Original HUD.S removes the ready cocoon. */
+        (void)avp_mp_hatch_cocoon_ref(&consumed,a->cocoon_refs[AVP_MAX_COCOONS-1]);
+        /* No native LoadLevel follows this persistent-world resurrection. */
+        use_cocoon=0;ccn_xsave=ccn_ysave=0;
         x_pos=(u32)plan.new_x;y_pos=(u32)plan.new_y;
         x_vel=y_vel=0;player_dead=game_over=key_lock=0;
         new_level=saved_new_level;new_x=saved_new_x;new_y=saved_new_y;
         {int actor_ok=avp_mp_native_actor_leave(&scope,a);
          int world_ok=avp_mp_native_world_leave(&scope,world);
-         if(!actor_ok||!world_ok)return 0;}
+         if(!actor_ok||!world_ok)return -1;}
     }else{
         /* A mixed-species player can die on their species-start level
          * AFTER entering it from a different campaign start. The original
@@ -7280,9 +7764,11 @@ static int walk_respawn(AvpMpWalkHost *t,unsigned p)
         t->entering_reset[p]=0;
         if(!ok)return 0;
     }
-    if(!walk_clear_arrival_enemies(t,AVP_MP_ACTOR_BIT(p)))return 0;
+respawn_committed:
+    if(!walk_clear_arrival_enemies(t,AVP_MP_ACTOR_BIT(p)))return -1;
     t->prev_x[p]=a->player.x_pos;t->prev_y[p]=a->player.y_pos;
     t->prev_angle[p]=a->player.centre_angle;
+    avp_pc_video_local_mp_invalidate_spy_weapon(t->video,p);
     if(t->dm.enabled && t->dm.fast_movement)
         avp_mp_dm_speed(1,&a->player.max_speed,&a->player.acc_shift);
     t->dm_death_credited[p]=0u;
@@ -7300,6 +7786,44 @@ static int walk_respawn(AvpMpWalkHost *t,unsigned p)
      fprintf(stderr,"MP P%u respawn complete at %08x/%08x on original level %u.\n",
             p+1u,(unsigned)a->player.x_pos,(unsigned)a->player.y_pos,
             current?current->level:0u);}
+    return 1;
+}
+
+/* Respawn waiting is unlike a duct wait: no independent transition queue
+ * owns its retry. Retry refused, uncommitted joins every 30 display fields;
+ * preserve black, camera lock and immunity until a successful join. A
+ * failure AFTER committing native state is fatal, never a second respawn. */
+#define AVP_MP_RESPAWN_RETRY_VBL 30u
+static int walk_respawn_display_step(AvpMpWalkHost *t,unsigned p,
+                                    int (*attempt)(AvpMpWalkHost *,unsigned))
+{
+    AvpMpLife *life=&t->player_life[p];
+    unsigned *delay=&t->respawn_retry_vbl[p];
+    if(life->phase!=AVP_MP_LIFE_WAIT_LEVEL){
+        *delay=0u;
+        t->respawn_species_choice[p]=0u;
+    }
+    const int reached_black=avp_mp_life_display_step(life);
+    if(life->phase!=AVP_MP_LIFE_WAIT_LEVEL)return 1;
+    if(!reached_black && *delay && --*delay)return 1;
+    const unsigned old_species=t->session.setup.species[p];
+    const int result=attempt(t,p);
+    if(result<0 || t->session.faulted){
+        fprintf(stderr,"MP P%u committed/faulted respawn cannot retry safely.\n",p+1u);
+        return 0;
+    }
+    if(result){
+        memset(&t->dm_bot_travel[p],0,sizeof t->dm_bot_travel[p]);
+        *delay=0u;
+        t->respawn_species_choice[p]=0u;
+        avp_mp_life_resumed(life);
+    }else{
+        /* Random-species selection can precede a refused destination join.
+         * Do not publish a new species while the old dead actor remains. */
+        t->session.setup.species[p]=old_species;
+        avp_mp_life_wait(life);
+        *delay=AVP_MP_RESPAWN_RETRY_VBL;
+    }
     return 1;
 }
 
@@ -7329,23 +7853,60 @@ static void walk_dm_publish(AvpMpWalkHost *t)
         t->dm.kills,t->dm.deaths,t->dm.elapsed_ticks);
 }
 
-static int walk_is_duct_transfer(unsigned from,const AvpMpTransitionRequest *r)
+static int walk_is_duct_transfer(const AvpMpWalkHost *t,unsigned from,const AvpMpTransitionRequest *r)
 {
     if(!r || !r->valid || r->use_cocoon || from<1u || from>15u)return 0;
-    return (from>=AVP_FIRST_DUCT && from<=AVP_LAST_DUCT) ||
+    const unsigned last=t->april_materials_r877?10u:AVP_LAST_DUCT;
+    return (from>=AVP_FIRST_DUCT && from<=last) ||
            ((unsigned)r->target_level>=AVP_FIRST_DUCT &&
-            (unsigned)r->target_level<=AVP_LAST_DUCT);
+            (unsigned)r->target_level<=last);
+}
+
+
+/* A duct fade belongs to one queued exit, not to the actor's next life.
+ * Reconcile missing requests before the dispatcher skips that slot; otherwise
+ * WAIT_LEVEL has no display-clock exit and the actor stays absent forever.
+ * Death/respawn owns its own fade and must not inherit ANY walking exit,
+ * including a same-tick lift or airlock request without a duct fade. */
+static int walk_pending_transition(AvpMpWalkHost *t,unsigned p,
+                                   AvpMpTransitionRequest *request)
+{
+    AvpMpLife *fade=&t->vent_fade[p];
+    const int pending=avp_mp_transition_peek(&t->transitions,p,request);
+    if(avp_mp_life_busy(&t->player_life[p])){
+        AvpMpTransitionRequest ignored;
+        if(pending && !request->use_cocoon){
+            const AvpMpActiveWorld *world=avp_mp_session_player_world(&t->session,p);
+            const AvpMpNativeWorld *native=world?(const AvpMpNativeWorld *)world->context:NULL;
+            (void)avp_mp_transition_commit(&t->transitions,p,&ignored);
+            if(native)walk_release_chamber_effect(t,world->level,
+                native->doors.level_effect_id,t->exit_kind[p],0);
+            memset(&t->entering[p],0,sizeof t->entering[p]);
+            t->entering_reset[p]=0;
+            t->exit_kind[p]=AVP_DOORS_EXIT_NONE;
+        }
+        if(avp_mp_life_busy(fade))memset(fade,0,sizeof *fade);
+        return pending && request->use_cocoon;
+    }
+    if(!pending){
+        if(fade->phase==AVP_MP_LIFE_WAIT_LEVEL)avp_mp_life_resumed(fade);
+        else if(fade->phase==AVP_MP_LIFE_FADE_OUT){
+            /* Reverse from the current brightness, without a black flash. */
+            fade->phase=fade->fade?AVP_MP_LIFE_FADE_IN:AVP_MP_LIFE_ALIVE;
+        }
+    }
+    return pending;
 }
 
 int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                         const AvpMazeCandidate *retail_level,
                         const AvpMazeCandidate *all_mazes,unsigned maze_count,
                         const AvpRomImage *rom,int combat_test,unsigned players,
-                        const AvpLocalMpSetup *requested)
+                        const AvpLocalMpSetup *requested,const u8 *april_materials)
 {
     AvpMpWalkHost *t=(AvpMpWalkHost *)calloc(1,sizeof(*t));
     uint64_t next_tick, next_display, next_render;
-    int quit=0,failed=0,completed=0,return_to_title=0,restart_from_f2=0;
+    int quit=0,failed=0,completed=0,return_to_title=0,restart_from_f2=0,quickload=0;
     int start_custom_from_cheat=0;
     int f2_menu_audio_suspended=0;
     uint64_t dm_finished_at=0;
@@ -7361,18 +7922,18 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
     t->evacuation_leader=AVP_LOCAL_MP_MAX_ACTORS;
     if(!avp_pc_video_local_mp_walktest_mode(video,1)||
        !walk_init(t,video,level,retail_level,all_mazes,maze_count,
-                  rom,combat_test,players,requested)){
+                  rom,combat_test,players,requested,april_materials)){
         fprintf(stderr,"MP movement test cannot bind the current original world/actor state.\n");
         walk_cleanup(t);avp_pc_video_local_mp_walktest_mode(video,0);
         free(t);return 1;
     }
     avp_hud_set_coop_countdown(1u);
     if(t->dm.enabled){
-        fprintf(stderr,"Deathmatch mode: level=%u, NPC enemies=%s, fast-equip=%s, score=%s (%u), time=%s (%u min), 2x movement=%s.\n",
+        fprintf(stderr,"Deathmatch mode: level=%u, NPC enemies=%s, fast-equip=%s, score=%s (%u), time=%s (%u min), movement=%ux.\n",
             t->dm.level,t->dm.enemies?"on":"off",t->dm.fast_equip?"on":"off",
             t->dm.score_limit?"limited":"unlimited",t->dm.score_limit,
             t->dm.time_limit_minutes?"limited":"unlimited",t->dm.time_limit_minutes,
-            t->dm.fast_movement?"on":"off");
+            t->dm.fast_movement+1u);
         walk_dm_publish(t);
     }
     fprintf(stderr,"RE27 native %s: %u players, original %s campaign level %u, one window.\n",
@@ -7402,6 +7963,7 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
         uint32_t pad=UINT32_MAX;
         uint64_t now;
         avp_pc_video_poll(video,&pad,&quit);
+        if(quit)break;
         /* Do not route manual spy controls through the 10-Hz Jaguar input
          * scheduler. Consume all ordered key/button press events on every
          * host poll, including multiple quick taps between game ticks. */
@@ -7428,7 +7990,8 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
          * completely unchanged when both enhancement switches are OFF.
          * The high-rate reader consumes mouse impulses, so the buffer also
          * carries those forward exactly once. */
-        if(!quit && avp_pc_video_local_mp_bots_may_think(video) &&
+        if(!quit && !avp_pc_video_menu_open(video) &&
+           avp_pc_video_local_mp_bots_may_think(video) &&
            (avp_pc_video_buffer_short_presses(video)||
             avp_pc_video_buffer_short_analog(video))){
             AvpMpPlayerCommand sampled[AVP_LOCAL_MP_MAX_PLAYERS]={{0}};
@@ -7443,6 +8006,11 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
              * walk_cleanup below releases all rooms, audio and actors. */
             return_to_title=1;
             break;
+        }
+        if(avp_pc_video_session_actions(video)&AVP_PC_ACTION_QUICKLOAD){
+            if(avp_pc_runtime_quickload_allowed()){quickload=1;break;}
+            (void)avp_pc_video_take_quickload(video);
+            fprintf(stderr,"No compatible, safe single-player quicksave found; multiplayer retained.\n");
         }
         if(quit)break;
         now=avp_pc_now_ns();
@@ -7463,7 +8031,9 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                         t->dm.winner==AVP_LOCAL_MP_MAX_ACTORS?"tie":"player (see scoreboard)");
                     avp_jaguar_fullsynth_mp_set_paused(1);
                 }
-                if(now-dm_finished_at>=4000000000ull){return_to_title=1;break;}
+                const unsigned phase=now-dm_finished_at>=4000000000ull?2u:1u;
+                avp_pc_video_local_mp_dm_result_r898(video,phase,&t->dm.frags[0][0],t->dm.uncredited);
+                if(phase==2u&&avp_pc_video_local_mp_dm_result_done_r898(video)){return_to_title=1;break;}
                 if(now>=next_render){
                     avp_pc_video_local_mp_render_alpha(video,1.0);
                     if(!avp_pc_video_present_local_mp(video,&t->session))failed=1;
@@ -7580,18 +8150,14 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
             for(unsigned p=0;p<t->actors;p++)
                 (void)avp_mp_life_display_step(&t->vent_fade[p]);
             for(unsigned p=0;p<t->actors && !victory_ending;p++){
-                if(avp_mp_life_display_step(&t->player_life[p])){
-                    if(walk_respawn(t,p)){
-                        /* A new life has no outstanding DM travel plan. */
-                        memset(&t->dm_bot_travel[p],0,sizeof t->dm_bot_travel[p]);
-                        avp_mp_life_resumed(&t->player_life[p]);
-                    }
-                    else avp_mp_life_wait(&t->player_life[p]);
+                if(!walk_respawn_display_step(t,p,walk_respawn)){
+                    failed=1;break;
                 }
             }
             next_display=avp_presentation_next_display_deadline(
                 next_display,now,1000000000ull/60ull);
         }
+        if(failed)break;
         if(victory_ending){
             /* After the original game_over from the shared AMP world,
              * complete the source end_count (10 simulation ticks) and
@@ -7603,6 +8169,10 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
             }
             if(!victory_countdown && faded){completed=1;quit=1;}
         }else if(now>=next_tick){
+            const int profile_r842=avp_pc_video_mp_profile_enabled_r842();
+            const uint64_t tick_start_r842=profile_r842?avp_pc_now_ns():0;
+            uint64_t bot_ns_r842=0,native_ns_r842=0;
+            int modal_r842=0;
             /* The original host's simulation-pad/analog bridge is part of
              * the game input path, not an optional single-player extra. */
             t->last_pad=avp_pc_video_simulation_pad(video,pad);
@@ -7643,6 +8213,7 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
             avp_amp_set_persistent_enemy_health(avp_pc_video_persistent_enemy_health(video));
             avp_amp_set_persistent_hazard_health(avp_pc_video_persistent_hazard_health(video));
             avp_amp_set_generator_blast_radius(avp_pc_video_generator_blast_radius(video));
+            avp_amp_set_queen_kill_score(avp_pc_video_queen_kill_score(video));
             avp_amp_set_crawl_death_interrupt(avp_pc_video_crawl_death_interrupt(video));
             avp_amp_set_enemy_number_multiplier(avp_pc_video_enemy_number_multiplier(video));
             avp_amp_set_vent_facehuggers(avp_pc_video_vent_facehuggers(video));
@@ -7708,9 +8279,11 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
              * slots only, preserving original P1/P2-P4 input paths for all
              * human participants. Pause remains under local human/menu control. */
             /* Focus loss suppresses HUMAN samples, never an autonomous bot.
-             * Preserve the existing menu/pause guard independently of focus. */
+             * F12 suppresses human samples only; F2 and actual Pause are modal. */
+            {const uint64_t start=profile_r842?avp_pc_now_ns():0;
             if(avp_pc_video_local_mp_bots_may_think(video))
                 walk_bot_commands(t,cmd,ticks);
+            if(profile_r842)bot_ns_r842=avp_pc_now_ns()-start;}
             if(t->session.setup.bot_enabled[0]){
                 t->last_pad=UINT32_MAX;
                 t->p1_forward=t->p1_strafe=t->p1_turn=0.0f;
@@ -7718,7 +8291,7 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                 t->p1_enhanced_aim=t->p1_mouse_aim=0;
                 t->p1_keyboard_strafe=0;
                 t->p1_weapon_delta=0;
-                t->pending_actions&=(AVP_PC_ACTION_CLEAR_ENEMIES|AVP_PC_ACTION_CLEAR_HAZARDS|
+                t->pending_actions&=(AVP_PC_ACTION_CLEAR_ENEMIES|AVP_PC_ACTION_CLEAR_HAZARDS|AVP_PC_ACTION_OPEN_ALL_DOORS|AVP_PC_ACTION_ACTIVATE_EGGS|AVP_PC_ACTION_SECURITY_99|AVP_PC_ACTION_SPAWN_ENEMY_R898|
                     AVP_PC_ACTION_REFRESH_LEVEL);
             }
             /* Original PC quick-turn binding for P1, dedicated keyboard,
@@ -7726,13 +8299,13 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
             {unsigned n=avp_pc_video_take_quick_turn(video);
              if(n && !t->session.setup.bot_enabled[0]){
                  const AvpMpActorNativeState *a=(const AvpMpActorNativeState *)t->session.player[0];
-                 if(a&&!avp_mp_life_busy(&t->player_life[0]))
+                 if(a&&walk_amp_world_present(t,0u))
                      avp_pc_quick_turn_enqueue(&t->quick_turn[0],
                         a->player.centre_angle,now,n);
              }}
             for(unsigned p=1;p<t->players;p++){
                 uint32_t held=cmd[p].actions&(1u<<AVP_MP_QUICK_TURN);
-                if(held&&!t->quick_held[p]&&!avp_mp_life_busy(&t->player_life[p])){
+                if(held&&!t->quick_held[p]&&walk_amp_world_present(t,p)){
                     const AvpMpActorNativeState *a=(const AvpMpActorNativeState *)t->session.player[p];
                     if(a)avp_pc_quick_turn_enqueue(&t->quick_turn[p],
                          a->player.centre_angle,now,1u);
@@ -7794,7 +8367,9 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                 if(native && active->member_mask)
                     native->hud_world=t->shared_countdown;
             }
+            {const uint64_t start=profile_r842?avp_pc_now_ns():0;
             if(!avp_mp_session_tick(&t->session,cmd))failed=1;
+            if(profile_r842)native_ns_r842=avp_pc_now_ns()-start;}
             /* All original world tick paths advanced to the SAME session
              * time. Snapshot one resulting countdown to seed the next tick.
              * A later level transition must not restart its 2-minute clock. */
@@ -7858,7 +8433,8 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
              * simulation while the operator browses. Process simultaneous
              * actors deterministically in player order. */
             if(!failed && t->terminal_pending_mask){
-                for(unsigned p=0;p<t->actors;p++)if(t->terminal_pending_mask&(1u<<p)){
+                modal_r842=1;
+                for(unsigned p=0;p<t->actors;p++)if(t->terminal_pending_mask&AVP_MP_ACTOR_BIT(p)){
                     int status=walk_run_terminal(t,p);
                     if(!status){failed=1;break;}
                     if(status==2){
@@ -7890,11 +8466,11 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                 unsigned old_level;
                 u32 old_level_effect=0;
                 int moved=0;
-                if(!avp_mp_transition_peek(&t->transitions,p,&request))continue;
+                if(!walk_pending_transition(t,p,&request))continue;
                 old_world=avp_mp_session_player_world(&t->session,p);
                 if(!old_world){failed=1;break;}
                 old_level=old_world->level;
-                if(walk_is_duct_transfer(old_level,&request)){
+                if(walk_is_duct_transfer(t,old_level,&request)){
                     AvpMpLife *fade=&t->vent_fade[p];
                     if(fade->phase==AVP_MP_LIFE_ALIVE ||
                        (fade->phase==AVP_MP_LIFE_FADE_OUT && fade->fade==0u)){
@@ -7924,11 +8500,13 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                  * Ducts, cocoon escapes and other transitions remain solo. */
                 const int bot_interlock=t->session.setup.bot_enabled[p] &&
                     t->exit_kind[p]==AVP_DOORS_EXIT_AIRLOCK;
-                unsigned passengers=(!bot_interlock ||
+                AvpMpActorMask passengers=(!bot_interlock ||
                     walk_bot_airlock_commit_ready(
                         (const AvpMpNativeWorld *)old_world->context,
                         (const AvpMpActorNativeState *)t->session.player[p],&request))?
                     walk_room_passengers(t,p,&request):0u;
+                _Static_assert(sizeof(passengers)==sizeof(AvpMpActorMask),
+                    "Transition passenger mask must retain all actor slots");
                 /* Existing refusal path consumes the stale request and
                  * releases its pressure cue. Next tick the bot replans
                  * the closing sequence instead of teleporting. */
@@ -8008,9 +8586,6 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                 if(moved){
                     if(t->vent_fade[p].phase==AVP_MP_LIFE_WAIT_LEVEL)
                         avp_mp_life_resumed(&t->vent_fade[p]);
-                    /* The original single-player level entry always ends
-                     * the transfer cue. Do it only after group commit. */
-                    walk_finish_exit_effect(t,old_level,old_level_effect);
                     /* A grouped lift/airlock may contain independently
                      * queued original requests from two players in the same
                      * tick. Commit each only AFTER all passengers arrived,
@@ -8021,12 +8596,15 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                         AvpMpTransitionRequest consumed;
                         (void)avp_mp_transition_commit(&t->transitions,q,&consumed);
                     }
+                    walk_release_chamber_effect(t,old_level,old_level_effect,
+                        t->exit_kind[p],request.use_cocoon);
                     for(unsigned q=0;q<t->actors;q++)if(passengers&(AVP_MP_ACTOR_BIT(q))){
                         avp_pc_quick_turn_cancel(&t->quick_turn[q]);
                         t->exit_kind[q]=AVP_DOORS_EXIT_NONE;
                         const AvpMpActorNativeState *a=(const AvpMpActorNativeState *)t->session.player[q];
                         t->prev_x[q]=a->player.x_pos;t->prev_y[q]=a->player.y_pos;
                         t->prev_angle[q]=a->player.centre_angle;
+                        avp_pc_video_local_mp_invalidate_spy_weapon(t->video,q);
                         avp_pc_live_heading_reset(&t->live_heading[q]);
                         t->live_last_game_angle[q]=a->player.centre_angle;
                     }
@@ -8037,17 +8615,16 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                      t->live_last_game_angle[p]=a->player.centre_angle;}
                     fprintf(stderr,"MP P%u original retail transfer complete: %u -> %u with %u room passenger(s) (other worlds retained).\n",
                             p+1u,old_level,(unsigned)request.target_level,
-                            (unsigned)__builtin_popcount(passengers)-1u);
+                            avp_mp_actor_mask_count(passengers)-1u);
                 }else{
                     if(t->vent_fade[p].phase==AVP_MP_LIFE_WAIT_LEVEL)
                         avp_mp_life_resumed(&t->vent_fade[p]);
-                    /* A failed group arrival must not leave a looping
-                     * pressure/elevator cue indefinitely, either. */
-                    walk_finish_exit_effect(t,old_level,old_level_effect);
                     fprintf(stderr,"MP P%u original retail exit to %u refused; prior world intact.\n",
                             p+1u,(unsigned)request.target_level);
                     {AvpMpTransitionRequest ignored;
                      (void)avp_mp_transition_commit(&t->transitions,p,&ignored);}
+                    walk_release_chamber_effect(t,old_level,old_level_effect,
+                        t->exit_kind[p],request.use_cocoon);
                     t->exit_kind[p]=AVP_DOORS_EXIT_NONE;
                     /* Rejection is not a fatal session error: a destination
                      * elevator may already contain another player's actor.
@@ -8064,6 +8641,8 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
                  * not an entire co-op session failure. */
             }
             walk_shared_arrival_refresh(t,0);
+            if(profile_r842){unsigned bots=0;for(unsigned p=0;p<t->actors;p++)bots+=!!t->session.setup.bot_enabled[p];
+                avp_pc_video_mp_profile_r842(t->actors,t->players,bots,bot_ns_r842,native_ns_r842,avp_pc_now_ns()-tick_start_r842,modal_r842);}
             ++ticks;
             next_tick+=sim_period;
             if(now>=next_tick && now-next_tick>sim_period)next_tick=now+sim_period;
@@ -8126,8 +8705,8 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
             /* Preserve a dying subject's original 60-Hz fade. */
             avp_pc_video_local_mp_render_alpha(video,t->presentation_alpha);
             if(!avp_pc_video_present_local_mp(video,&t->session))failed=1;
-            next_render=avp_presentation_next_display_deadline(
-                next_render,avp_pc_now_ns(),render_period);
+            next_render=avp_presentation_render_complete_r596(
+                next_render,render_now,avp_pc_now_ns(),render_period);
         }
         {const uint64_t after=avp_pc_now_ns();
          const uint64_t budget=avp_presentation_sleep_budget(after,
@@ -8155,7 +8734,7 @@ int avp_mp_walktest_run(AvpPcVideo *video,unsigned level,
     player_type=host_campaign_type;
     avp_pc_video_local_mp_walktest_mode(video,0);
     free(t);
-    return failed?AVP_MP_RUN_ERROR:(start_custom_from_cheat?AVP_MP_RUN_CUSTOM_MAP:
+    return failed?AVP_MP_RUN_ERROR:quickload?AVP_MP_RUN_QUICKLOAD:(start_custom_from_cheat?AVP_MP_RUN_CUSTOM_MAP:
            (restart_from_f2?AVP_MP_RUN_RESTART:
            (return_to_title?AVP_MP_RUN_TITLE:
            (completed?AVP_MP_RUN_COMPLETED:AVP_MP_RUN_EXIT))));

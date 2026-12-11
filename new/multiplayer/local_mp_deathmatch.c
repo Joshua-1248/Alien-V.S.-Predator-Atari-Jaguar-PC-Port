@@ -126,7 +126,9 @@ void avp_mp_dm_kill(AvpMpDeathmatch *m,unsigned killer,unsigned victim)
 {
     if(!m||!m->enabled||m->finished||victim>=m->players)return;
     m->deaths[victim]++;
-    if(killer>=m->players||killer==victim)return;
+    if(killer>=m->players){m->uncredited[victim]++;return;}
+    m->frags[killer][victim]++;
+    if(killer==victim)return;
     m->kills[killer]++;
     if(m->score_limit && m->kills[killer]>=m->score_limit){
         m->finished=1u;m->winner=killer;

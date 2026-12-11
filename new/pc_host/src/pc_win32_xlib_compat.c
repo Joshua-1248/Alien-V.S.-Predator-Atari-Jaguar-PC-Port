@@ -1,5 +1,6 @@
 #include "pc/win32_xlib_compat.h"
 #include "pc/pc_win32_keymap.h"
+#include "pc_win32_dpi_r724.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -49,8 +50,26 @@ static LRESULT CALLBACK wnd_proc(HWND wnd,UINT message,WPARAM wp,LPARAM lp)
         e.type=ClientMessage;e.xclient.message_type=1;e.xclient.data.l[0]=2;enqueue(&e);return 0;
     case WM_DESTROY:
         e.type=DestroyNotify;enqueue(&e);return 0;
-    case WM_SIZE:
-        e.type=ConfigureNotify;e.xconfigure.width=LOWORD(lp);e.xconfigure.height=HIWORD(lp);enqueue(&e);return 0;
+    case 0x02E0: /* WM_DPICHANGED: suggested outer rect is in screen pixels. */
+        if(lp&&(GetWindowLongPtrA(wnd,GWL_STYLE)&WS_OVERLAPPEDWINDOW)){
+            const RECT *r=(const RECT*)lp;
+            if(r->right>r->left&&r->bottom>r->top)
+                SetWindowPos(wnd,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOACTIVATE|SWP_NOZORDER);
+        }
+        return 0;
+    case WM_SIZE:{
+        RECT r;
+        if(wp!=SIZE_MINIMIZED&&GetClientRect(wnd,&r)){
+            e.type=ConfigureNotify;e.xconfigure.width=r.right-r.left;e.xconfigure.height=r.bottom-r.top;enqueue(&e);
+            if(mouse_grabbed_window==wnd){
+                POINT a={r.left,r.top},b={r.right,r.bottom};
+                if(ClientToScreen(wnd,&a)&&ClientToScreen(wnd,&b)){
+                    RECT clip={a.x,a.y,b.x,b.y};ClipCursor(&clip);
+                }
+            }
+        }
+        return 0;
+    }
     case WM_KILLFOCUS:
         e.type=FocusOut;enqueue(&e);return 0;
     case WM_SETFOCUS:
@@ -114,6 +133,7 @@ static LRESULT CALLBACK wnd_proc(HWND wnd,UINT message,WPARAM wp,LPARAM lp)
 Display *XOpenDisplay(const char *s)
 {
     Display *d;WNDCLASSEXA wc;(void)s;
+    avp_win32_dpi_init_r724();
     d=(Display*)calloc(1,sizeof(*d));if(!d)return NULL;
     if(!registered){memset(&wc,0,sizeof(wc));wc.cbSize=sizeof(wc);wc.hInstance=GetModuleHandleA(NULL);
         wc.lpfnWndProc=wnd_proc;wc.lpszClassName=class_name;wc.hCursor=LoadCursorA(NULL,IDC_ARROW);
@@ -133,7 +153,7 @@ unsigned long WhitePixel(Display *d,int sc){(void)d;(void)sc;return 0xffffffu;}
 Window XCreateSimpleWindow(Display *d,Window parent,int x,int y,unsigned w,unsigned h,unsigned border,unsigned long f,unsigned long b)
 {
     RECT r={0,0,(LONG)w,(LONG)h};(void)parent;(void)border;(void)f;(void)b;
-    AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
+    avp_win32_adjust_client_r724(NULL,&r,WS_OVERLAPPEDWINDOW);
     d->window=CreateWindowExA(0,class_name,"Alien vs Predator",WS_OVERLAPPEDWINDOW,
       x?x:CW_USEDEFAULT,y?y:CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,
       NULL,NULL,GetModuleHandleA(NULL),NULL);
@@ -339,7 +359,7 @@ void avp_win32_display_apply(Window win,unsigned mode,unsigned width,unsigned he
     SetWindowLongPtrA(win,GWL_STYLE,(LONG_PTR)style);
     if(mode==0){
         rect.left=0;rect.top=0;rect.right=(LONG)width;rect.bottom=(LONG)height;
-        AdjustWindowRect(&rect,style,FALSE);w=rect.right-rect.left;h=rect.bottom-rect.top;
+        avp_win32_adjust_client_r724(win,&rect,style);w=rect.right-rect.left;h=rect.bottom-rect.top;
         x=(GetSystemMetrics(SM_CXSCREEN)-w)/2;y=(GetSystemMetrics(SM_CYSCREEN)-h)/2;
     }else{x=0;y=0;w=GetSystemMetrics(SM_CXSCREEN);h=GetSystemMetrics(SM_CYSCREEN);}
     SetWindowPos(win,mode==0?HWND_NOTOPMOST:HWND_TOP,x,y,w,h,SWP_FRAMECHANGED|SWP_SHOWWINDOW);

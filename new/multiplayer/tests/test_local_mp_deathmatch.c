@@ -56,6 +56,11 @@ int main(void){
     assert(m.players==36u);
     for(unsigned i=0;i<3u;i++)avp_mp_dm_kill(&m,35u,3u);
     assert(m.finished && m.winner==35u && m.kills[35u]==3u);
+    setup.bot_count=64u;
+    avp_mp_dm_init(&m,&setup);
+    assert(m.players==68u);
+    for(unsigned i=0;i<3u;i++)avp_mp_dm_kill(&m,67u,64u);
+    assert(m.finished && m.winner==67u && m.kills[67u]==3u && m.deaths[64u]==3u);
     assert(avp_mp_dm_shot_candidate(65536,0,140000,140000,128,0,64,UINT32_MAX,&depth));
     assert(!avp_mp_dm_shot_candidate(-65536,0,140000,140000,128,0,64,UINT32_MAX,&depth));
     /* PvP-only damage table. Values below are the exact limits the user

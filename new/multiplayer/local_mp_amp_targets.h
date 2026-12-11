@@ -14,6 +14,8 @@
  * Non-acid callback -1 means no living target (skip ordinary enemy mode);
  * other invalid target results are errors and must not be replayed.
  */
+/* Explicit unowned stunned Marine: advance its native timer without a HUD recipient. */
+#define AVP_MP_AMP_TARGET_NO_COCOON (-2)
 typedef int (*AvpMpAmpChooseTarget)(void *user, const AvpAmp *creature,
                 unsigned amp_index, AvpMpActorMask member_mask,
                 const AvpMpActorNativeState *const actors[AVP_LOCAL_MP_MAX_ACTORS]);
@@ -44,6 +46,19 @@ int avp_mp_amp_step_targets_spatial(
     AvpMpAmpEnemySoundScope enemy_sound);
 /* Host-only damage scope callback: entering=1 before native damage, 0 after. */
 typedef void (*AvpMpAmpActorDamage)(void *user,unsigned player,int entering);
+/* 0 = legacy targeting, 1 = tracked score (NULL owner discards it).
+ * Callback is called only on a native final death, egg or barrel destruction frame. */
+typedef int (*AvpMpAmpScoreOwner)(void *user,const AvpAmp *amp,unsigned slot,
+                                 AvpMpActorNativeState **owner);
+int avp_mp_amp_native_egg_score_due(const AvpAmp *a);
+int avp_mp_amp_native_barrel_score_due(const AvpAmp *a);
+int avp_mp_amp_native_death_score_due(const AvpAmp *a);
+int avp_mp_amp_step_targets_with_score(
+    AvpMpActorNativeState *actors[AVP_LOCAL_MP_MAX_ACTORS],
+    AvpMpActorMask member_mask, AvpMpAmpChooseTarget choose, void *user,
+    AvpMpActorMask acid_contact_masks[AVP_NUM_AMPS], AvpMpAmpPlayerAcidCue acid_cue,
+    AvpMpAmpEnemySoundScope enemy_sound, AvpMpAmpActorDamage on_damage,
+    AvpMpAmpScoreOwner score_owner);
 int avp_mp_amp_step_targets_with_health(
     AvpMpActorNativeState *actors[AVP_LOCAL_MP_MAX_ACTORS],
     AvpMpActorMask member_mask,AvpMpAmpChooseTarget choose,void *user,

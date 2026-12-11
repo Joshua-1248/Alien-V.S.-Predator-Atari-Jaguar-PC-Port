@@ -110,10 +110,11 @@ static int world_step(void *u)
          * passengers fade through a duct; continue the normal world tick
          * without choosing an artificial victim for native AMP modes. */
         if(active_mask &&
-           !avp_mp_amp_step_targets_with_health(t->actors,active_mask,
+           !avp_mp_amp_step_targets_with_score(t->actors,active_mask,
                 t->host->choose_amp_target,t->host->user,
                 t->host->on_acid_contact ? t->world->acid_contact_masks : NULL,
-                t->host->on_acid_contact,t->host->on_enemy_sound_scope,t->host->on_actor_damage))
+                t->host->on_acid_contact,t->host->on_enemy_sound_scope,t->host->on_actor_damage,
+                t->host->score_owner))
             return 0;
     }
     if(!t->host->advance_level(t->host->user))return 0;
@@ -146,7 +147,6 @@ static int tick_level(void *u,void *level,AvpMpActorMask mask,
         .gamepad_turn_speed=1.0f
     };
     AvpMpBackendTick native_tick={0};
-    (void)tick;
     if(!avp_mp_native_backend_valid(h)||!level||!players||!commands||
        !mask||(mask&~(AVP_MP_ACTOR_VALID_MASK)))return 0;
     /* Validate ALL input samples before publishing any player mutation. */
@@ -166,8 +166,17 @@ static int tick_level(void *u,void *level,AvpMpActorMask mask,
     native_tick.world=(AvpMpNativeWorld *)level;
     native_tick.mask=mask;
     for(p=0;p<AVP_LOCAL_MP_MAX_ACTORS;p++)native_tick.actors[p]=a[p];
-    return avp_mp_native_run_world((AvpMpNativeWorld *)level,a,mask,
-                                   actor_step,world_step,&native_tick);
+    /* Snapshot the committed source world BEFORE any actor/AMP/door step.
+     * This also covers bot-only worlds and actor-spawned projectiles. The
+     * session supplies the tick number which will be visible after success. */
+    AvpMpNativeWorld *w=native_tick.world;
+    if(!avp_mp_native_world_valid(w))return 0;
+    avp_mp_world_presentation_capture(&w->presentation,w->amp.actors,
+        w->amp.slot_generation,w->map->bytes+8u,w->map->width,w->map->height,
+        w->map->level,tick);
+    const int ok=avp_mp_native_run_world(w,a,mask,actor_step,world_step,&native_tick);
+    if(!ok)w->presentation.tick=0;
+    return ok;
 }
 static int render_scoped_actor(void *u,void *level,unsigned subject,void *actor,
                                unsigned viewer,AvpLocalMpSourceFrame *out)
@@ -176,6 +185,7 @@ static int render_scoped_actor(void *u,void *level,unsigned subject,void *actor,
     AvpMpNativeScope scope={0};
     int drawn,actor_ok,level_ok;
     if(!avp_mp_native_backend_valid(h)||!level||!actor||!out)return 0;
+    out->gpu_drawn=0;
     if(!avp_mp_native_world_enter(&scope,(AvpMpNativeWorld *)level))return 0;
     if(!avp_mp_native_actor_enter(&scope,(AvpMpActorNativeState *)actor)){
         (void)avp_mp_native_world_leave(&scope,(AvpMpNativeWorld *)level);
@@ -190,7 +200,7 @@ static int render_scoped_actor(void *u,void *level,unsigned subject,void *actor,
                   (AvpMpActorNativeState *)actor,out);
     actor_ok=avp_mp_native_actor_leave(&scope,(AvpMpActorNativeState *)actor);
     level_ok=avp_mp_native_world_leave(&scope,(AvpMpNativeWorld *)level);
-    return drawn && actor_ok && level_ok && out->pixels;
+    return drawn && actor_ok && level_ok && (out->pixels || out->gpu_drawn);
 }
 static int render_actor(void *u,void *level,unsigned player,void *actor,
                         AvpLocalMpSourceFrame *out)

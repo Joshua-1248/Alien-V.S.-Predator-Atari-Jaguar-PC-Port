@@ -1,0 +1,11 @@
+--- a/tools/package_windows_ucrt64.sh
++++ b/tools/package_windows_ucrt64.sh
+@@ -13,4 +13,7 @@
+ fi
+ 
+ cmake -S "$root" -B "$build" -G Ninja -DAVP_STRICT=ON -DCMAKE_BUILD_TYPE=Release
+-cmake --build "$build" -j4
++# Build the playable Windows target only. The default ALL target also builds
++# Jaguar-source test harnesses that depend on ELF section garbage collection
++# and cannot link as standalone MinGW executables.
++cmake --build "$build" --target avp_pc -j4

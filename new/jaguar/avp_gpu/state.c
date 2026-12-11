@@ -1,5 +1,6 @@
 #include "jaguar/avp_gpu/state.h"
 #include <stdlib.h>
+#include "../../game_micro_optimization/static_world_reuse_r527.h"
 #include <string.h>
 
 void avp_gpu_state_init(AvpAvpGpuState *state)
@@ -28,6 +29,7 @@ void avp_gpu_state_destroy(AvpAvpGpuState *state)
     free(state->host_thermal_pixels);
     avp_gpu_sprite_scratch_destroy(&state->host_aaf_sprite_scratch);
     free(state->host_wall_depth);
+    avp_static_world_destroy(state->host_static_world);
     free(state->host_hud_crop_pixels);
     free(state->host_predator_background_mask);
     free(state->tracker_ring);

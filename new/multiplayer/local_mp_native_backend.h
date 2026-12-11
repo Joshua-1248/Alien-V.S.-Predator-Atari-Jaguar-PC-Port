@@ -51,6 +51,7 @@ typedef struct AvpMpNativeBackendHost {
     AvpMpAmpPlayerAcidCue on_acid_contact;
     AvpMpAmpEnemySoundScope on_enemy_sound_scope;
     AvpMpAmpActorDamage on_actor_damage;
+    AvpMpAmpScoreOwner score_owner;
     AvpMpNativeWorldStep advance_level;
     /* Optional original post-world weapon/HUD script pass. Original NextFrame
      * updates players, then AMP/world, then calls PreFrame/UpdtScrOverlays.

@@ -1,4 +1,5 @@
 #include "local_mp.h"
+#include "../prototype_levels/level_selection_r877.h"
 #include <string.h>
 
 void avp_local_mp_defaults(AvpLocalMpSetup *s)
@@ -39,6 +40,7 @@ void avp_local_mp_copy_session_options(AvpLocalMpSetup *dst,
     dst->dm_fast_equip=src->dm_fast_equip;
     dst->dm_enemies=src->dm_enemies;
     dst->dm_level=src->dm_level;
+    dst->prototype_april_r877=src->prototype_april_r877;
     dst->level_explicit=src->level_explicit;
     memcpy(dst->custom_map_stem,src->custom_map_stem,sizeof dst->custom_map_stem);
     dst->dm_level_travel=src->dm_level_travel;
@@ -64,13 +66,14 @@ void avp_local_mp_validate(AvpLocalMpSetup *s)
     if(s->game_mode>AVP_MP_DEATHMATCH)s->game_mode=AVP_MP_COOP;
     if(s->dm_score_limit>100u)s->dm_score_limit=100u;
     if(s->dm_time_limit>60u)s->dm_time_limit=60u;
-    s->dm_fast_movement=!!s->dm_fast_movement;
+    if(s->dm_fast_movement>3u)s->dm_fast_movement=0u;
     s->dm_fast_equip=!!s->dm_fast_equip;
     s->dm_enemies=!!s->dm_enemies;
     s->dm_level_travel=!!s->dm_level_travel;
     s->dm_cloak_damage=!!s->dm_cloak_damage;
     s->dm_predator_uncloaked_damage=!!s->dm_predator_uncloaked_damage;
-    if(s->dm_level<1u||s->dm_level>AVP_MP_CUSTOM_LEVEL)s->dm_level=3u;
+    if(s->prototype_april_r877>3u)s->prototype_april_r877=0;
+    if(s->dm_level<1u||s->dm_level>(s->prototype_april_r877==1u?12u:s->prototype_april_r877?1u:AVP_SELECT_OCTOBER_R880))s->dm_level=s->prototype_april_r877>1u?1u:3u;
     s->level_explicit=!!s->level_explicit;
     s->custom_session_id=s->custom_session_id==AVP_MP_CUSTOM_LEVEL?AVP_MP_CUSTOM_LEVEL:0u;
     s->respawn_campaign_start = !!s->respawn_campaign_start;
@@ -103,6 +106,10 @@ int avp_local_mp_row_visible(const AvpLocalMpSetup *s,unsigned row)
     if(!s || row>=AVP_LOCAL_MP_MENU_ROWS)return 0;
     if(row>=AVP_LOCAL_MP_MENU_BOTS_ROW && row<=AVP_LOCAL_MP_SPYCAM_PREVIOUS_ROW)
         return 0; /* Stable UI-only submenu IDs, not setting selectors. */
+    if(row>=AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW)
+        return row-AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW+32u<s->bot_count;
+    if(row>=AVP_LOCAL_MP_BOT_SPECIES_33_ROW)
+        return row-AVP_LOCAL_MP_BOT_SPECIES_33_ROW+32u<s->bot_count;
     if(row==AVP_LOCAL_MP_MARINE_SHOTGUN_ROW)return 1;
     if(row==AVP_LOCAL_MP_SPAWN_RANDOM_LEVEL_ROW ||
        row==AVP_LOCAL_MP_RESPAWN_RANDOM_LEVEL_ROW)return 1;
@@ -149,7 +156,7 @@ unsigned avp_local_mp_menu_rows(const AvpLocalMpSetup *s,unsigned page,
         AVP_LOCAL_MP_MENU_MODIFIERS_ROW,AVP_LOCAL_MP_MENU_OPTIONS_ROW,
         AVP_LOCAL_MP_START_ROW};
     /* R132: Keep every existing setting row ID (and its saved value)
-     * unchanged, but present all 32 species selectors before all 32 AI
+     * unchanged, but present all 64 species selectors before all 64 AI
      * behaviors. The F2 scrolling cursor operates on this display order. */
     static const unsigned bots[]={
         /* Human P1-P4 bot-enable controls. */
@@ -160,12 +167,22 @@ unsigned avp_local_mp_menu_rows(const AvpLocalMpSetup *s,unsigned page,
         /* Bot 17-32 Character. */
         70u,71u,72u,73u,74u,75u,76u,77u,
         78u,79u,80u,81u,82u,83u,84u,85u,
+        /* Bot 33-64 Character. */
+        104u,105u,106u,107u,108u,109u,110u,111u,
+        112u,113u,114u,115u,116u,117u,118u,119u,
+        120u,121u,122u,123u,124u,125u,126u,127u,
+        128u,129u,130u,131u,132u,133u,134u,135u,
         /* Bot 1-16 Behavior. */
         25u,26u,27u,28u,39u,40u,41u,42u,43u,44u,45u,46u,
         57u,58u,59u,60u,
         /* Bot 17-32 Behavior. */
         86u,87u,88u,89u,90u,91u,92u,93u,
-        94u,95u,96u,97u,98u,99u,100u,101u};
+        94u,95u,96u,97u,98u,99u,100u,101u,
+        /* Bot 33-64 Behavior. */
+        136u,137u,138u,139u,140u,141u,142u,143u,
+        144u,145u,146u,147u,148u,149u,150u,151u,
+        152u,153u,154u,155u,156u,157u,158u,159u,
+        160u,161u,162u,163u,164u,165u,166u,167u};
     static const unsigned modifiers[]={AVP_LOCAL_MP_MARINE_SHOTGUN_ROW,
         AVP_LOCAL_MP_RANDOM_RESPAWN_ROW,
         AVP_LOCAL_MP_SPAWN_RANDOM_LEVEL_ROW,AVP_LOCAL_MP_RESPAWN_RANDOM_LEVEL_ROW,
@@ -224,7 +241,13 @@ int avp_local_mp_adjust(AvpLocalMpSetup *s, unsigned row, int direction)
 {
     unsigned *value = NULL, limit = 0;
     if (!s || !direction || !avp_local_mp_row_visible(s,row)) return 0;
-    if(row>=AVP_LOCAL_MP_BOT_SPECIES_17_ROW && row<AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW){
+    if(row>=AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW){
+        value=&s->bot_behavior[row-AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW+32u];
+        limit=3u;
+    }else if(row>=AVP_LOCAL_MP_BOT_SPECIES_33_ROW){
+        value=&s->bot_species[row-AVP_LOCAL_MP_BOT_SPECIES_33_ROW+32u];
+        limit=4u;
+    }else if(row>=AVP_LOCAL_MP_BOT_SPECIES_17_ROW && row<AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW){
         value=&s->bot_species[row-AVP_LOCAL_MP_BOT_SPECIES_17_ROW+16u];
         limit=4u;
     }else if(row>=AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW && row<AVP_LOCAL_MP_BOT_LAST_ROW){
@@ -287,7 +310,7 @@ int avp_local_mp_adjust(AvpLocalMpSetup *s, unsigned row, int direction)
         if(s->game_mode!=AVP_MP_DEATHMATCH)return 0;
         s->dm_time_limit=(s->dm_time_limit+(direction>0?5u:60u))%65u;return 1;
     case AVP_LOCAL_MP_FAST_ROW:
-        s->dm_fast_movement=!s->dm_fast_movement;return 1;
+        s->dm_fast_movement=(s->dm_fast_movement+(direction>0?1u:3u))%4u;return 1;
     case AVP_LOCAL_MP_EQUIP_ROW:
         s->dm_fast_equip=!s->dm_fast_equip;return 1;
     case AVP_LOCAL_MP_ENEMIES_ROW:

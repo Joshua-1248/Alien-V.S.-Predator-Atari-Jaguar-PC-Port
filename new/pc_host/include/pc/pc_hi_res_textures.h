@@ -2,6 +2,7 @@
 #define AVP_PC_HI_RES_TEXTURES_H
 
 #include "jaguar/avp_gpu/bridge.h"
+#include "../../../jaguar/avp_gpu/hires_aperture_r869.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -11,12 +12,21 @@
 #define AVP_PC_HI_RES_SLOTS 74u
 typedef struct AvpPcHiResTextures {
     AvpGpuRgbImage image[AVP_PC_HI_RES_SLOTS];
+    AvpHiresApertureR869 aperture_r869[AVP_PC_HI_RES_SLOTS];
+    /* Original early-prototype profiles, independent of replacement art. */
+    AvpHiresApertureR869 native_aperture_r890[AVP_PC_HI_RES_SLOTS];
     /* Display-only composed signs, original retail source indices 16/56..73. */
     AvpGpuRgbImage notice[18];
     unsigned notices_composed;
     unsigned applied;
 } AvpPcHiResTextures;
 
+/* Once a validated aperture owns coverage, do not apply texture alpha twice. */
+static inline int avp_pc_aperture_owns_coverage_r891(AvpGpuRgbImage *image,const AvpHiresApertureR869 *profile){
+    if(!image||!image->rgb||image->width<=0||image->height<=0||!profile||!profile->width||!profile->edges)return 0;
+    free(image->alpha);image->alpha=NULL;return 1;
+}
+#define AVP_PC_HI_RES_MEMORY_LIMIT_R891 ((size_t)1024u*1024u*1024u)
 /* Shared strict 8-bit RGB/RGBA PNG decoder for external sprite packs.
  * Caller owns rgb/alpha; no CRY image generated unless requested separately. */
 int avp_pc_hi_res_read_png(const char *path,AvpGpuRgbImage *out);

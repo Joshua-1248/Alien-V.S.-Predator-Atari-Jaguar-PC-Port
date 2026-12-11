@@ -42,8 +42,151 @@ static int test_row_prop_lane(void *ctx,uint32_t ax,uint32_t ay,
     }
     return 1;
 }
+static void r673_committed_tracker(void)
+{
+    for(unsigned slot=0;slot<68;slot++){
+        AvpMpBotState s={0};AvpMpBotObservation v={0};
+        s.tracker_seek_valid=s.tracker_stall_valid=s.tracker_investigate_active=1;
+        s.tracker_cooldown_until=100;
+        v.tick=50;v.observed_world_level=2;v.goal=AVP_MP_BOT_HOSTILE;
+        v.has_target=v.hostile_target=v.tracker_only_target=v.combat_committed=1;
+        v.target_slot=300+slot;v.target_x=12u<<16;v.target_y=15u<<16;
+        avp_mp_bot_tracker_hold(&s,&v,7);
+        assert(v.has_target && v.hostile_target && !v.tracker_only_target &&
+               !v.target_visible && v.target_slot==300+slot &&
+               v.target_x==12u<<16 && v.target_y==15u<<16);
+        assert(!s.tracker_seek_valid && !s.tracker_stall_valid && !s.tracker_investigate_active);
+        v.combat_committed=0;v.tracker_only_target=1;
+        avp_mp_bot_tracker_hold(&s,&v,7);
+        assert(!v.has_target && !v.hostile_target); /* old cooldown still works */
+    }
+}
+static void r697_reacquire_turn(void)
+{
+    for(unsigned species=0;species<3;species++)for(unsigned mode=0;mode<5;mode++){
+        AvpMpBotState b={0};AvpMpBotObservation v={0};AvpMpPlayerCommand c;
+        v.player_species=species;v.player_energy=v.max_energy=1000;
+        v.x=v.y=10u<<16;v.target_x=10u<<16;v.target_y=8u<<16;
+        v.has_target=v.hostile_target=v.combat_committed=v.target_visible=1u;
+        v.goal=AVP_MP_BOT_HOSTILE;v.target_slot=7u;v.observed_world_level=1u;
+        v.tick=1u;avp_mp_bot_step_precise(&b,&v,0,&c);
+        assert(c.analog_turn_speed==1.0f);
+        v.tick++;v.target_visible=0u;avp_mp_bot_step_precise(&b,&v,0,&c);
+        assert(c.analog_turn_speed==1.0f);
+        v.tick++;v.target_visible=1u;
+        if(mode==1)v.target_slot++;
+        if(mode==2)v.observed_world_level++;
+        if(mode==3)v.tick++;
+        if(mode==4)v.combat_committed=0u;
+        avp_mp_bot_step_precise(&b,&v,0,&c);
+        assert(c.analog_turn_speed==(mode==0?2.0f:1.0f));
+        if(mode==0){
+            assert(c.analog_turn<0.0f);
+            v.tick++;avp_mp_bot_step_precise(&b,&v,0,&c);
+            assert(c.analog_turn_speed==2.0f);
+            v.tick++;v.heading=0x40000000u;avp_mp_bot_step_precise(&b,&v,0,&c);
+            assert(c.analog_turn_speed==1.0f);
+        }
+    }
+    puts("R697 same-target reacquisition (three species, five cases): PASS");
+}
+
+/* R698: isolate the final command override with a stationary, aimed bot.
+ * Compare all species and both native projectile speeds at four headings. */
+static void r698_projectile_dodge(void)
+{
+    unsigned count=0;
+    blank_map(16,16);
+    for(unsigned species=0;species<3;species++)for(unsigned weapon=0;weapon<2;weapon++)
+      for(unsigned heading=0;heading<4;heading++){
+        AvpMpBotState baseline={0},dodge={0};AvpMpBotObservation v={0};
+        AvpMpPlayerCommand a,b;
+        const int dx=heading==0?1:heading==2?-1:0,dy=heading==1?-1:heading==3?1:0;
+        v.x=v.y=(8u<<16)+32768u;v.heading=heading*0x40000000u;
+        v.player_species=species;v.player_energy=v.max_energy=1000;
+        v.player_collision_disabled=1;v.tick=1;
+        v.map=(AvpMpBotMap){map_cells,16,16,wallflags,NULL,0,risk,NULL,0};
+        v.goal=AVP_MP_BOT_PATROL;v.has_target=1;
+        v.target_x=v.x+dx*3*65536;v.target_y=v.y+dy*3*65536;
+        v.projectile_actor_max_speed=species==AVP_MP_ALIEN?17000:11900;
+        v.projectile_actor_dec_shift=2;
+        avp_mp_bot_step_precise(&baseline,&v,0x600,&a);
+        v.projectile_count=1;
+        const int speed=weapon?15360:12288;
+        v.projectiles[0]=(AvpMpBotProjectile){(int32_t)v.x+dx*98304,
+            (int32_t)v.y+dy*98304,-dx*speed,-dy*speed};
+        avp_mp_bot_step_precise(&dodge,&v,0x600,&b);
+        assert(fabs(b.analog_strafe)>0.5);
+        assert(b.analog_turn==a.analog_turn);
+        assert((b.actions&(1u<<AVP_MP_FIRE))==(a.actions&(1u<<AVP_MP_FIRE)));
+        /* A departing projectile has no reason to override the command. */
+        v.projectiles[0].vx=dx*speed;v.projectiles[0].vy=dy*speed;
+        memset(&dodge,0,sizeof dodge);avp_mp_bot_step_precise(&dodge,&v,0x600,&b);
+        assert(b.analog_forward==a.analog_forward && b.analog_strafe==a.analog_strafe);
+        count+=2;
+    }
+    /* If the preferred side contains a solid peer/prop or acid, choose
+     * the other side rather than escape the projectile into that hazard. */
+    for(unsigned species=0;species<3;species++)for(unsigned hazard=0;hazard<3;hazard++){
+        AvpMpBotState st={0};AvpMpBotObservation v={0};AvpMpPlayerCommand c;
+        blank_map(16,16);
+        v.x=v.y=(8u<<16)+32768u;v.player_species=species;
+        v.player_energy=v.max_energy=1000;v.tick=1;v.has_target=1;
+        v.target_x=v.x+3*65536;v.target_y=v.y;
+        v.goal=AVP_MP_BOT_PATROL;v.player_collision_disabled=1;
+        v.map=(AvpMpBotMap){map_cells,16,16,wallflags,NULL,0,risk,NULL,0};
+        v.projectile_actor_max_speed=species==AVP_MP_ALIEN?17000:11900;
+        v.projectile_actor_dec_shift=2;v.projectile_count=1;
+        v.projectiles[0]=(AvpMpBotProjectile){(int32_t)v.x+98304,(int32_t)v.y,-12288,0};
+        if(hazard==0){
+            v.props[0]=(AvpMpBotProp){v.x,v.y+49152,26214};v.prop_count=1;
+        }else if(hazard==1){
+            v.acid[0]=(AvpMpBotAcid){v.x,v.y+49152};v.acid_count=1;
+        }else{
+            for(unsigned x=0;x<16;x++)map_cells[CELL(x,9,16)+5]=0;
+        }
+        avp_mp_bot_step_precise(&st,&v,0x600,&c);
+        if(hazard!=1 || species!=AVP_MP_ALIEN)assert(c.analog_strafe< -0.5);
+        else assert(fabs(c.analog_strafe)>0.5);
+        count++;
+    }
+    printf("R698 incoming/departing projectile command cases: %u PASS\n",count);
+}
+/* R699: defensive override does not activate for Marines, expired
+ * attacks or an opponent facing away; it preserves the combat command. */
+static void r699_melee_commands(void)
+{
+    unsigned cases=0;
+    for(unsigned species=0;species<3;species++)for(unsigned heading=0;heading<4;heading++){
+        AvpMpBotState baseline={0},dodge={0};AvpMpBotObservation v={0};AvpMpPlayerCommand a,b;
+        blank_map(16,16);
+        const int dx=heading==0?1:heading==2?-1:0,dy=heading==1?-1:heading==3?1:0;
+        v.x=v.y=(8u<<16)+32768u;v.heading=heading*0x40000000u;
+        v.player_species=species;v.player_energy=v.max_energy=1000;v.tick=1;
+        v.player_collision_disabled=1;v.map=(AvpMpBotMap){map_cells,16,16,wallflags,NULL,0,risk,NULL,0};
+        v.goal=AVP_MP_BOT_PATROL;v.has_target=1;v.target_x=v.x+dx*3*65536;v.target_y=v.y+dy*3*65536;
+        v.projectile_actor_max_speed=species==AVP_MP_ALIEN?17000:11900;v.projectile_actor_dec_shift=2;
+        avp_mp_bot_step_precise(&baseline,&v,0x600,&a);
+        v.melee_windup_count=1;v.melee_windups[0]=(AvpMpBotMeleeWindup){(int32_t)v.x+dx*42598,(int32_t)v.y+dy*42598,0,0,v.heading+0x80000000u,2};
+        avp_mp_bot_step_precise(&dodge,&v,0x600,&b);
+        if(species)assert(b.analog_forward<a.analog_forward-0.1 || fabs(b.analog_strafe-a.analog_strafe)>0.1);
+        else assert(b.analog_forward==a.analog_forward && b.analog_strafe==a.analog_strafe);
+        assert(b.analog_turn==a.analog_turn && (b.actions&(1u<<AVP_MP_FIRE))==(a.actions&(1u<<AVP_MP_FIRE)));cases++;
+        v.melee_windups[0].heading=v.heading;memset(&dodge,0,sizeof dodge);
+        avp_mp_bot_step_precise(&dodge,&v,0x600,&b);
+        assert(b.analog_forward==a.analog_forward && b.analog_strafe==a.analog_strafe);cases++;
+        v.melee_windups[0].heading=v.heading+0x80000000u;v.melee_windups[0].fire_in=0;memset(&dodge,0,sizeof dodge);
+        avp_mp_bot_step_precise(&dodge,&v,0x600,&b);
+        assert(b.analog_forward==a.analog_forward && b.analog_strafe==a.analog_strafe);cases++;
+    }
+    printf("R699 melee command cases: %u PASS\n",cases);
+}
 int main(void)
 {
+    r697_reacquire_turn();
+    r698_projectile_dodge();
+    r699_melee_commands();
+    r673_committed_tracker();
     AvpMpBotState s={0};
     AvpMpBotObservation v={0};
     AvpMpPlayerCommand c;
@@ -3174,11 +3317,11 @@ int main(void)
         victim.tick=7u;avp_mp_bot_step(&hurt,&victim,&c);
         assert((c.actions&((1u<<AVP_MP_STRAFE_LEFT)|
                     (1u<<AVP_MP_STRAFE_RIGHT)))==first_side);
-        /* Another real hit can change dodge direction and refresh response. */
+        /* Another real hit refreshes the response without reversing the dodge. */
         victim.tick=8u;victim.player_energy=65;
         avp_mp_bot_step(&hurt,&victim,&c);
         assert((c.actions&((1u<<AVP_MP_STRAFE_LEFT)|
-                    (1u<<AVP_MP_STRAFE_RIGHT)))!=first_side);
+                    (1u<<AVP_MP_STRAFE_RIGHT)))==first_side);
         assert(hurt.damage_react_until==26u);
         /* A medkit/respawn is not damage and clears the old alarm. */
         victim.tick=9u;victim.player_energy=100;

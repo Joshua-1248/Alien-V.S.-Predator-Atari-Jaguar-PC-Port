@@ -29,6 +29,7 @@ typedef struct AvpHybridFrameConditions {
     int menu_open, frontend, computer, show_fps, debug_overlay;
     int vr_preview, crosshair_overlay, vignette;
     unsigned viewport_width,viewport_height,window_width,window_height;
+    int gpu_vignette; /* R779 shader supports the requested effect */
 } AvpHybridFrameConditions;
 AvpHybridFrameBlock avp_hybrid_frame_gate(const AvpHybridFrameConditions *conditions);
 const char *avp_hybrid_frame_block_detail(AvpHybridFrameBlock reason);

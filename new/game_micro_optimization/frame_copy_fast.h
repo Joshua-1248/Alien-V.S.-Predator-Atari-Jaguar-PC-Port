@@ -51,5 +51,8 @@ static inline void avp_micro_strided_copy_rows(void *context,unsigned first,unsi
 }
 #ifndef _WIN32
 void avp_micro_frame_copy_parallel(const uint32_t *src,uint32_t *dst,unsigned w,unsigned h);
+#if defined(__linux__) && defined(__SSE2__) && defined(__x86_64__)
+void avp_micro_frame_copy_cached_r621(const uint32_t *src,uint32_t *dst,unsigned w,unsigned h);
+#endif
 #endif
 #endif

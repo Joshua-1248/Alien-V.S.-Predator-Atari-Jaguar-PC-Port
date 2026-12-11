@@ -15,9 +15,13 @@ layout(push_constant) uniform AvpSampling {
     uint region_width;
     uint region_height;
     uint scan_enabled,scan_style,scan_thickness,scan_spacing,scan_strength,scan_phase;
+    uint vignette_strength;
+    int crosshair_x,crosshair_y;
+    uint crosshair_unit;
 } avp_params;
 layout(location=0) out vec4 fragColor;
 #include "avp_scanlines.glsl"
+#include "avp_hybrid_postfx.glsl"
 void main()
 {
     ivec2 sz=textureSize(avp_foreground,0);
@@ -34,10 +38,12 @@ void main()
     uint y=((py-avp_params.region_y)*uint(sz.y))/avp_params.region_height;
     uint pixel=texelFetch(avp_foreground,ivec2(x,y),0).r;
     uint a=pixel>>24u;
-    if(a==0u)discard;
-    if(a!=255u){fragColor=vec4(1,0,1,1);return;}
-    uint rgb=pixel&0xffffffu;
-    rgb=avp_scan_rgb(rgb,px-avp_params.region_x,py-avp_params.region_y);
+    uint reticle;
+    bool draw_reticle=avp_reticle(px-avp_params.region_x,py-avp_params.region_y,reticle);
+    if(a==0u&&!draw_reticle)discard;
+    if(a!=0u&&a!=255u){fragColor=vec4(1,0,1,1);return;}
+    uint rgb=draw_reticle?reticle:pixel&0xffffffu;
+    rgb=avp_postfx_rgb(rgb,px-avp_params.region_x,py-avp_params.region_y);
     fragColor=vec4(float((rgb>>16u)&255u),float((rgb>>8u)&255u),
                    float(rgb&255u),255.0)/255.0;
 }

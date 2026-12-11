@@ -29,7 +29,7 @@ int main(void)
     state.qconv=q;state.qconv_size=131072u;
     fb.width=W;fb.height=H;
     for(unsigned m=0;m<5u;m++){
-        AvpVmodePass pass;
+        AvpVmodePass pass={0};
         pred_vision_vmode=modes[m];
         memcpy(a,src,(size_t)W*H*4u);memcpy(b,src,(size_t)W*H*4u);
         fb.pixels=a;present_predator_vmode(&state,&fb);          /* threaded */

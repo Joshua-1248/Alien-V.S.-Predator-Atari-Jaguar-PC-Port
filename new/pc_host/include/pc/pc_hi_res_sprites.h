@@ -12,4 +12,7 @@ void avp_pc_hi_res_sprites_destroy(AvpPcHiResSprites *pack);
 /* AAF frame counts are read from decoded original retail AAF sheets. */
 unsigned avp_pc_hi_res_sprites_load(AvpPcHiResSprites *pack,const char *executable,
                                    const uint8_t *const sheets[63],const size_t sizes[63]);
+/* Independent of the high-resolution texture setting. Authored 427x200 PNGs. */
+unsigned avp_pc_wide_hud_load_r850(AvpPcHiResSprites *pack,const char *executable,
+                                  const uint8_t hud_palette[3][32][3],int enable_hires_widescreen);
 #endif

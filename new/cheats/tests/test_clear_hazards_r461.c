@@ -95,6 +95,19 @@ int main(void)
         assert(p->x!=(s16)((21u<<8)|0x80u));
     }
     assert(amp_req()!=gas);
+    /* R869: force a distant living egg to begin its actual opening state.
+     * Dead, used and player-owned records must not be activated. */
+    AvpAmp *egg=make_actor(AC_EGG,35,35,1u<<AMP_KILLABLE,3);
+    AvpAmp *dead=make_actor(AC_EGG,36,35,1u<<AMP_KILLABLE,3);
+    AvpAmp *used=make_actor(AC_EGG,37,35,1u<<AMP_KILLABLE,3);
+    AvpAmp *avatar=make_actor(AC_EGG,38,35,1u<<AMP_PLAYER,3);
+    egg->mode=dead->mode=avatar->mode=eggwait;dead->energy=0;
+    assert(avp_amp_dev_activate_eggs()==1u);
+    assert(egg->mode!=eggwait && (egg->flags&(1u<<AMP_EGGOPEN)));
+    assert(dead->mode==eggwait&&avatar->mode==eggwait&&used->mode==chase_player);
+    assert(avp_amp_dev_activate_eggs()==0u);
+    egg->mode(egg);assert(egg->animframe==1);
+
     puts("R461 clear hazards (both drum templates, Queen shields/generators, acid, protected fuel/items/Queen) PASS");
     return 0;
 }

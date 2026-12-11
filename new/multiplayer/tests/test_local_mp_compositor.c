@@ -28,7 +28,7 @@ static void setup_inputs(void)
         for(y=0;y<SRC_H;y++)for(x=0;x<SRC_W;x++)
             src[p][y][x]=y==SRC_H-1?hud[p]:
                 (0x00100000u*(p+1u)) | (0x00010000u*y) | x;
-        inputs[p]=(AvpLocalMpSourceFrame){&src[p][0][0],SRC_W,SRC_H,SRC_W};
+        inputs[p]=(AvpLocalMpSourceFrame){&src[p][0][0],SRC_W,SRC_H,SRC_W,0};
     }
 }
 static void check_rects(const AvpLocalMpSetup *setup)
@@ -103,7 +103,7 @@ static void check_terminal_owner_overlay(unsigned players,unsigned layout,
     AvpLocalMpRect rect[4];
     unsigned p,x,y,owner,n;
     uint32_t terminal[3][4];
-    AvpLocalMpSourceFrame frame={&terminal[0][0],4u,3u,4u};
+    AvpLocalMpSourceFrame frame={&terminal[0][0],4u,3u,4u,0};
     avp_local_mp_defaults(&s);
     s.players=players;s.layout=layout;s.three_layout=three_layout;
     for(y=0;y<3u;y++)for(x=0;x<4u;x++)terminal[y][x]=0x007a0000u+y*16u+x;

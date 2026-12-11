@@ -14,7 +14,10 @@ typedef struct AvpGpuExternalSprites {
     AvpGpuRgbImage *enemies[AVP_HIRES_AAF_SHEETS][AVP_HIRES_AAF_FRAMES];
     AvpGpuRgbImage *weapons[AVP_HIRES_FILES_COUNT];
     AvpGpuRgbImage *hud[AVP_HIRES_HUD_COUNT];
+    AvpGpuRgbImage *wide_hud[AVP_HIRES_HUD_COUNT];
+    uint32_t *wide_hud_rgba[AVP_HIRES_HUD_COUNT]; /* R855: 0xAA0000II, I=original HUD palette index + 1; PNG RGBA stays in wide_hud */
     unsigned prop_count,enemy_count,weapon_count,hud_count;
+    struct AvpFpReplacementCache *fp_replacement_cache;
 } AvpGpuExternalSprites;
 
 /* R329: First-person PNGs are sampled into the original FILES.DAT display

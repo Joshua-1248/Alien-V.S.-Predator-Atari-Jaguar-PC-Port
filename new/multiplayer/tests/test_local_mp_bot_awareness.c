@@ -14,6 +14,134 @@ static int mock_los(void *ctx,uint32_t from_x,uint32_t from_y,
 }
 int main(void)
 {
+    /* Keep the acquired opponent across alternating nearest candidates,
+     * short occlusion, and high actor indices; abandon invalid generations. */
+    for(unsigned slot=0;slot<68u;slot++){
+        AvpMpBotContact targets[68]={0};AvpMpBotCombatLock lock={0};
+        targets[slot]=(AvpMpBotContact){.level=2,.serial=7,.known=1,.sight=1};
+        avp_mp_bot_lock_acquire(&lock,&targets[slot],slot,2,10);
+        for(unsigned tick=11;tick<=40;tick++){
+            unsigned other=(slot+1u)%68u;
+            targets[other]=(AvpMpBotContact){.level=2,.serial=8,.known=1,.sight=1,.x=tick%2u};
+            assert(avp_mp_bot_lock_keep(&lock,targets,68,2,tick) && lock.slot==slot);
+        }
+        targets[slot].sight=0;
+        for(unsigned tick=41;tick<=46;tick++)assert(avp_mp_bot_lock_keep(&lock,targets,68,2,tick));
+        assert(!avp_mp_bot_lock_keep(&lock,targets,68,2,47));
+        targets[slot].sight=1;avp_mp_bot_lock_acquire(&lock,&targets[slot],slot,2,48);
+        targets[slot].serial++;assert(!avp_mp_bot_lock_keep(&lock,targets,68,2,49));
+        avp_mp_bot_lock_acquire(&lock,&targets[slot],slot,2,50);
+        assert(!avp_mp_bot_lock_keep(&lock,targets,68,3,51));
+    }
+    /* R683: longer melee retention stays within observed contact memory,
+     * cannot refresh itself without sight and rejects a recycled actor. */
+    for(unsigned slot=0;slot<68u;slot++){
+        AvpMpBotContact targets[68]={0};AvpMpBotCombatLock lock={0};
+        avp_bot_contact_update(&targets[slot],2,7,100,1,2,1,0);
+        avp_mp_bot_lock_acquire(&lock,&targets[slot],slot,2,100);
+        for(unsigned tick=101;tick<=140;tick++){
+            avp_bot_contact_update(&targets[slot],2,7,tick,900,901,0,0);
+            assert(avp_mp_bot_lock_keep_budget(&lock,targets,68,2,tick,AVP_BOT_MEMORY_TICKS));
+            assert(targets[slot].x==1 && targets[slot].y==2 && lock.last_sight==100);
+        }
+        assert(!avp_mp_bot_lock_keep_budget(&lock,targets,68,2,141,AVP_BOT_MEMORY_TICKS));
+        avp_bot_contact_update(&targets[slot],2,7,142,1,2,1,0);
+        avp_mp_bot_lock_acquire(&lock,&targets[slot],slot,2,142);
+        avp_bot_contact_update(&targets[slot],2,8,143,900,901,0,0);
+        assert(!avp_mp_bot_lock_keep_budget(&lock,targets,68,2,143,AVP_BOT_MEMORY_TICKS));
+    }
+    /* R684: bounded door credit, never duplicate ticks or other identities. */
+    for(unsigned slot=0;slot<68u;slot++){
+        AvpMpBotContact targets[68]={0};AvpMpBotCombatLock lock={0};
+        unsigned other=(slot+1u)%68u;
+        avp_bot_contact_update(&targets[slot],2,7,100,1,2,1,0);
+        avp_mp_bot_lock_acquire(&lock,&targets[slot],slot,2,100);
+        for(unsigned tick=101;tick<=164;tick++){
+            unsigned before=lock.door_credit;
+            avp_mp_bot_lock_door_progress(&lock,1,2,0,slot,tick-1,tick);
+            avp_mp_bot_lock_door_progress(&lock,1,3,1,slot,tick-1,tick);
+            avp_mp_bot_lock_door_progress(&lock,1,2,1,other,tick-1,tick);
+            avp_mp_bot_lock_door_progress(&lock,1,2,1,slot,tick-2,tick);
+            assert(lock.door_credit==before);
+            avp_mp_bot_lock_door_progress(&lock,1,2,1,slot,tick-1,tick);
+            avp_mp_bot_lock_door_progress(&lock,1,2,1,slot,tick-1,tick);
+            assert(lock.door_credit==(tick<=124?tick-100:24));
+            assert(avp_mp_bot_lock_contact_budget(&lock,1,2,other,40)==40);
+            assert(avp_mp_bot_lock_contact_budget(&lock,1,3,slot,40)==40);
+            assert(avp_mp_bot_lock_contact_budget(&lock,1,2,slot,120)==120);
+            assert(avp_mp_bot_lock_budget(&lock,0)==6);
+            avp_bot_contact_update_budget(&targets[slot],2,7,tick,900,901,0,0,
+                avp_mp_bot_lock_contact_budget(&lock,1,2,slot,40));
+            assert(avp_mp_bot_lock_keep_budget(&lock,targets,68,2,tick,avp_mp_bot_lock_budget(&lock,1)));
+            assert(targets[slot].x==1 && targets[slot].y==2 && lock.last_sight==100);
+        }
+        avp_bot_contact_update_budget(&targets[slot],2,7,165,900,901,0,0,64);
+        assert(!avp_mp_bot_lock_keep_budget(&lock,targets,68,2,165,64));
+        avp_bot_contact_update(&targets[slot],2,7,166,1,2,1,0);
+        avp_mp_bot_lock_acquire(&lock,&targets[slot],slot,2,166);
+        assert(lock.door_credit==0);
+        avp_mp_bot_lock_door_progress(&lock,1,2,1,slot,166,167);
+        assert(lock.door_credit==1);
+        assert(avp_mp_bot_lock_keep_budget(&lock,targets,68,2,167,41));
+        assert(lock.door_credit==0 && lock.last_sight==167);
+        avp_mp_bot_lock_door_progress(&lock,1,2,1,slot,167,168);
+        assert(lock.door_credit==1);
+        avp_mp_bot_lock_door_progress(&lock,0,2,1,slot,168,169);
+        assert(lock.door_credit==0 && avp_mp_bot_lock_budget(&lock,0)==6);
+    }
+    puts("PASS 68 bounded door-credit identities, nonprogress, cap, reset, ranged exclusion");
+    /* Competing hits cannot replace an acquired attacker's bounded cue. */
+    for(unsigned slot=0;slot<68u;slot++){
+        const unsigned other=(slot+1u)%68u,base=300u;
+        AvpMpBotHitCue hit={0};
+        AvpMpBotCombatLock lock={.valid=1u,.slot=base+slot,.level=2u,.serial=7u,.last_sight=100u};
+        avp_mp_bot_hit_record(&hit,&lock,slot,base,2,7,100);
+        for(unsigned tick=101;tick<=112;tick++){
+            avp_mp_bot_hit_record(&hit,&lock,other,base,2,8,tick);
+            assert(avp_mp_bot_hit_recent(&hit,slot,2,7,tick));
+            assert(!avp_mp_bot_hit_recent(&hit,other,2,8,tick));
+            assert(!avp_mp_bot_hit_recent(&hit,slot,3,7,tick));
+            assert(!avp_mp_bot_hit_recent(&hit,slot,2,8,tick));
+        }
+        assert(!avp_mp_bot_hit_recent(&hit,slot,2,7,113));
+        avp_mp_bot_hit_record(&hit,&lock,other,base,2,8,113);
+        assert(avp_mp_bot_hit_recent(&hit,other,2,8,113));
+        lock.valid=0;
+        avp_mp_bot_hit_record(&hit,&lock,slot,base,2,7,114);
+        assert(avp_mp_bot_hit_recent(&hit,slot,2,7,114));
+        assert(!avp_mp_bot_hit_recent(&hit,slot,2,7,113));
+    }
+    /* A close actual attacker overrides a distant lock, including rear
+       contacts; stale, occluded, respawned and distant contacts cannot. */
+    for(unsigned slot=0;slot<68u;slot++){
+        const unsigned base=300u,other=(slot+1u)%68u;
+        AvpMpBotContact targets[368]={0};
+        AvpMpBotCombatLock lock={.valid=1,.slot=base+other,.level=2,.serial=8};
+        AvpMpBotHitCue close={0},normal={0};
+        targets[base+slot]=(AvpMpBotContact){.known=1,.sight=1,.level=2,
+            .serial=7,.x=9u*65536u,.y=10u*65536u};
+        avp_mp_bot_hit_record(&close,&lock,slot,base,2,7,100);
+        avp_mp_bot_hit_record(&normal,&lock,other,base,2,8,101);
+        assert(avp_mp_bot_close_hit_preempts(&close,&lock,base,68,2,101,
+            10u*65536u,10u*65536u,targets));
+        assert(!avp_mp_bot_close_hit_preempts(&close,&lock,base,68,2,113,
+            10u*65536u,10u*65536u,targets));
+        assert(!avp_mp_bot_close_hit_preempts(&close,&lock,base,68,2,101,
+            12u*65536u,10u*65536u,targets));
+        targets[base+slot].sight=0;
+        assert(!avp_mp_bot_close_hit_preempts(&close,&lock,base,68,2,101,
+            10u*65536u,10u*65536u,targets));
+        targets[base+slot].sight=1;targets[base+slot].serial=8;
+        assert(!avp_mp_bot_close_hit_preempts(&close,&lock,base,68,2,101,
+            10u*65536u,10u*65536u,targets));
+        targets[base+slot].serial=7;
+        avp_mp_bot_lock_acquire(&lock,&targets[base+slot],base+slot,2,101);
+        avp_mp_bot_hit_record(&close,&lock,other,base,2,8,102);
+        assert(close.source_plus_one==slot+1u);
+        assert(!avp_mp_bot_close_hit_preempts(&close,&lock,base,68,2,102,
+            10u*65536u,10u*65536u,targets));
+    }
+    puts("PASS close-hit preemption, all 68 identities, bounded visibility and commitment");
     AvpMpBotContact c={0};
     const uint32_t u=65536u;
     /* Original MAZE4 tracker: 3 metres per tile, 15-m limit exclusive.

@@ -4,6 +4,7 @@
 #include "pc/pc_vulkan_hybrid_stream.h"
 #include "pc/pc_hybrid_stream_policy.h"
 #include <string.h>
+#include <stdlib.h>
 
 static int avp_stream_memory_type(const VkPhysicalDeviceMemoryProperties *p,
     uint32_t allowed,VkMemoryPropertyFlags wanted,uint32_t *out)
@@ -16,85 +17,143 @@ static int avp_stream_memory_type(const VkPhysicalDeviceMemoryProperties *p,
     return 0;
 }
 
+/* R781: release the mapping from its actual owner, not necessarily the
+ * shader buffer. The previous frame fence must already be complete. */
+static void avp_stream_geometry_release(VkDevice device,AvpVkHybridStream *s)
+{
+    if(s->geometry_mapped)vkUnmapMemory(device,s->geometry_staging?
+        s->geometry_staging_memory:s->geometry.memory);
+    if(s->geometry_staging)vkDestroyBuffer(device,s->geometry_staging,NULL);
+    if(s->geometry_staging_memory)vkFreeMemory(device,s->geometry_staging_memory,NULL);
+    avp_vk_geometry_dispose(device,&s->geometry);
+}
+
 void avp_vk_hybrid_stream_dispose(VkDevice device,AvpVkHybridStream *s)
 {
     if(!s)return;
     /* Caller must have completed ALL GPU work using these allocations. */
     if(device){
-        if(s->geometry_mapped)vkUnmapMemory(device,s->geometry.memory);
+        avp_stream_geometry_release(device,s);
         if(s->foreground_mapped)vkUnmapMemory(device,s->foreground_staging_memory);
         if(s->foreground_staging)vkDestroyBuffer(device,s->foreground_staging,NULL);
         if(s->foreground_staging_memory)vkFreeMemory(device,s->foreground_staging_memory,NULL);
-        avp_vk_geometry_dispose(device,&s->geometry);
         avp_vk_uploaded_r32_dispose(device,&s->foreground);
     }
     memset(s,0,sizeof(*s));
 }
 
+/* Try one allocation transactionally. A failed device-local allocation
+ * (e.g. a full VRAM heap) must not discard the existing live buffer. */
+static int avp_stream_geometry_buffer(VkDevice device,
+    const VkPhysicalDeviceMemoryProperties *props,size_t capacity,
+    VkBufferUsageFlags usage,VkMemoryPropertyFlags wanted,
+    VkBuffer *buffer,VkDeviceMemory *memory,void **mapped)
+{
+    VkBufferCreateInfo bi={0};VkMemoryAllocateInfo ai={0};
+    VkMemoryRequirements req={0};uint32_t idx;
+    bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size=(VkDeviceSize)capacity;bi.usage=usage;
+    bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    if(vkCreateBuffer(device,&bi,NULL,buffer)!=VK_SUCCESS){*buffer=VK_NULL_HANDLE;return 0;}
+    vkGetBufferMemoryRequirements(device,*buffer,&req);
+    if(req.size<capacity||!avp_stream_memory_type(props,req.memoryTypeBits,wanted,&idx))goto fail;
+    ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize=req.size;ai.memoryTypeIndex=idx;
+    if(vkAllocateMemory(device,&ai,NULL,memory)!=VK_SUCCESS){*memory=VK_NULL_HANDLE;goto fail;}
+    if(vkBindBufferMemory(device,*buffer,*memory,0u)!=VK_SUCCESS)goto fail;
+    if(mapped&&vkMapMemory(device,*memory,0u,(VkDeviceSize)capacity,0u,mapped)!=VK_SUCCESS){*mapped=NULL;goto fail;}
+    return 1;
+fail:
+    vkDestroyBuffer(device,*buffer,NULL);*buffer=VK_NULL_HANDLE;
+    if(*memory)vkFreeMemory(device,*memory,NULL);
+    *memory=VK_NULL_HANDLE;
+    return 0;
+}
+
 int avp_vk_hybrid_stream_geometry(VkPhysicalDevice gpu,VkDevice device,
-    const uint8_t *data,size_t bytes,AvpVkHybridStream *s,int *recreated)
+    const uint8_t *data,size_t bytes,uint64_t immutable_serial,AvpVkHybridStream *s,int *recreated)
 {
     VkPhysicalDeviceMemoryProperties props={0};
-    VkBuffer buffer=VK_NULL_HANDLE;
-    VkDeviceMemory memory=VK_NULL_HANDLE;
-    VkBufferCreateInfo bi={0};
-    VkMemoryAllocateInfo ai={0};
-    VkMemoryRequirements req={0};
-    uint32_t idx=0u;
-    void *mapped=NULL;
+    AvpVkHybridStream next={0};
     size_t capacity=0u;
     int need=0;
+    const VkMemoryPropertyFlags host=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if(!s||!recreated||!gpu||!device||!data||
        !avp_hybrid_stream_capacity(bytes,(size_t)s->geometry_capacity,
            AVP_HYBRID_GEOMETRY_MAX_BYTES,&capacity,&need))return 0;
     *recreated=0;
     if(!need && s->geometry_mapped && s->geometry.buffer){
-        /* R379: The world tape is freshly resolved every gameplay frame.
-         * At 1080p this is ~32 MiB: searching for identical contents first
-         * performs another full read, only to copy almost every moving frame.
-         * For large tapes copy exactly once; preserve unchanged-buffer reuse
-         * for tiny diagnostics/fixtures. Host-coherent memory and the prior
-         * frame fence provide the same GPU visibility and ownership rules. */
         s->geometry_bytes_written=0u;
-        if(bytes>=1024u*1024u || s->geometry.bytes!=(VkDeviceSize)bytes ||
-           memcmp(s->geometry_mapped,data,bytes)!=0){
+        if(!avp_hybrid_stream_geometry_identity(s->geometry_serial,immutable_serial,
+                (size_t)s->geometry.bytes,bytes) &&
+           (bytes>=1024u*1024u || s->geometry.bytes!=(VkDeviceSize)bytes ||
+            memcmp(s->geometry_mapped,data,bytes)!=0)){
             memcpy(s->geometry_mapped,data,bytes);
             s->geometry_bytes_written=bytes;
+            s->geometry_dirty=!!s->geometry_staging;
         }
+        s->geometry_serial=immutable_serial;
         s->geometry.bytes=(VkDeviceSize)bytes;
         return 1;
     }
     vkGetPhysicalDeviceMemoryProperties(gpu,&props);
-    bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.size=(VkDeviceSize)capacity;
-    bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
-    if(vkCreateBuffer(device,&bi,NULL,&buffer)!=VK_SUCCESS)goto fail;
-    vkGetBufferMemoryRequirements(device,buffer,&req);
-    if(req.size<capacity||!avp_stream_memory_type(&props,req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,&idx))goto fail;
-    ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    ai.allocationSize=req.size;
-    ai.memoryTypeIndex=idx;
-    if(vkAllocateMemory(device,&ai,NULL,&memory)!=VK_SUCCESS||
-       vkBindBufferMemory(device,buffer,memory,0u)!=VK_SUCCESS||
-       vkMapMemory(device,memory,0u,(VkDeviceSize)capacity,0u,&mapped)!=VK_SUCCESS)goto fail;
-    memcpy(mapped,data,bytes);
-    if(s->geometry_mapped)vkUnmapMemory(device,s->geometry.memory);
-    avp_vk_geometry_dispose(device,&s->geometry);
-    s->geometry.buffer=buffer;
-    s->geometry.memory=memory;
+    const char *mode=getenv("AVP_VULKAN_DEVICE_LOCAL_GEOMETRY");
+    if(!mode||strcmp(mode,"0")){
+        /* Unified memory / sufficiently large BAR: direct GPU-local map.
+         * Otherwise stage exactly once into a device-local storage buffer. */
+        if(avp_stream_geometry_buffer(device,&props,capacity,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,host|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            &next.geometry.buffer,&next.geometry.memory,&next.geometry_mapped)){
+            next.geometry_device_local=1;
+        }else if(avp_stream_geometry_buffer(device,&props,capacity,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&next.geometry.buffer,&next.geometry.memory,NULL)){
+            if(avp_stream_geometry_buffer(device,&props,capacity,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                host,&next.geometry_staging,&next.geometry_staging_memory,&next.geometry_mapped)){
+                next.geometry_device_local=1;next.geometry_dirty=1;
+            }else avp_vk_geometry_dispose(device,&next.geometry);
+        }
+    }
+    /* Conservative fallback retains the exact original allocation path. */
+    if(!next.geometry.buffer&&!avp_stream_geometry_buffer(device,&props,capacity,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,host,&next.geometry.buffer,
+        &next.geometry.memory,&next.geometry_mapped))return 0;
+    memcpy(next.geometry_mapped,data,bytes);
+    avp_stream_geometry_release(device,s);
+    s->geometry=next.geometry;
     s->geometry.bytes=(VkDeviceSize)bytes;
     s->geometry_bytes_written=bytes;
+    s->geometry_serial=immutable_serial;
     s->geometry_capacity=(VkDeviceSize)capacity;
-    s->geometry_mapped=mapped;
+    s->geometry_mapped=next.geometry_mapped;
+    s->geometry_staging=next.geometry_staging;
+    s->geometry_staging_memory=next.geometry_staging_memory;
+    s->geometry_device_local=next.geometry_device_local;
+    s->geometry_dirty=next.geometry_dirty;
     *recreated=1;
     return 1;
-fail:
-    if(mapped)vkUnmapMemory(device,memory);
-    if(buffer)vkDestroyBuffer(device,buffer,NULL);
-    if(memory)vkFreeMemory(device,memory,NULL);
-    return 0;
+}
+
+void avp_vk_hybrid_stream_record_geometry(VkCommandBuffer command,
+    const AvpVkHybridStream *s)
+{
+    if(!command||!s||!s->geometry_staging||!s->geometry_dirty)return;
+    VkBufferCopy copy={0};copy.size=s->geometry.bytes;
+    vkCmdCopyBuffer(command,s->geometry_staging,s->geometry.buffer,1u,&copy);
+    VkBufferMemoryBarrier barrier={0};
+    barrier.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+    barrier.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer=s->geometry.buffer;barrier.size=s->geometry.bytes;
+    vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0u,0u,NULL,1u,&barrier,0u,NULL);
+}
+void avp_vk_hybrid_stream_geometry_submitted(AvpVkHybridStream *s)
+{
+    if(s)s->geometry_dirty=0;
 }
 
 int avp_vk_hybrid_stream_foreground(VkPhysicalDevice gpu,VkDevice device,

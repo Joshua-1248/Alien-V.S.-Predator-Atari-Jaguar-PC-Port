@@ -5,6 +5,7 @@
  * This function never receives game state or copyrighted ROM assets. */
 #include <stdint.h>
 #include "pc_scanlines.h"
+#include "pc_hybrid_postfx_r779.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -140,9 +141,9 @@ struct AvpHybridOverlay;
 int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
     const struct AvpVkLayeredFrame *layered,
     const struct AvpHybridOverlay *overlay,
-    uint32_t image_width,uint32_t image_height,
+    uint32_t image_width,uint32_t image_height,uint64_t immutable_tape_serial,
     const char *vertex_spv,const char *world_spv,const char *foreground_spv,
-    const AvpPcScanlines *scanlines,AvpVkWsiSmoke *out);
+    const AvpPcScanlines *scanlines,const AvpHybridPostFx *effects,AvpVkWsiSmoke *out);
 
 
 /* Standalone executable only. Takes ownership of the Xlib Display/Window,

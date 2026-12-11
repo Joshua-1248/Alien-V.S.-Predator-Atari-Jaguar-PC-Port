@@ -100,6 +100,7 @@ typedef struct AvpWsiScope {
     AvpHybridPipelineCache hybrid_pipeline_cache;
     AvpHybridShaderCache hybrid_shader_cache; /* R365 validated SPIR-V on unchanged frames */
     AvpPcScanlines hybrid_verified_scanlines;
+    AvpHybridPostFx hybrid_verified_effects;
     int hybrid_gpu_verified; /* first composited image passed GPU readback before present */
     VkImageView *hybrid_views;
     VkFramebuffer *hybrid_framebuffers;
@@ -2205,9 +2206,9 @@ static void avp_wsi_hybrid_release_frame(AvpWsiScope *s,int retain_texture_bank,
 
 int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
     const AvpVkLayeredFrame *layered,const AvpHybridOverlay *overlay,
-    uint32_t image_width,uint32_t image_height,
+    uint32_t image_width,uint32_t image_height,uint64_t immutable_tape_serial,
     const char *vertex_spv,const char *world_spv,const char *foreground_spv,
-    const AvpPcScanlines *scanlines,AvpVkWsiSmoke *out)
+    const AvpPcScanlines *scanlines,const AvpHybridPostFx *effects,AvpVkWsiSmoke *out)
 {
     AvpWsiScope *s;
     uint32_t *vs=NULL,*fs_world=NULL,*fs_fg=NULL;
@@ -2227,7 +2228,7 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
     AvpHybridViewport placement={0};
     AvpHybridPipelineKey pipeline_key={0};
     AvpVkHybridPush push={0};
-    _Static_assert(sizeof(AvpVkHybridPush)==56u,"scanline push layout");
+    _Static_assert(sizeof(AvpVkHybridPush)==72u,"postfx push layout");
     uint32_t image_index=UINT32_MAX;
     VkResult r;
     int ok=0, reuse_pipeline=0;
@@ -2249,7 +2250,8 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
     }
     if(!ctx||!out||!ctx->ready||!layered||!overlay||!overlay->valid||
        !overlay->world||!overlay->foreground||!vertex_spv||!world_spv||
-       !foreground_spv||!image_width||!image_height)return 0;
+       !foreground_spv||!image_width||!image_height||
+       !avp_hybrid_postfx_valid(effects,image_width,image_height))return 0;
     s=&ctx->scope;
     if(!s->device||!s->swapchain||!s->frame_fence||!s->frame_command||
        !s->image_finished||!s->acquired||!layered->slots.used_count||
@@ -2304,10 +2306,15 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
         if(!built){avp_wsi_status(out,"Hybrid CRY lookup upload failed");goto end;}
     }
     if(!avp_vk_hybrid_stream_geometry(s->gpu,s->device,
-           layered->geometry.data,layered->geometry.bytes,
+           layered->geometry.data,layered->geometry.bytes,immutable_tape_serial,
            &s->hybrid_stream,&rebuilt_geometry)){
         avp_wsi_status(out,"Hybrid original source geometry upload failed");goto end;
     }
+    if(rebuilt_geometry && timed)
+        fprintf(stderr,"[Hybrid Vulkan geometry] %s capacity=%llu bytes\n",
+            s->hybrid_stream.geometry_staging?"device-local staged":
+            s->hybrid_stream.geometry_device_local?"device-local mapped":"host-visible fallback",
+            (unsigned long long)s->hybrid_stream.geometry_capacity);
     for(uint32_t i=0u;i<layered->slots.used_count;i++){
         uint32_t slot=layered->slots.order[i];
         const AvpVkWallPixelSource *source=&layered->pixels[slot];
@@ -2464,7 +2471,10 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
      * exact nearest-neighbor resolution. Failed allocations fall back. */
     /* A different post-process must earn its own real GPU pixel proof. */
     if(avp_scanline_active(scanlines))push.scanlines=*scanlines;
-    if(memcmp(&s->hybrid_verified_scanlines,&push.scanlines,sizeof(push.scanlines))!=0)
+    push.effects=*effects;
+    if(memcmp(&s->hybrid_verified_scanlines,&push.scanlines,sizeof(push.scanlines))!=0||
+       s->hybrid_verified_effects.vignette_strength!=effects->vignette_strength||
+       s->hybrid_verified_effects.crosshair_unit!=effects->crosshair_unit)
         s->hybrid_gpu_verified=0;
     if(!s->hybrid_gpu_verified&&!s->shader_readback.buffer &&
        !avp_vk_readback_create(s->gpu,s->device,s->extent.width,
@@ -2516,6 +2526,7 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
     }
     /* R364 foreground upload participates in the SAME frame submit. No
      * dedicated transfer pool, vkQueueSubmit or fence wait per frame. */
+    avp_vk_hybrid_stream_record_geometry(s->frame_command,&s->hybrid_stream);
     avp_vk_hybrid_stream_record_foreground(s->frame_command,&s->hybrid_stream);
     clear.color.float32[3]=1.0f;
     render.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -2600,6 +2611,7 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
     if(r!=VK_SUCCESS){
         avp_wsi_status(out,"Hybrid GPU command submission failed: %d",(int)r);goto end;
     }
+    avp_vk_hybrid_stream_geometry_submitted(&s->hybrid_stream);
     if(timed)tt[5]=avp_wsi_time_ns();
     out->command_submitted=1;
     out->frames_submitted=1u;
@@ -2617,10 +2629,10 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
         }
         if(vkMapMemory(s->device,s->shader_readback.memory,0u,
              s->shader_readback.bytes,0u,&readback)==VK_SUCCESS){
-            matched=avp_hybrid_gpu_parity_compare_scanlines((const uint8_t*)readback,
+            matched=avp_hybrid_gpu_parity_compare_postfx_r779((const uint8_t*)readback,
                 (size_t)s->shader_readback.bytes,s->extent.width,
                 s->extent.height,(uint32_t)s->swapchain_format,
-                &placement,overlay,&push.scanlines,&mismatches);
+                &placement,overlay,&push.scanlines,&push.effects,&mismatches);
             vkUnmapMemory(s->device,s->shader_readback.memory);
         }
         if(!matched){
@@ -2630,6 +2642,7 @@ int avp_vk_wsi_gameplay_present_hybrid(AvpVkWsiGameplayContext *ctx,
             goto end;
         }
         s->hybrid_verified_scanlines=push.scanlines;
+        s->hybrid_verified_effects=push.effects;
         s->hybrid_gpu_verified=1;
     }
     if(timed)tt[6]=avp_wsi_time_ns();

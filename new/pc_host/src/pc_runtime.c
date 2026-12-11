@@ -3,6 +3,7 @@
 #include "pc/pc_title_reference.h"
 #include "pc/pc_attract_fields.h"
 #include "pc/pc_frontend_field_clock.h"
+#include "../include/pc/pc_select_briefing_input_r897.h"
 #include "pc/pc_video.h"
 #ifdef AVP_LOCAL_MULTIPLAYER
 #include "local_mp_input.h"
@@ -31,6 +32,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+
+/* A synchronous original screen owns no host resources at these poll
+ * boundaries. Jump only back to the immediate wrapper, never out of the
+ * main loop, renderer, worker pool or MP actor/world transaction. */
+static jmp_buf pc_modal_return;
+static int pc_modal_armed;
+static int (*pc_quickload_check)(void *);
+static void *pc_quickload_context;
+void avp_pc_runtime_set_quickload_check(int (*check)(void *),void *context)
+{pc_quickload_check=check;pc_quickload_context=context;}
+int avp_pc_runtime_quickload_allowed(void)
+{return pc_quickload_check&&pc_quickload_check(pc_quickload_context);}
+int avp_pc_runtime_run_interruptible(void (*routine)(void))
+{
+    if(pc_modal_armed){routine();return 0;}
+    if(setjmp(pc_modal_return)){pc_modal_armed=0;return 1;}
+    pc_modal_armed=1;routine();pc_modal_armed=0;return 0;
+}
+static void pc_modal_check(AvpPcVideo *v)
+{
+    unsigned actions;
+    if(!pc_modal_armed)return;
+    actions=avp_pc_video_session_actions(v);
+    if(actions&AVP_PC_ACTION_RESTART_TITLE)longjmp(pc_modal_return,1);
+    if(actions&AVP_PC_ACTION_QUICKLOAD){
+        if(avp_pc_runtime_quickload_allowed())longjmp(pc_modal_return,1);
+        (void)avp_pc_video_take_quickload(v);
+        fprintf(stderr,"No compatible, safe quicksave found; current screen retained.\n");
+    }
+}
 
 static void noop(void *u){(void)u;}
 static void noopu(void *u,unsigned v){(void)u;(void)v;}
@@ -125,6 +157,8 @@ void avp_pc_runtime_set_mp_fast_sweep_guard(int enabled)
 #endif
 static const AvpRomImage *pc_rom;
 static unsigned pc_front_mode;
+static AvpPcBriefingInputR897 pc_briefing_r897;
+#define PC_BRIEFING_FIRE_MASK_R897 ((1u<<FIRE_A)|(1u<<FIRE_B)|(1u<<FIRE_C))
 static int pc_gameplay_vblank;
 static unsigned pc_computer_scans_this_field;
 #ifdef AVP_PC_REFERENCE_TITLE_TIMING
@@ -221,9 +255,9 @@ static void pc_terminal_poll(AvpPcVideo *v)
         u32 pad=UINT32_MAX;int quit=0;
         (void)avp_pc_video_local_mp_terminal_poll(v,
            (unsigned)pc_mp_terminal_owner,pc_mp_terminal_players,&pad,&quit);
-        if(quit){avp_pc_video_destroy(v);exit(0);}
+        if(quit){avp_pc_audio_shutdown();avp_pc_video_destroy(v);exit(0);}
         pad=avp_mp_terminal_initial_use_guard(pad,&pc_mp_terminal_initial_use_held);
-        avp_pc_pad_set(pad);
+        pc_modal_check(v);avp_pc_pad_set(pad);
         return;
     }
 #endif
@@ -231,8 +265,8 @@ static void pc_terminal_poll(AvpPcVideo *v)
     avp_pc_video_set_frontend_input(v,1);
     avp_pc_video_poll(v,&pad,&quit);
     avp_pc_video_set_frontend_input(v,0);
-    if(quit){avp_pc_video_destroy(v);exit(0);}
-    avp_pc_pad_set(pad);
+    if(quit){avp_pc_audio_shutdown();avp_pc_video_destroy(v);exit(0);}
+    pc_modal_check(v);avp_pc_pad_set(pad);
 }
 static void pc_frontend_poll(AvpPcVideo *v)
 {
@@ -241,8 +275,11 @@ static void pc_frontend_poll(AvpPcVideo *v)
     avp_pc_video_set_frontend_input(v,1);
     avp_pc_video_poll(v,&pad,&quit);
     avp_pc_video_set_frontend_input(v,0);
-    if(quit){avp_pc_video_destroy(v);exit(0);}
-    avp_pc_pad_set(pad);
+    if(quit){avp_pc_audio_shutdown();avp_pc_video_destroy(v);exit(0);}
+    pc_modal_check(v);avp_pc_pad_set(pad);
+    if(avp_pc_briefing_poll_r897(&pc_briefing_r897,pad,
+            PC_BRIEFING_FIRE_MASK_R897,avp_pc_video_menu_open(v)))
+        avp_pc_video_frontend_select_skip_briefing(v);
 }
 /* The original COMPUTER.S polls the joypad without waiting for a VBL while
  * held A/B is being released.  Refresh the host's active-low pad at every
@@ -278,8 +315,8 @@ static void wait_vblank(void *u)
                 u32 pad=0xffffffffu;int quit=0;
                 avp_pc_video_set_frontend_input(v,0);
                 avp_pc_video_poll(v,&pad,&quit);
-                if(quit){avp_pc_video_destroy(v);exit(0);}
-                avp_pc_pad_set(pad);
+                if(quit){avp_pc_audio_shutdown();avp_pc_video_destroy(v);exit(0);}
+                pc_modal_check(v);avp_pc_pad_set(pad);
             }
             if(avp_pc_video_pause_active(v))avp_pc_video_present_pause(v);
             else avp_pc_video_present_gameplay(v);
@@ -423,6 +460,7 @@ static void pc_front_event(void *u,unsigned e,s32 a,s32 b)
         pc_title_pacing_active=1;
         pc_title_deadline_ns=0u;
     }else if(e==0x544d454eu){ /* TMEN */
+        fprintf(stderr,"R601: retail main menu entered.\n");
         pc_title_pacing_active=0;
         pc_title_deadline_ns=0u;
     }
@@ -435,28 +473,24 @@ static void pc_front_event(void *u,unsigned e,s32 a,s32 b)
      * MJP/MAIN functions and their input/audio sequencing stay unmodified.
      * TICK callbacks during One_Tick do not enter this branch. */
     if(v&&e==0x53454c53u){ /* SELS: first post-load select sound */
-        /* The Fire press that chose the portrait is NOT a skip. Wait
-         * for its release; a new A/B/C edge fast-forwards the presentation
-         * and consumes the confirmation required by the hosted briefing. */
-        const u32 fire_mask=(1u<<FIRE_A)|(1u<<FIRE_B)|(1u<<FIRE_C);
-        u32 held=(~joy_cur)&fire_mask;
-        while(!avp_pc_video_frontend_select_loading_ready(v)){
-            u32 down;
-            One_Tick();
-            down=(~joy_cur)&fire_mask;
-            if(down & ~held){
-                avp_pc_video_frontend_select_skip_briefing(v);
-                avp_mjp_select_request_briefing_skip();
-                break;
-            }
-            held=down;
+        /* VBlank samples the live host pad, not joy_cur. Capture a fresh
+         * edge from the moment SELP starts, even during the original
+         * selection fade wait before SELS. */
+        while(!avp_pc_video_frontend_select_loading_ready(v))One_Tick();
+        if(pc_briefing_r897.skipped){
+            /* Present the complete text and LOADING SIMULATION before the
+             * original fade/entry routine consumes this confirmation. */
+            avp_pc_video_frontend_tick(v,pc_front_mode,Choice);
+            avp_mjp_select_request_briefing_skip();
         }
+        pc_briefing_r897=(AvpPcBriefingInputR897){0};
     }
     if(v)avp_pc_video_frontend_event(v,e,a,b);
     /* Retail MJP starts the selection score before its $FA fade-up.
      * Do not replay it at SOBJ #4: that formerly restarted every envelope
      * after the master fade had already reached full volume. */
     if(v&&e==0x53454c45u){ /* SELE: original selection instructions */
+        pc_briefing_r897=(AvpPcBriefingInputR897){0};
         avp_pc_video_frontend_select_instructions(v,
             pc_front_text(u,0x0002B700u),pc_front_text(u,0x0002B71Bu));
     }
@@ -464,6 +498,8 @@ static void pc_front_event(void *u,unsigned e,s32 a,s32 b)
         avp_pc_video_frontend_select_briefing(v,
             pc_front_text(u,pc_select_brief_address(a)),
             pc_front_text(u,0x0002B737u));
+        avp_pc_briefing_begin_r897(&pc_briefing_r897,avp_pc_pad_get(),
+                                  PC_BRIEFING_FIRE_MASK_R897);
     }
     if(v&&e==0x53454c54u){ /* SELT: authored bottom PRESS FIRE prompt */
         avp_pc_video_frontend_select_prompt(v,pc_front_text(u,(u32)a));
@@ -653,6 +689,7 @@ static void pc_front_load(void *u,unsigned mode,unsigned file_index,unsigned rol
 #ifdef AVP_PC_REFERENCE_TITLE_TIMING
     if(pc_front_mode!=mode)pc_mjp_deadline_ns=0u;
 #endif
+    if(pc_front_mode!=mode)pc_briefing_r897=(AvpPcBriefingInputR897){0};
     pc_front_mode=mode;
     if(v&&pc_rom){
         (void)avp_pc_video_frontend_load(v,pc_rom,mode,file_index,role);

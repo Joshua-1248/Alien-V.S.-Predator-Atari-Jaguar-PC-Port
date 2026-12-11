@@ -14,6 +14,11 @@ void avp_pc_runtime_set_mp_peer_collision_view(
 #endif
 int avp_pc_runtime_get_noclip(void);
 void avp_pc_runtime_set_gameplay_vblank(int active);
+/* Scope a blocking original frontend/pause/computer routine; host input may
+ * request a return to its caller at an event-poll boundary. */
+int avp_pc_runtime_run_interruptible(void (*routine)(void));
+void avp_pc_runtime_set_quickload_check(int (*check)(void *),void *context);
+int avp_pc_runtime_quickload_allowed(void);
 /* Optional host-only modal input ownership; -1 disables multiplayer routing. */
 void avp_pc_runtime_set_mp_terminal(int player,unsigned players);
 #endif

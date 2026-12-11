@@ -1,5 +1,6 @@
 #include "jaguar/avp_gpu/presentation_interp.h"
 #include <stdint.h>
+#include "pc/pc_double_movement.h"
 
 /* Retail movement tops out below 0x4300 fixed-point units per 10 Hz tick for
  * the fastest species.  A half-maze-square displacement cannot be ordinary
@@ -42,7 +43,7 @@ s16 avp_presentation_interpolate_small(s16 previous,s16 current,double alpha,s16
 static int interpolate_pose(const AvpPresentationPose *previous,
                             const AvpPresentationPose *current,
                             double alpha,AvpPresentationPose *out,
-                            int continuous)
+                            int continuous,int speed_step)
 {
     int32_t dx,dy;
     int16_t da;
@@ -55,8 +56,8 @@ static int interpolate_pose(const AvpPresentationPose *previous,
     pa=(u16)(previous->angle>>16);
     ca=(u16)(current->angle>>16);
     da=(int16_t)(ca-pa);
-    if(abs32(dx)>AVP_PRESENT_MAX_CAMERA_STEP ||
-       abs32(dy)>AVP_PRESENT_MAX_CAMERA_STEP ||
+    const s32 max_step=AVP_PRESENT_MAX_CAMERA_STEP*(avp_pc_move_step(speed_step)+1);
+    if(abs32(dx)>max_step || abs32(dy)>max_step ||
        da>AVP_PRESENT_MAX_ANGLE_STEP || da<-AVP_PRESENT_MAX_ANGLE_STEP){
         *out=*current;
         return 0;
@@ -80,14 +81,21 @@ int avp_presentation_interpolate_pose(const AvpPresentationPose *previous,
                                       const AvpPresentationPose *current,
                                       double alpha,AvpPresentationPose *out)
 {
-    return interpolate_pose(previous,current,alpha,out,0);
+    return interpolate_pose(previous,current,alpha,out,0,0);
 }
 
 int avp_presentation_interpolate_pose_continuous(
     const AvpPresentationPose *previous,const AvpPresentationPose *current,
     double alpha,AvpPresentationPose *out)
 {
-    return interpolate_pose(previous,current,alpha,out,1);
+    return interpolate_pose(previous,current,alpha,out,1,0);
+}
+
+int avp_presentation_interpolate_player_pose(
+    const AvpPresentationPose *previous,const AvpPresentationPose *current,
+    double alpha,AvpPresentationPose *out,int continuous,int speed_step)
+{
+    return interpolate_pose(previous,current,alpha,out,continuous,speed_step);
 }
 
 /* PT_ALIEN is 4 in the original PLAYER definitions (not a host sprite ID).

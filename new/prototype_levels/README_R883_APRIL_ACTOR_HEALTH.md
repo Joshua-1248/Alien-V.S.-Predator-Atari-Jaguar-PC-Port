@@ -1,0 +1,8 @@
+# R883 — April prototype actor health
+Baseline: R882. Shared native AMP initializer only; no alternate engine.
+
+The original April ROM initializer at $80e566 copies the secondary template's energy/oldenergy words into actor offsets 0x26 and 0x28. Both are 100 for every one of the 927 authored records. R883 applies this to living enemy definitions 0–5 and 29–37 in the April collection only, before existing health modifiers. The existing egg mode uses ldir as its damage baseline, so that baseline is synchronized. The existing Marine stun curve is normalized to 100 base health rather than 50, preserving its host timing curve; this is a compatibility adjustment, not a claim of original April stun behavior. The existing session mode owner now retains the exact collection number while retaining the existing boolean API for prior consumers. No change to the two earlier prototypes' statistics, retail statistics, modes, damage, speed, or pickup/hazard behavior. Seven authored outside-map positions remain unspawned.
+
+Verification: two Release builds; original 68000 placement initializer executed for 36 lists and 927 energy pairs per compiler; 920 shared AMP placement tests, including 686 living enemy health checks per compiler; six enemy families across four collections; egg 2x health modifier; Marine stun baseline; 17,427 existing transport and access assertions per compiler. Windows build/runtime and live gameplay not retested. Original actor behavior, pickup/hazard semantics and 1993 actor placements remain incomplete.
+
+Tests: new/prototype_levels/tests/test_april_actor_rom_r883.c and test_april_actor_shared_r883.c (compile in generated PC source projection). Logs are in LINUX/verification_r883. The private ROM is not included.

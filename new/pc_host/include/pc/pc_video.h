@@ -29,7 +29,12 @@ typedef enum AvpPcVideoAction {
     AVP_PC_ACTION_CLEAR_ENEMIES=1u<<18,
     AVP_PC_ACTION_CLEAR_HAZARDS=1u<<19,
     AVP_PC_ACTION_REFRESH_LEVEL=1u<<20,
-    AVP_PC_ACTION_CUSTOM_MAP_START=1u<<21
+    AVP_PC_ACTION_CUSTOM_MAP_START=1u<<21,
+    AVP_PC_ACTION_OPEN_ALL_DOORS=1u<<22,
+    AVP_PC_ACTION_ACTIVATE_EGGS=1u<<23,
+    AVP_PC_ACTION_SELECT_LEVEL_R877=1u<<24,
+    AVP_PC_ACTION_SECURITY_99=1u<<25,
+    AVP_PC_ACTION_SPAWN_ENEMY_R898=1u<<26
 } AvpPcVideoAction;
 AvpPcVideo *avp_pc_video_create(unsigned width,unsigned height,const char *title);
 void avp_pc_video_destroy(AvpPcVideo *v);
@@ -53,6 +58,7 @@ int avp_pc_video_buffer_short_analog(const AvpPcVideo *v);
 u32 avp_pc_video_simulation_pad(AvpPcVideo *v,u32 current);
 int avp_pc_video_noclip(const AvpPcVideo *v);
 /* F12 > Cheats > New: per-human, session-only, 0..3 = 1x..4x. */
+unsigned avp_pc_video_spawn_enemy_choice_r898(const AvpPcVideo *v,unsigned player);
 int avp_pc_video_double_movement(const AvpPcVideo *v,unsigned player);
 int avp_pc_video_smooth_presentation(const AvpPcVideo *v);
 /* PC-only output raster cadence; does not drive 60 Hz Jaguar VBL or gameplay. */
@@ -69,6 +75,9 @@ int avp_pc_video_marine_start_shotgun(const AvpPcVideo *v);
 int avp_pc_video_alien_cocoon_infinite_ammo_assist(const AvpPcVideo *v);
 int avp_pc_video_debug_immediate_in_game(const AvpPcVideo *v);
 unsigned avp_pc_video_take_actions(AvpPcVideo *v);
+unsigned avp_pc_video_session_actions(const AvpPcVideo *v);
+int avp_pc_video_take_quickload(AvpPcVideo *v);
+void avp_pc_video_clear_session(AvpPcVideo *v);
 int avp_pc_video_cheat_custom_map(const AvpPcVideo *v,char *out,size_t cap);
 /* One-shot F12 > Miscellaneous > Restart Game, including during co-op. */
 int avp_pc_video_take_restart_title(AvpPcVideo *v);
@@ -85,6 +94,7 @@ int avp_pc_video_quick_turn_allowed(const AvpPcVideo *v);
 int avp_pc_video_take_weapon_delta(AvpPcVideo *v);
 int avp_pc_video_infinite_health(const AvpPcVideo *v);
 int avp_pc_video_infinite_ammo(const AvpPcVideo *v);
+int avp_pc_video_rapid_fire(const AvpPcVideo *v,unsigned player);
 int avp_pc_video_freeze_enemies(const AvpPcVideo *v);
 int avp_pc_video_attacks_disabled(const AvpPcVideo *v);
 int avp_pc_video_predator_attack_opens_jammed_doors(const AvpPcVideo *v);
@@ -96,12 +106,16 @@ int avp_pc_video_marine_pulse_los_hits(const AvpPcVideo *v);
 int avp_pc_video_unlimited_shooting_range(const AvpPcVideo *v);
 int avp_pc_video_persistent_enemy_health(const AvpPcVideo *v);
 int avp_pc_video_persistent_hazard_health(const AvpPcVideo *v);
+int avp_pc_video_queen_kill_score(const AvpPcVideo *v);
 int avp_pc_video_crawl_death_interrupt(const AvpPcVideo *v);
 int avp_pc_video_generator_blast_radius(const AvpPcVideo *v);
 unsigned avp_pc_video_enemy_number_multiplier(const AvpPcVideo *v);
 int avp_pc_video_vent_facehuggers(const AvpPcVideo *v);
 void avp_pc_video_apply_enemy_stats(const AvpPcVideo *v);
 int avp_pc_video_marine_fire_interrupt(const AvpPcVideo *v);
+int avp_pc_video_mp_profile_enabled_r842(void);
+void avp_pc_video_mp_profile_r842(unsigned actors,unsigned viewports,unsigned bots,
+    uint64_t bot_ns,uint64_t native_ns,uint64_t total_ns,int modal);
 int avp_pc_video_normalize_diagonal_contact_range(const AvpPcVideo *v);
 int avp_pc_video_normalize_diagonal_alien_death_spray_range(const AvpPcVideo *v);
 int avp_pc_video_normalize_diagonal_enemy_movement_speed(const AvpPcVideo *v);
@@ -144,6 +158,9 @@ int avp_pc_video_take_hz_delta(AvpPcVideo *v);
 void avp_pc_video_snapshot_sim(AvpPcVideo *v,const u8 *maze,u16 mw,u16 mh);
 void avp_pc_video_set_render_alpha(AvpPcVideo *v,double alpha);
 int avp_pc_video_load_retail_textures(AvpPcVideo *v,const AvpRomImage *rom);
+int avp_pc_video_bind_april_r875(AvpPcVideo *v,const char *root,const u8 *materials,int group);
+void avp_pc_video_level_catalog_r877(AvpPcVideo *v,int april_available,int april_active);
+unsigned avp_pc_video_selected_level_r877(const AvpPcVideo *v);
 int avp_pc_video_frontend_load(AvpPcVideo *v,const AvpRomImage *rom,unsigned mode,unsigned file_index,unsigned role);
 void avp_pc_video_frontend_event(AvpPcVideo *v,unsigned event,s32 arg0,s32 arg1);
 int avp_pc_video_computer_active(const AvpPcVideo *v);
@@ -203,7 +220,7 @@ int avp_pc_video_local_mp_take_commands(AvpPcVideo *v, unsigned players,
 void avp_pc_video_local_mp_collect_spy_input(AvpPcVideo *v,unsigned players);
 int avp_pc_video_local_mp_take_spy_press(AvpPcVideo *v,unsigned player);
 /* Bots are simulation participants, not host input devices. They may run
- * without keyboard/window focus, but not while a gameplay menu is open. */
+ * without keyboard/window focus or behind F12. F2 and actual Pause block them. */
 int avp_pc_video_local_mp_bots_may_think(const AvpPcVideo *v);
 /* Present ALL separately rendered player frames in the existing PC window.
  * Returns 0 if the session cannot produce all independent frames. Never
@@ -211,6 +228,8 @@ int avp_pc_video_local_mp_bots_may_think(const AvpPcVideo *v);
 void avp_pc_video_local_mp_set_paused(AvpPcVideo *v,int paused);
 /* Presentation-only score/time overlay; empty string disables it. */
 void avp_pc_video_local_mp_deathmatch_status(AvpPcVideo *v,const char *status);
+void avp_pc_video_local_mp_dm_result_r898(AvpPcVideo *v,unsigned phase,const unsigned *frags,const unsigned *uncredited);
+int avp_pc_video_local_mp_dm_result_done_r898(const AvpPcVideo *v);
 void avp_pc_video_local_mp_deathmatch_scores(AvpPcVideo *v,unsigned players,
     const unsigned *kills,const unsigned *deaths,uint64_t elapsed_ticks);
 unsigned avp_pc_video_present_local_mp(AvpPcVideo *v, AvpMpSession *session);
@@ -231,9 +250,14 @@ int avp_pc_video_local_mp_draw_kill_notice(AvpPcVideo *v,unsigned player,
 int avp_pc_video_local_mp_set_other_players(AvpPcVideo *v,unsigned viewer,
     const AvpGpuOtherPlayer *actors,unsigned count);
 /* viewport remains viewer-owned, while subject supplies bound retail HUD. */
+struct AvpMpWorldPresentationHistory;
+int avp_pc_video_local_mp_gpu_attempt_r805(const AvpPcVideo *v);
+void avp_pc_video_local_mp_gpu_fade_r806(AvpPcVideo *v,unsigned viewer,unsigned life,unsigned vent);
+void avp_pc_video_local_mp_gpu_notice_r842(AvpPcVideo *v,unsigned viewer,unsigned kind,unsigned other,int type);
 int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned subject,
     const u8 *maze,u16 width,u16 height,u32 xpos,u32 ypos,u32 angle,
-    unsigned level,u64 vblank,AvpLocalMpSourceFrame *out);
+    unsigned level,u64 vblank,const struct AvpMpWorldPresentationHistory *world_history,
+    AvpLocalMpSourceFrame *out);
 int avp_pc_video_local_mp_waveform_step(AvpPcVideo *v,unsigned player,s32 left,s32 right);
 void avp_pc_video_local_mp_spy_status(AvpPcVideo *v,unsigned viewer,
     unsigned subject,unsigned deathmatch,unsigned kills,unsigned deaths);
@@ -243,7 +267,8 @@ int avp_pc_video_local_mp_map_teammates(AvpPcVideo *v,unsigned player,
 int avp_pc_video_local_mp_automap_observe(AvpPcVideo *v,unsigned player,
     const u8 *maze,u16 width,u16 height,u32 xpos,u32 ypos,u32 angle,unsigned level);
 /* Original-actor-scope presentation snapshot for spy targets, including bots. */
-int avp_pc_video_local_mp_snapshot_spy_weapon(AvpPcVideo *v,unsigned subject);
+int avp_pc_video_local_mp_snapshot_spy_weapon(AvpPcVideo *v,unsigned subject,u64 tick);
+void avp_pc_video_local_mp_invalidate_spy_weapon(AvpPcVideo *v,unsigned subject);
 int avp_pc_video_local_mp_snapshot_actor(AvpPcVideo *v,unsigned player,
     const u8 *maze,u16 width,u16 height);
 #endif

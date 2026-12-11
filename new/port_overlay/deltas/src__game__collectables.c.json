@@ -1,12 +1,12 @@
 {
   "path": "src/game/collectables.c",
   "base_sha256": "b034bbf118be76e2583e05c50cdca8424d38cc7fe835cc19fb31d1867ec934aa",
-  "output_sha256": "12213f75b30d021e4214ad40944e4fb299186d4b90dc4ced39c356171b248beb",
+  "output_sha256": "d1f712510c3593dfb921ae4e896e2461aa957c024b4ab97b3f5530eb13419222",
   "edits": [
     {
       "start": 12,
       "end": 12,
-      "replacement": "#include \"avp_runtime.h\"\n#include \"avp_sfx_ids.h\"\n"
+      "replacement": "#include \"avp_runtime.h\"\n#include \"avp_sfx_ids.h\"\n\n#include \"../../new/prototype_levels/prototype_access_r878.h\"\n"
     },
     {
       "start": 24,
@@ -21,7 +21,7 @@
     {
       "start": 46,
       "end": 46,
-      "replacement": "static const BodyLoot *body_loot_for_level(unsigned level)\n{\n    static const BodyLoot *const table[AVP_MAX_LEVEL]={l1_bodies,l2_bodies,l3_bodies,l4_bodies,l5_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,l14_bodies,l15_bodies};\n    return level>=1u && level<=AVP_MAX_LEVEL ? table[level-1u] : no_bodies;\n}\n"
+      "replacement": "static const BodyLoot *body_loot_for_level(unsigned level)\n{\n    static const BodyLoot *const table[AVP_MAX_LEVEL]={l1_bodies,l2_bodies,l3_bodies,l4_bodies,l5_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,no_bodies,l14_bodies,l15_bodies};\n    if(avp_april_access_active_r878())return no_bodies;\n    return level>=1u && level<=AVP_MAX_LEVEL ? table[level-1u] : no_bodies;\n}\n"
     },
     {
       "start": 48,

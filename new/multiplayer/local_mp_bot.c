@@ -1,4 +1,6 @@
+#include "../prototype_levels/prototype_access_r878.h"
 #include "local_mp_bot.h"
+#include "../pc_video/pc_analog_velocity.h"
 #include "amp.h"
 #include "local_mp_input.h"
 #include "local_mp_move_guard.h"
@@ -172,6 +174,16 @@ void avp_mp_bot_tracker_hold(AvpMpBotState *s,AvpMpBotObservation *v,
 {
     uint64_t d2;
     if(!s||!v)return;
+    /* R673: a short visual combat lock is not a scanner search. Reset
+     * stale search state but leave the committed opponent and aim alone.
+     * The host expires the lock; FIRE still requires actual visibility. */
+    if(v->combat_committed && v->has_target && v->hostile_target &&
+       v->goal==AVP_MP_BOT_HOSTILE){
+        s->tracker_seek_valid=s->tracker_stall_valid=0u;
+        s->tracker_investigate_active=0u;
+        v->tracker_only_target=0u;
+        return;
+    }
     /* A currently forbidden radar-only goal must NOT be reacquired merely
      * because the scanner still reports the same living Alien. */
     if(v->tracker_only_target && !v->target_visible &&
@@ -693,7 +705,7 @@ static int nav_edge(const AvpMpBotMap *m,unsigned x,unsigned y,unsigned side,
              * notice). R299's generic negative-code rejection stranded the
              * whole real capsule component outside the bot route graph. */
             if((a->code<0 && a->code!=AVP_ACC_ESCAPE) ||
-               (a->code>0 && (unsigned)a->code>m->access_level))
+               (a->code>0 && !avp_april_route_allows_r878(m->access_level,(unsigned)a->code)))
                 return 0;
         }
     }
@@ -841,7 +853,7 @@ typedef struct NavHeap {
     uint16_t cell[AVP_MP_BOT_MAP_CELLS];
     uint16_t position[AVP_MP_BOT_MAP_CELLS]; /* 0 absent, otherwise index+1 */
     unsigned count;
-    const uint32_t *distance;
+    const uint32_t *distance; /* g for Dijkstra, f=g+h for A* */
 } NavHeap;
 static void heap_swap(NavHeap *h,unsigned i,unsigned j)
 {
@@ -879,14 +891,51 @@ static uint16_t heap_take(NavHeap *h)
     }
     return result;
 }
+/* Route-local geometry memo: diagonals repeatedly inspect the same edges.
+ * No cross-tick cache, no altered heap order, costs, or door access rules. */
+static unsigned route_edge(const AvpMpBotMap *m,uint8_t edges[AVP_MP_BOT_MAP_CELLS][4],
+                           unsigned x,unsigned y,unsigned side)
+{
+    uint8_t *entry=&edges[nav_index(x,y)][side];
+    if(!*entry){
+        unsigned nx,ny,door,open;
+        *entry=(uint8_t)(!nav_edge(m,x,y,side,&nx,&ny,&door,&open)?1u:door?3u:2u);
+    }
+    return *entry;
+}
+static int route_diagonal(const AvpMpBotMap *m,uint8_t edges[AVP_MP_BOT_MAP_CELLS][4],
+                          unsigned x,unsigned y,int dx,int dy)
+{
+    const unsigned h=dx<0?0u:2u,v=dy<0?1u:3u;
+    const int tx=(int)x+dx,ty=(int)y+dy;
+    if(tx<0||ty<0||tx>=(int)m->width||ty>=(int)m->height)return 0;
+    const unsigned hx=(unsigned)tx,vy=(unsigned)ty;
+    if(m->avoid_cell_plus_one==nav_index(hx,vy)+1u)return 0;
+    if(route_edge(m,edges,x,y,h)!=2u || route_edge(m,edges,x,y,v)!=2u ||
+       route_edge(m,edges,hx,y,v)!=2u || route_edge(m,edges,x,vy,h)!=2u)return 0;
+    const unsigned a=nav_index(x,y),b=nav_index(hx,y),c=nav_index(x,vy),d=nav_index(hx,vy);
+    if(m->risk && (m->risk[a]||m->risk[b]||m->risk[c]||m->risk[d]))return 0;
+    if(m->prop_risk && (m->prop_risk[a]||m->prop_risk[b]||m->prop_risk[c]||m->prop_risk[d]))return 0;
+    return 1;
+}
+/* Octile distance is a consistent lower bound: cardinal edges cost >=10,
+ * diagonals cost 14; restrictions and nonnegative penalties cannot reduce it. */
+static unsigned route_octile(unsigned a,unsigned b)
+{
+    const unsigned ax=nav_x(a),ay=nav_y(a),bx=nav_x(b),by=nav_y(b);
+    const unsigned dx=ax>bx?ax-bx:bx-ax,dy=ay>by?ay-by:by-ay;
+    return 10u*(dx>dy?dx:dy)+4u*(dx<dy?dx:dy);
+}
 static int bot_route_pass(const AvpMpBotMap *m,unsigned sx,unsigned sy,
                           unsigned gx,unsigned gy,AvpMpBotRoute *out,
-                          int avoid_props,int *crosses_prop)
+                          int avoid_props,int *crosses_prop,unsigned acid_weight,int astar)
 {
+    uint32_t priority[AVP_MP_BOT_MAP_CELLS];
     uint32_t distance[AVP_MP_BOT_MAP_CELLS];
     uint16_t parent[AVP_MP_BOT_MAP_CELLS];
     uint8_t visited[AVP_MP_BOT_MAP_CELLS];
     NavHeap heap={0};
+    uint8_t edges[AVP_MP_BOT_MAP_CELLS][4]={0};
     unsigned start,goal;
     if(crosses_prop)*crosses_prop=0;
     if(!out)return 0;
@@ -899,26 +948,35 @@ static int bot_route_pass(const AvpMpBotMap *m,unsigned sx,unsigned sy,
     for(unsigned n=0;n<AVP_MP_BOT_MAP_CELLS;n++){
         distance[n]=BOT_INF;parent[n]=UINT16_MAX;visited[n]=0;
     }
-    heap.distance=distance;
-    distance[start]=0;heap_offer(&heap,(uint16_t)start);
+    heap.distance=astar?priority:distance;
+    distance[start]=0;
+    if(astar)priority[start]=route_octile(start,goal);
+    heap_offer(&heap,(uint16_t)start);
     while(heap.count){
         unsigned u=heap_take(&heap),x=nav_x(u),y=nav_y(u);
         if(visited[u])continue;
         visited[u]=1;
         if(u==goal)break;
         for(unsigned side=0;side<4u;side++){
-            unsigned nx,ny,door,open,v,penalty=10u;
-            if(!nav_edge(m,x,y,side,&nx,&ny,&door,&open))continue;
-            v=nav_index(nx,ny);
+            static const int delta[4]={-1,-64,1,64};
+            unsigned v,penalty=10u;
+            const unsigned edge=route_edge(m,edges,x,y,side);
+            if(edge==1u)continue;
+            v=(unsigned)((int)u+delta[side]);
             if(visited[v] || (m->risk && m->risk[v]==3u))continue;
             /* Prefer a real authored detour around a collmap prop. If the
              * only path crosses the prop cell, the second route pass retains
              * the old soft cost and lets original SafePos decide movement. */
             if(avoid_props && m->prop_risk && m->prop_risk[v])continue;
-            if(door)penalty+=BOT_DOOR_PENALTY;
+            if(edge==3u)penalty+=BOT_DOOR_PENALTY;
             if(m->risk){
-                if(m->risk[v]==1u)penalty+=BOT_RISK_NEAR;
-                else if(m->risk[v]>=2u)penalty+=BOT_RISK_ACID;
+                if(m->risk[v]==1u)penalty+=BOT_RISK_NEAR*acid_weight;
+                else if(m->risk[v]>=2u){
+                    /* 3 is reserved for a remembered impassable choke.
+                     * 4..255 represent two or more center-covering actors. */
+                    unsigned count=m->risk[v]>=4u?m->risk[v]-2u:1u;
+                    penalty+=BOT_RISK_ACID*count*acid_weight;
+                }
             }
             /* Source AMP props are costly, never fictional solid walls:
              * some have enough floor clearance to walk past on one side. */
@@ -926,6 +984,7 @@ static int bot_route_pass(const AvpMpBotMap *m,unsigned sx,unsigned sy,
                 penalty+=BOT_PROP_PENALTY;
             if(distance[u]!=BOT_INF && distance[u]+penalty<distance[v]){
                 distance[v]=distance[u]+penalty;parent[v]=(uint16_t)u;
+                if(astar)priority[v]=distance[v]+route_octile(v,goal);
                 heap_offer(&heap,(uint16_t)v);
             }
         }
@@ -933,12 +992,13 @@ static int bot_route_pass(const AvpMpBotMap *m,unsigned sx,unsigned sy,
          * cardinal waypoint. sqrt(2) grid cost ~= 14 vs cardinal 10. */
         for(int dy=-1;dy<=1;dy+=2)for(int dx=-1;dx<=1;dx+=2){
             unsigned nx,ny,v,penalty=14u;
-            if(!nav_diagonal(m,x,y,dx,dy,0))continue;
+            if(!route_diagonal(m,edges,x,y,dx,dy))continue;
             nx=(unsigned)((int)x+dx);ny=(unsigned)((int)y+dy);
             v=nav_index(nx,ny);
             if(visited[v])continue;
             if(distance[u]!=BOT_INF && distance[u]+penalty<distance[v]){
                 distance[v]=distance[u]+penalty;parent[v]=(uint16_t)u;
+                if(astar)priority[v]=distance[v]+route_octile(v,goal);
                 heap_offer(&heap,(uint16_t)v);
             }
         }
@@ -1001,18 +1061,44 @@ int avp_mp_bot_tracker_needs_portal(const AvpMpBotMap *map,
     return !avp_mp_bot_route(map,sx,sy,gx,gy,&local);
 }
 
-int avp_mp_bot_route(const AvpMpBotMap *m,unsigned sx,unsigned sy,
-                     unsigned gx,unsigned gy,AvpMpBotRoute *out)
+static int bot_route_weighted_mode(const AvpMpBotMap *m,unsigned sx,unsigned sy,
+                     unsigned gx,unsigned gy,AvpMpBotRoute *out,unsigned acid_weight,int astar)
 {
     AvpMpBotRoute clear_route={0};
     int crosses_prop=0;
-    if(!bot_route_pass(m,sx,sy,gx,gy,out,0,&crosses_prop))return 0;
+    if(!bot_route_pass(m,sx,sy,gx,gy,out,0,&crosses_prop,acid_weight,astar))return 0;
     /* Only an actually obstructed baseline path warrants the second search.
      * If the authored geometry offers no prop-free route, preserve the
      * original costed path and original MovePlayer/SafePos authority. */
-    if(crosses_prop && bot_route_pass(m,sx,sy,gx,gy,&clear_route,1,NULL))
+    if(crosses_prop && bot_route_pass(m,sx,sy,gx,gy,&clear_route,1,NULL,acid_weight,astar))
         *out=clear_route;
     return 1;
+}
+/* Short local probes keep the original heap ordering and avoid heuristic
+ * overhead. Longer directed routes use A* on the same weighted graph. */
+static int bot_route_weighted(const AvpMpBotMap *m,unsigned sx,unsigned sy,
+                     unsigned gx,unsigned gy,AvpMpBotRoute *out,unsigned acid_weight)
+{
+    const unsigned dx=sx>gx?sx-gx:gx-sx,dy=sy>gy?sy-gy:gy-sy;
+    return bot_route_weighted_mode(m,sx,sy,gx,gy,out,acid_weight,dx>2u||dy>2u);
+}
+int avp_mp_bot_route_dijkstra(const AvpMpBotMap *m,unsigned sx,unsigned sy,
+                     unsigned gx,unsigned gy,AvpMpBotRoute *out)
+{
+    return bot_route_weighted_mode(m,sx,sy,gx,gy,out,1u,0);
+}
+int avp_mp_bot_route(const AvpMpBotMap *m,unsigned sx,unsigned sy,
+                     unsigned gx,unsigned gy,AvpMpBotRoute *out)
+{
+    return bot_route_weighted(m,sx,sy,gx,gy,out,1u);
+}
+/* Health weighting is limited to the active objective route. Keep the
+ * public reachability/cost API and all geometry/risk encodings unchanged. */
+static unsigned bot_objective_acid_weight(const AvpMpBotObservation *v)
+{
+    if(v->player_species==AVP_MP_ALIEN)return 1u;
+    if(avp_mp_bot_health_critical(v->player_energy,v->max_energy))return 3u;
+    return avp_mp_bot_health_low(v->player_energy,v->max_energy)?2u:1u;
 }
 /* An owned scanner knows a moving contact's approximate coordinate,
  * but this does not make a blocked or isolated target cell accessible.
@@ -1188,7 +1274,7 @@ static int bot_peer_precision_clear(const AvpMpBotObservation *v,
                                     double dx,double dy,double distance)
 {
     if(!v->nearby_peer_valid || v->player_collision_disabled)return 1;
-    if(!nav_valid(&v->map) || v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS)return 0;
+    if(!nav_valid(&v->map) || v->prop_saturated || v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS)return 0;
     const double x=v->x/65536.0,y=v->y/65536.0;
     const double ex=x+dx*distance,ey=y+dy*distance;
     const double px=v->nearby_peer_x/65536.0,py=v->nearby_peer_y/65536.0;
@@ -1231,6 +1317,83 @@ static unsigned bot_acid_hits(const AvpMpBotObservation *v,double ax,double ay,
 {
     return bot_acid_hits_margin(v,ax,ay,bx,by,BOT_ACID_CLEARANCE);
 }
+/* R638: a union-of-seven-samples is useful as a legacy boolean probe,
+ * but it cannot distinguish one puddle from several stacked puddles. The
+ * native co-op tick charges contact damage for EACH live acid actor.
+ * Integrate the exact intersection length of each contact square instead
+ * of counting sample points in the union. No damage or movement is changed. */
+static int bot_acid_interval(double ax,double ay,double bx,double by,
+                             double px,double py,double r,double *lo,double *hi)
+{
+    const double a[2]={ax,ay},b[2]={bx,by},p[2]={px,py};
+    *lo=0.0;*hi=1.0;
+    for(unsigned j=0;j<2u;j++){
+        const double d=b[j]-a[j];
+        if(fabs(d)<1e-12){if(fabs(a[j]-p[j])>r)return 0;}
+        else{
+            const double u=(p[j]-r-a[j])/d,w=(p[j]+r-a[j])/d;
+            *lo=fmax(*lo,fmin(u,w));*hi=fmin(*hi,fmax(u,w));
+            if(*lo>*hi)return 0;
+        }
+    }
+    return 1;
+}
+static unsigned bot_cluster_cost(const AvpMpBotObservation *v,double ax,double ay,
+                                 double bx,double by,double r)
+{
+    unsigned cost=0u;
+    const double len=hypot(bx-ax,by-ay);
+    const double xmin=fmin(ax,bx)-r,xmax=fmax(ax,bx)+r;
+    const double ymin=fmin(ay,by)-r,ymax=fmax(ay,by)+r;
+    for(unsigned i=0;i<v->acid_count;i++){
+        const double px=v->acid[i].x/65536.0,py=v->acid[i].y/65536.0;
+        double lo,hi;
+        if(px<xmin || px>xmax || py<ymin || py>ymax)continue;
+        if(bot_acid_interval(ax,ay,bx,by,px,py,r,&lo,&hi))
+            cost+=1u+(unsigned)((hi-lo)*len*4096.0);
+    }
+    return cost;
+}
+static unsigned bot_cluster_near(const AvpMpBotObservation *v,double ax,double ay,
+                                  double bx,double by)
+{
+    unsigned n=0;
+    if(v->acid_count<2u)return v->acid_count;
+    const double xmin=fmin(ax,bx)-0.8,xmax=fmax(ax,bx)+0.8;
+    const double ymin=fmin(ay,by)-0.8,ymax=fmax(ay,by)+0.8;
+    for(unsigned i=0;i<v->acid_count;i++){
+        const double x=v->acid[i].x/65536.0,y=v->acid[i].y/65536.0;
+        if(x>=xmin && x<=xmax && y>=ymin && y<=ymax && ++n>=2u)return n;
+    }
+    return n;
+}
+/* Only release the legacy unavoidable-choke commitment for genuinely
+ * overlapping contact squares. Separated puddles retain the verified
+ * one-puddle-at-a-time corridor behavior, including digital proxy tests. */
+static int bot_cluster_overlaps(const AvpMpBotObservation *v,double ax,double ay,
+                                double bx,double by)
+{
+    const double xmin=fmin(ax,bx)-0.8,xmax=fmax(ax,bx)+0.8;
+    const double ymin=fmin(ay,by)-0.8,ymax=fmax(ay,by)+0.8;
+    for(unsigned i=0;i<v->acid_count;i++){
+        const double x=v->acid[i].x/65536.0,y=v->acid[i].y/65536.0;
+        if(x<xmin || x>xmax || y<ymin || y>ymax)continue;
+        for(unsigned j=i+1u;j<v->acid_count;j++){
+            const double xx=v->acid[j].x/65536.0,yy=v->acid[j].y/65536.0;
+            if(xx>=xmin && xx<=xmax && yy>=ymin && yy<=ymax &&
+               fabs(x-xx)<=2.0*BOT_ACID_CONTACT && fabs(y-yy)<=2.0*BOT_ACID_CONTACT)return 1;
+        }
+    }
+    return 0;
+}
+static unsigned bot_cluster_contacts(const AvpMpBotObservation *v,double x,double y)
+{
+    unsigned n=0;
+    for(unsigned i=0;i<v->acid_count;i++)
+        if(fabs(x-v->acid[i].x/65536.0)<=BOT_ACID_CONTACT &&
+           fabs(y-v->acid[i].y/65536.0)<=BOT_ACID_CONTACT)n++;
+    return n;
+}
 /* Original AMP.S amp_in_range(30) tests |dx|<=30<<9 AND |dy|<=30<<9.
  * Original PLAYER.S uses SafePos(80, ..., 40), whose wall margin is
  * 40<<9 on the same axes. A 1x1 cell is not a solid 1x1 actor footprint.
@@ -1254,8 +1417,23 @@ void avp_mp_bot_acid_risk_mark(uint8_t risk[AVP_MP_BOT_MAP_CELLS],
         const unsigned strength=(llabs(mx-(int64_t)(int32_t)px)<=r &&
                                   llabs(my-(int64_t)(int32_t)py)<=r)?2u:1u;
         const unsigned id=nav_index(cx,cy);
-        if(risk[id]<strength)risk[id]=(uint8_t)strength;
+        if(risk[id]==3u)continue; /* remembered choke, never demote */
+        if(strength==2u && risk[id]>=2u){
+            if(risk[id]==2u)risk[id]=4u;
+            else if(risk[id]<255u)risk[id]++;
+        }else if(risk[id]<strength)risk[id]=(uint8_t)strength;
     }
+}
+
+int avp_mp_bot_acid_add(AvpMpBotObservation *view,
+                        uint8_t risk[AVP_MP_BOT_MAP_CELLS],
+                        uint32_t px,uint32_t py)
+{
+    if(!view || (px>>16)>=AVP_MP_BOT_MAP_MAX || (py>>16)>=AVP_MP_BOT_MAP_MAX)return 0;
+    avp_mp_bot_acid_risk_mark(risk,px,py);
+    if(view->acid_count>=AVP_MP_BOT_MAX_ACID)return 0;
+    view->acid[view->acid_count++]=(AvpMpBotAcid){px,py};
+    return 1;
 }
 
 /* Read-only local counterpart to the original SafePos width=40 wall test.
@@ -1436,6 +1614,7 @@ static unsigned bot_best_acid_lane(const AvpMpBotObservation *v,
     double best_lane=current;
     unsigned best_hits=~0u;
     double best_cost=1e30;
+    const int cluster=bot_cluster_near(v,ax,ay,route->next_x+0.5,route->next_y+0.5)>1u;
     /* Local candidates start with center/current lane, then approach both
      * sides of EACH relevant exact acid square. Only candidates on this
      * floor cell and physically reachable at original player width count. */
@@ -1464,7 +1643,10 @@ static unsigned bot_best_acid_lane(const AvpMpBotObservation *v,
         cy=along_x?lane:longitudinal;
         if(!bot_lane_segment_clear(v,ax,ay,bx,by) ||
            !bot_lane_segment_clear(v,bx,by,cx,cy))continue;
-        hits=bot_acid_hits(v,ax,ay,bx,by)+bot_acid_hits(v,bx,by,cx,cy);
+        if(cluster){
+            hits=bot_cluster_cost(v,ax,ay,bx,by,BOT_ACID_CLEARANCE)+
+                 bot_cluster_cost(v,bx,by,cx,cy,BOT_ACID_CLEARANCE);
+        }else hits=bot_acid_hits(v,ax,ay,bx,by)+bot_acid_hits(v,bx,by,cx,cy);
         cost=fabs(lane-current);
         if(hits<best_hits || (hits==best_hits && cost<best_cost)){
             best_hits=hits;best_cost=cost;best_lane=lane;
@@ -1472,6 +1654,38 @@ static unsigned bot_best_acid_lane(const AvpMpBotObservation *v,
     }
     *selected=best_lane;
     return best_hits;
+}
+/* Dry, same-heading traffic at a one-cell choke should queue instead of
+ * backing into followers. Facing is only a local hint; never infer a
+ * peer's private destination. Opposite-heading encounters retain the old
+ * negotiation. Closed doors retain their original interaction path. */
+static int bot_dry_corridor_queue(const AvpMpBotObservation *v,
+                                  const AvpMpBotRoute *route)
+{
+    unsigned sx=v->x>>16,sy=v->y>>16,nx,ny,door,open;
+    if(!route || !route->valid || route->requires_door_use ||
+       !route->door_is_open || v->acid_count || !v->nearby_peer_valid ||
+       v->player_collision_disabled || v->prop_saturated ||
+       v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS || !nav_valid(&v->map))return 0;
+    unsigned registered=0;
+    for(unsigned i=0;i<v->prop_count;i++)
+        if(v->props[i].x==v->nearby_peer_x && v->props[i].y==v->nearby_peer_y &&
+           v->props[i].halfwidth>=AVP_MP_PEER_CLEARANCE)registered=1;
+    if(!registered)return 0;
+    const int dx=(int)route->next_x-(int)sx,dy=(int)route->next_y-(int)sy;
+    if(abs(dx)+abs(dy)!=1)return 0;
+    const double px=((int64_t)v->nearby_peer_x-v->x)/65536.0;
+    const double py=((int64_t)v->nearby_peer_y-v->y)/65536.0;
+    const double ph=v->nearby_peer_heading*(2.0*BOT_PI/4294967296.0);
+    if(px*dx+py*dy<=0.0 || fabs(px*dy-py*dx)>0.5 ||
+       cos(ph)*dx-sin(ph)*dy<0.8)return 0;
+    unsigned side=dx?1u:0u;
+    for(unsigned cell=0;cell<2u;cell++){
+        unsigned x=cell?route->next_x:sx,y=cell?route->next_y:sy;
+        if(!nav_edge(&v->map,x,y,side,&nx,&ny,&door,&open) &&
+           !nav_edge(&v->map,x,y,side+2u,&nx,&ny,&door,&open))return 1;
+    }
+    return 0;
 }
 /* If both sides of the route's next cardinal step have no real floor
  * exit, there is no alternate tile to bypass a centered acid square. A
@@ -1498,10 +1712,21 @@ static int bot_route_acid_choke(const AvpMpBotObservation *v,
     ay=(double)(int32_t)v->y/65536.0;
     bx=(double)route->next_x+0.5;
     by=(double)route->next_y+0.5;
-    if(!bot_acid_hits(v,ax,ay,bx,by))return 0;
-    /* A physically legal ZERO-contact lane must still be used, even in a
-     * single-width hallway with an off-center puddle. */
-    if(bot_best_acid_lane(v,route,&lane)==0u)return 0;
+    const int cluster=bot_cluster_near(v,ax,ay,bx,by)>1u;
+    const unsigned direct=cluster?bot_cluster_cost(v,ax,ay,bx,by,BOT_ACID_CLEARANCE):
+                                    bot_acid_hits(v,ax,ay,bx,by);
+    if(!direct)return 0;
+    /* A physically legal ZERO-contact lane must still be used. With
+     * overlapping puddles a nonzero lane can still avoid substantial
+     * additional contact. Only release the choke commitment for a clear
+     * advantage (at least a tenth tile of cumulative exposure and 25%)
+     * BEFORE entering the cluster; once wet, keep making forward progress. */
+    const unsigned better=bot_best_acid_lane(v,route,&lane);
+    if(!better)return 0;
+    if(cluster && better<direct && direct-better>=410u &&
+       (uint64_t)better*4u<=(uint64_t)direct*3u &&
+       !bot_cluster_contacts(v,ax,ay) &&
+       bot_cluster_overlaps(v,ax,ay,bx,by))return 0;
     sides[0]=(route->next_x!=sx)?1u:0u;
     sides[1]=(route->next_x!=sx)?3u:2u;
     for(unsigned i=0;i<2u;i++){
@@ -1532,9 +1757,10 @@ static int bot_route_acid_crossing(const AvpMpBotObservation *v,
     if(route->next_x!=sx && route->next_y!=sy)return 1;
     if(bot_route_acid_choke(v,route))return 1;
     best=bot_best_acid_lane(v,route,&lane);
-    current=bot_acid_hits(v,(double)(int32_t)v->x/65536.0,
-         (double)(int32_t)v->y/65536.0,
-         (double)route->next_x+0.5,(double)route->next_y+0.5);
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    const double bx=route->next_x+0.5,by=route->next_y+0.5;
+    current=bot_cluster_near(v,x,y,bx,by)>1u?
+        bot_cluster_cost(v,x,y,bx,by,BOT_ACID_CLEARANCE):bot_acid_hits(v,x,y,bx,by);
     return best>=current;
 }
 static void bot_acid_waypoint(const AvpMpBotObservation *v,
@@ -1559,10 +1785,10 @@ static void bot_acid_waypoint(const AvpMpBotObservation *v,
      * margin suggests an unreachable lateral correction. A full original
      * sidestep can jump across a very narrow remaining gap and hit the
      * adjacent wall; that used to freeze the bot for 20+ ticks. */
-    if(!bot_acid_hits_margin(v,ax,ay,
-          along_x?(double)route->next_x+0.5:ax,
-          along_x?ay:(double)route->next_y+0.5,
-          BOT_ACID_CONTACT)){
+    const double bx=along_x?route->next_x+0.5:ax,by=along_x?ay:route->next_y+0.5;
+    if(!(bot_cluster_near(v,ax,ay,bx,by)>1u?
+         bot_cluster_cost(v,ax,ay,bx,by,BOT_ACID_CONTACT):
+         bot_acid_hits_margin(v,ax,ay,bx,by,BOT_ACID_CONTACT))){
         *wx=along_x?(double)route->next_x+0.5:ax;
         *wy=along_x?ay:(double)route->next_y+0.5;
     }else if(fabs(lane-(along_x?ay:ax))>0.012){
@@ -1722,6 +1948,15 @@ static int bot_step_clear_probe(const AvpMpBotObservation *v,double dx,double dy
             unsigned exposure=bot_acid_hits(v,(double)v->x/65536.0,
                                              (double)v->y/65536.0,x,y);
             if(exposure>before)return 0;
+            /* A dry tactical move must not graze a square between the
+             * seven legacy sample points. In a cluster also reject steps
+             * that would end in more simultaneous contacts. */
+            if(bot_cluster_near(v,v->x/65536.0,v->y/65536.0,x,y)>1u){
+                const double ax=v->x/65536.0,ay=v->y/65536.0;
+                const unsigned wet=bot_cluster_contacts(v,ax,ay);
+                if(!wet && bot_cluster_cost(v,ax,ay,x,y,BOT_ACID_CONTACT))return 0;
+                if(wet && bot_cluster_contacts(v,x,y)>wet)return 0;
+            }
         }else if(m->risk && m->risk[nav_index(gx,gy)]>=2u &&
                  m->risk[nav_index(sx,sy)]<2u)return 0;
     }
@@ -2187,9 +2422,12 @@ static unsigned bot_escape_current_acid(const AvpMpBotObservation *v,
         }
         /* Prefer leaving ALL contact squares, then increasing clearance;
          * break ties toward an already-authored route. No wall noclip. */
-        score=(double)(7u-bot_acid_hits(v,bx,by,bx,by))*100.0+
-              (nearest-initial)*80.0+
-              (route_x*dx+route_y*dy)*0.1;
+        if(bot_cluster_near(v,ax,ay,bx,by)>1u){
+            score=-(double)bot_cluster_contacts(v,bx,by)*100.0-
+                  bot_cluster_cost(v,ax,ay,bx,by,BOT_ACID_CONTACT)/64.0+
+                  (nearest-initial)*80.0+(route_x*dx+route_y*dy)*0.1;
+        }else score=(double)(7u-bot_acid_hits(v,bx,by,bx,by))*100.0+
+              (nearest-initial)*80.0+(route_x*dx+route_y*dy)*0.1;
         if(score>best+1e-6){best=score;choice=actions[n];}
     }
     return choice;
@@ -2721,8 +2959,8 @@ static void bot_observe_damage(AvpMpBotState *s,const AvpMpBotObservation *v)
          * Further genuine damage refreshes this brief response. */
         const uint64_t interval=(v->max_energy>0 &&
             (int64_t)v->player_energy*100 < (int64_t)v->max_energy*40)?26u:18u;
+        if(v->tick>=s->damage_react_until)s->damage_side^=1u;
         s->damage_react_until=v->tick+interval;
-        s->damage_side^=1u;
     }
     s->last_observed_energy=v->player_energy;
     s->damage_world_level=v->observed_world_level;
@@ -2767,7 +3005,7 @@ static void bot_damage_react(const AvpMpBotState *s,
     /* If the current target is genuinely visible, preserve aim and FIRE.
      * Otherwise look around in response to being hurt; NEVER turn toward
      * a remembered/tracker-only target's hidden coordinates. */
-    if(!(v->hostile_target && v->target_visible)){
+    if(!(v->hostile_target && (v->target_visible || v->combat_committed))){
         out->actions &= ~((1u<<AVP_MP_TURN_LEFT)|(1u<<AVP_MP_TURN_RIGHT));
         out->analog_turn=0.0f;
         if(v->melee_threat && v->melee_visible){
@@ -2903,36 +3141,39 @@ int avp_mp_bot_patrol_pick(const AvpMpBotMap *map,unsigned x,unsigned y,
 int avp_mp_bot_pick_refuge(const AvpMpBotMap *map,unsigned sx,unsigned sy,
     unsigned threat_x,unsigned threat_y,unsigned *rx,unsigned *ry)
 {
-    static const int off[8][2]={{-1,0},{1,0},{0,-1},{0,1},
-                                  {-1,-1},{1,-1},{-1,1},{1,1}};
+    /* Limit 24: a two-cell diagonal or any detour costs at least 28.
+     * The only eligible routes are two cardinal steps with no penalties.
+     * Check them directly instead of invoking a general graph search. */
+    static const unsigned side_order[4]={0u,2u,1u,3u};
     const int64_t ax=(int64_t)sx-(int64_t)threat_x;
     const int64_t ay=(int64_t)sy-(int64_t)threat_y;
     const int64_t start_d=ax*ax+ay*ay;
     int64_t best=INT64_MIN;
     int found=0;
-    if(!map||!map->cells||!rx||!ry||sx>=map->width||sy>=map->height)
+    if(!nav_valid(map)||!rx||!ry||sx>=map->width||sy>=map->height)
         return 0;
-    for(unsigned radius=2u;radius<=6u;radius+=2u)
-        for(unsigned d=0;d<8u;d++){
-            int x=(int)sx+(int)radius*off[d][0];
-            int y=(int)sy+(int)radius*off[d][1];
-            AvpMpBotRoute route={0};
-            int64_t dx,dy,dist,merit;
-            if(x<0||y<0||x>=(int)map->width||y>=(int)map->height)
-                continue;
-            dx=(int64_t)x-(int64_t)threat_x;
-            dy=(int64_t)y-(int64_t)threat_y;
-            dist=dx*dx+dy*dy;
-            if(dist<=start_d+2 ||
-               !avp_mp_bot_route(map,sx,sy,(unsigned)x,(unsigned)y,&route) ||
-               !route.valid || route.cost>24u)continue;
-            /* Value separation but penalize long paths; don't try a long
-             * circuit through the enemy just to gain one extra cell. */
-            merit=dist*12-(int64_t)route.cost*5;
-            if(!found || merit>best){
-                found=1;best=merit;*rx=(unsigned)x;*ry=(unsigned)y;
+    for(unsigned d=0;d<4u;d++){
+        unsigned x=sx,y=sy,door,open;
+        int valid=1;
+        for(unsigned step=0;step<2u;step++){
+            unsigned nx,ny,id;
+            if(!nav_edge(map,x,y,side_order[d],&nx,&ny,&door,&open)||door){valid=0;break;}
+            id=nav_index(nx,ny);
+            if((map->risk && map->risk[id]) || (map->prop_risk && map->prop_risk[id])){
+                valid=0;break;
+            }
+            x=nx;y=ny;
+        }
+        if(valid){
+            const int64_t dx=(int64_t)x-(int64_t)threat_x;
+            const int64_t dy=(int64_t)y-(int64_t)threat_y;
+            const int64_t dist=dx*dx+dy*dy;
+            const int64_t merit=dist*12-20*5;
+            if(dist>start_d+2 && (!found || merit>best)){
+                found=1;best=merit;*rx=x;*ry=y;
             }
         }
+    }
     return found;
 }
 /* Select translation in world space, independently of the desired facing.
@@ -3150,12 +3391,12 @@ void avp_mp_bot_egg_watch(AvpMpBotState *s,const AvpMpBotObservation *v,
 }
 /* Stationary eggs do not need duelling/orbit tactics. Choose a legal
  * striking pose and hold it while the original weapon attacks. */
-/* Allow the real weapon interpreter to act if the original fade state
- * fails to clear. Keep the normal aim/range/splash gates intact. */
+/* Allow the real weapon interpreter to act if residual fade flags fail
+ * to clear, but never give up decloaking while OPTION is still active. */
 static int bot_predator_fire_ready(const AvpMpBotState *s,const AvpMpBotObservation *v)
 {
     return (!v->invis_act && !v->invis_stat && !v->invisflag) ||
-           s->predator_decloak_wait>=8u;
+           (!v->invis_act && s->predator_decloak_wait>=8u);
 }
 static int bot_predator_egg_position(AvpMpBotState *s,
     const AvpMpBotObservation *v,AvpMpPlayerCommand *out,int precise)
@@ -3278,9 +3519,10 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
     unsigned shotgun_egg_policy=0u;
     AvpMpBotRoute route={0};
     unsigned start_x,start_y,goal_x,goal_y;
-    int map_route=0;
+    int map_route=0, remembered_melee_route=0;
     if(!state||!v||!out)return;
     memset(out,0,sizeof(*out));
+    state->combat_door_progress=0u;
     if(!state->initialized){
         state->previous_x=v->x;state->previous_y=v->y;
         state->initialized=1;
@@ -3318,7 +3560,9 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
         return;
     }
     state->facehug_phase=0u;
-    if(v->player_species!=AVP_MP_PREDATOR)state->predator_decloak_wait=0u;
+    if(v->player_species!=AVP_MP_PREDATOR){
+        state->predator_decloak_wait=0u;state->predator_cloak_pressed=0u;
+    }
     shotgun_egg_policy=avp_mp_bot_shotgun_egg_policy(v);
     if(bot_recover_outside(state,v,out))return;
     /* An empty Marine cannot engage even if a late host objective or a
@@ -3353,9 +3597,8 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
         state->evade_ticks=0u;
         return;
     }
-    /* Request an OPTION edge before attacking any observed hostile, not
-     * just a six-tile contact. If the native fade is stuck, cease waiting
-     * after eight observed ticks; the native weapon interpreter owns FIRE. */
+    /* Request fresh OPTION edges before attacking any observed hostile.
+     * Only inactive residual fade flags qualify for the eight-tick fallback. */
     if(v->player_species==2u){
         const int visible=v->has_target && v->hostile_target && v->target_visible;
         const int near_fight=v->combat_enemies_nearby!=0u || visible;
@@ -3376,11 +3619,15 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
         want_cloak=(v->marines_on_level>0u ||
                     (v->deathmatch && v->dm_opponents_on_level>0u)) &&
                    !near_fight && v->tick>=state->combat_hold_until;
-        if(want_cloak && !cloaked)out->actions|=1u<<AVP_MP_PRED_CLOAK;
-        if(!want_cloak && v->invis_act &&
-           (!visible || (state->predator_decloak_wait<8u &&
-                        (state->predator_decloak_wait&1u))))
-            out->actions|=1u<<AVP_MP_PRED_CLOAK;
+        /* OPTION is edge-triggered. Release between requests, even for
+         * unseen contacts and active cloak beyond the fade timeout. */
+        const int request=(want_cloak && !cloaked) || (!want_cloak && v->invis_act);
+        const int held=state->predator_cloak_pressed &&
+            v->tick>state->predator_cloak_tick &&
+            v->tick-state->predator_cloak_tick==1u;
+        state->predator_cloak_pressed=(unsigned)(request && !held);
+        state->predator_cloak_tick=v->tick;
+        if(state->predator_cloak_pressed)out->actions|=1u<<AVP_MP_PRED_CLOAK;
     }
     if(bot_predator_egg_position(state,v,out,precise))return;
     if(v->player_species!=1u || v->goal!=AVP_MP_BOT_COCOON ||
@@ -3471,12 +3718,13 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
         species_map.avoid_cell_plus_one=state->nav_bad_next_plus_one;
     }else species_map.avoid_cell_plus_one=0u;
     if(v->has_target && nav_valid(&species_map)){
-        map_route=avp_mp_bot_route(&species_map,start_x,start_y,
-                                  goal_x,goal_y,&route);
+        const unsigned acid_weight=bot_objective_acid_weight(v);
+        map_route=bot_route_weighted(&species_map,start_x,start_y,
+                                  goal_x,goal_y,&route,acid_weight);
         if(!map_route && species_map.avoid_cell_plus_one){
             species_map.avoid_cell_plus_one=0u;
-            map_route=avp_mp_bot_route(&species_map,start_x,start_y,
-                                       goal_x,goal_y,&route);
+            map_route=bot_route_weighted(&species_map,start_x,start_y,
+                                       goal_x,goal_y,&route,acid_weight);
         }
     }
     state->objective_route=map_route?1u:2u;
@@ -3706,6 +3954,23 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
         if(v->goal==AVP_MP_BOT_PATROL)
             need_forward=fabs(tx)>0.50 || fabs(ty)>0.50;
         else need_forward=tx*tx+ty*ty>1.8*1.8;
+    }
+    /* R683: a committed melee fighter must continue along the authored
+     * route to the remembered contact, not inherit the ranged Guerilla
+     * stopping radius or reset into defensive strafing on every hit.
+     * Never use hidden live coordinates or override survival/interactions. */
+    remembered_melee_route=map_route && v->has_target && v->hostile_target &&
+        v->combat_committed && !v->target_visible && !v->tracker_only_target &&
+        v->goal==AVP_MP_BOT_HOSTILE && bot_melee_weapon(v) &&
+        !v->retreat_to_teammate && !v->retreat_to_refuge && !v->cover_flank_valid &&
+        !v->other_player_alien_trapped && !v->other_player_swarmed &&
+        !v->melee_threat && !v->melee_visible && !v->evacuation_active &&
+        !v->lift_wait && !v->airlock_pressure && !state->acid_commit_ticks &&
+        !bot_hazards_close(v);
+    if(remembered_melee_route){
+        const double tx=((int64_t)v->target_x-v->x)/65536.0;
+        const double ty=((int64_t)v->target_y-v->y)/65536.0;
+        need_forward=tx*tx+ty*ty>0.25;
     }
     /* Head-on player contention outranks routine follow/supply navigation
      * but never an actively visible hostile. Both bots continue to obey
@@ -4060,6 +4325,15 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
         uint16_t cell=(uint16_t)nav_index(start_x,start_y),
                  next=(uint16_t)nav_index(route.next_x,route.next_y);
         emit_turn(turn,out);
+        /* R686: turn promptly toward a closed door on a committed melee
+         * pursuit. This is a planner hint for the precise input path only;
+         * opening, safety, and target-memory rules are unchanged. */
+        if(precise && remembered_melee_route && v->player_species==AVP_MP_PREDATOR &&
+           !v->fast_movement && !state->evade_ticks && !state->peer_pass_valid &&
+           v->tick>=state->peer_yield_until && !v->acid_count &&
+           !state->acid_contact_count && route.door_value==0u &&
+           !bot_door_animating(v,route.door_offset) && fabs(turn)>=BOT_PI/9.0)
+            out->analog_turn_speed=1.5f;
         if(!state->door_wait_valid || state->door_wait_level!=v->observed_world_level ||
            state->door_cell!=cell || state->door_next!=next || v->tick<state->door_wait_tick){
             if(state->door_wait_level!=v->observed_world_level ||
@@ -4077,6 +4351,10 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
              * animation flags and reopening to the same byte do not. */
             state->door_wait_best=route.door_value;
             state->door_wait_tick=v->tick;
+            if(remembered_melee_route && bot_door_animating(v,route.door_offset)){
+                state->combat_door_progress=1u;
+                state->combat_door_slot=v->target_slot;
+            }
         }else if(v->tick-state->door_wait_tick>=60u &&
                  v->goal!=AVP_MP_BOT_AIRLOCK_SEAT && v->goal!=AVP_MP_BOT_AIRLOCK_CLOSE &&
                  v->goal!=AVP_MP_BOT_ESCAPE_SEAT && v->goal!=AVP_MP_BOT_ESCAPE_LAUNCH){
@@ -4324,6 +4602,7 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
      * them behind the leading bot; no fictional sideways escape exists. */
     if(!v->player_collision_disabled && !state->acid_commit_ticks &&
        !bot_route_acid_choke(v,map_route?&route:NULL) &&
+       !bot_dry_corridor_queue(v,map_route?&route:NULL) &&
        v->nearby_peer_valid && v->nearby_peer_index<v->player_index &&
        !v->hostile_target &&
        (v->goal==AVP_MP_BOT_PATROL || v->goal==AVP_MP_BOT_SUPPLY ||
@@ -4498,7 +4777,7 @@ static void bot_step_plan(AvpMpBotState *state,const AvpMpBotObservation *v,
      * evasions outrank this response; acid escape outranks it below. */
     if(!splash_retreat_motion && !threat_movement &&
        teammate_retreat_motion==AVP_MP_INPUT_ACTIONS &&
-       !acid_route_steady)
+       !acid_route_steady && !(remembered_melee_route && need_forward))
         bot_damage_react(state,v,out);
     /* A real-source no-progress observation overrules optional sidestep,
      * peer-yield and recovery motion during a bounded corridor crossing.
@@ -4762,6 +5041,34 @@ void avp_mp_bot_step(AvpMpBotState *state,const AvpMpBotObservation *v,
     out->analog_turn=out->analog_forward=out->analog_strafe=0.0f;
 }
 
+/* R697: only a previously seen, still committed hostile can trigger the
+ * brief faster turn. No aim information is consumed while sight is lost. */
+static int bot_reacquire_turn(AvpMpBotState *s,const AvpMpBotObservation *v)
+{
+    if(!v->has_target || !v->hostile_target || !v->combat_committed ||
+       v->goal!=AVP_MP_BOT_HOSTILE || v->facehugged || v->player_energy<=0){
+        s->reacquire_valid=s->reacquire_hidden=0u;s->reacquire_until=0u;
+        return 0;
+    }
+    if(!s->reacquire_valid || s->reacquire_slot!=v->target_slot ||
+       s->reacquire_level!=v->observed_world_level || !s->physical_valid ||
+       v->tick<=s->reacquire_tick || v->tick-s->reacquire_tick!=1u){
+        s->reacquire_valid=v->target_visible!=0u;
+        s->reacquire_hidden=0u;s->reacquire_until=0u;
+        s->reacquire_slot=v->target_slot;s->reacquire_level=v->observed_world_level;
+    }else if(!v->target_visible){
+        s->reacquire_hidden=1u;s->reacquire_until=0u;
+    }else if(s->reacquire_hidden){
+        s->reacquire_hidden=0u;s->reacquire_until=v->tick+18u;
+    }
+    s->reacquire_tick=v->tick;
+    if(v->target_visible && fabs(angle_diff(v->heading,
+       (double)((int64_t)v->target_x-v->x),
+       (double)((int64_t)v->target_y-v->y)))<BOT_PI/60.0)
+        s->reacquire_until=0u;
+    return v->target_visible && v->tick<s->reacquire_until;
+}
+
 /* Actual host: reuse native proportional input, with no physical deadzone.
  * Preserve tactical decisions, collision, weapons and authored door chords. */
 static void bot_step_precise_impl(AvpMpBotState *state,const AvpMpBotObservation *v,
@@ -4773,6 +5080,7 @@ static void bot_step_precise_impl(AvpMpBotState *state,const AvpMpBotObservation
     double error,limit,forward,strafe,scale=1.0,route_f,route_s;
     unsigned a,local_egg;
     if(!state||!v||!out)return;
+    const int reacquired=bot_reacquire_turn(state,v);
     bot_remember_travel(state,v);
     state->objective_route=state->objective_wait=0u;
     bot_step_plan(state,v,out,1);
@@ -4781,8 +5089,16 @@ static void bot_step_precise_impl(AvpMpBotState *state,const AvpMpBotObservation
     out->analog_turn=out->analog_forward=out->analog_strafe=0.0f;
     if(v->facehugged)return;
     if(maximum_turn<=0)maximum_turn=v->player_species==1u?0x900:0x600;
-    limit=(double)maximum_turn*(2.0*BOT_PI/65536.0);
     a=out->actions;
+    /* Faster bot-only reaction through enhanced analog input, without overshoot. */
+    const float reaction_speed=((reacquired || v->tick<state->damage_react_until) &&
+        !v->facehugged && !(a&(1u<<AVP_MP_USE)) &&
+        !state->acid_contact_count && !state->acid_commit_ticks &&
+        (v->goal==AVP_MP_BOT_HOSTILE || v->goal==AVP_MP_BOT_PATROL ||
+         v->goal==AVP_MP_BOT_INVESTIGATE || v->goal==AVP_MP_BOT_FOLLOW ||
+         v->goal==AVP_MP_BOT_SUPPLY || v->goal==AVP_MP_BOT_HEALTH))?2.0f:
+        (out->analog_turn_speed==1.5f && !(a&(1u<<AVP_MP_USE)))?1.5f:1.0f;
+    limit=(double)maximum_turn*reaction_speed*(2.0*BOT_PI/65536.0);
     /* Recovery scans request a direction without a target. */
     if(error==0.0 && (a&turns))
         error=((a&(1u<<AVP_MP_TURN_LEFT))?limit:0.0)-
@@ -4790,7 +5106,8 @@ static void bot_step_precise_impl(AvpMpBotState *state,const AvpMpBotObservation
     out->analog_enabled=out->enhanced_analog_enabled=1;
     out->analog_axis_mask=4u;
     out->analog_turn=(float)-fmax(-1.0,fmin(1.0,error/limit));
-    out->analog_turn_sensitivity=out->analog_turn_speed=1.0f;
+    out->analog_turn_sensitivity=1.0f;
+    out->analog_turn_speed=reaction_speed;
     out->digital_actions=a&~turns;
     if(local_egg){
         out->analog_axis_mask|=3u;
@@ -5178,6 +5495,9 @@ static void bot_acid_observe_exits(AvpMpBotState *s,const AvpMpBotObservation *v
                 for(unsigned k=1;k<s->acid_exit_count;k++)
                     if(bot_acid_distance(x,y,s->acid_exits[k].x,s->acid_exits[k].y)>
                        bot_acid_distance(x,y,s->acid_exits[i].x,s->acid_exits[i].y))i=k;
+                /* R640: a farther exit must not evict a closer one. */
+                if(bot_acid_distance(x,y,px,py)>=
+                   bot_acid_distance(x,y,s->acid_exits[i].x,s->acid_exits[i].y))continue;
             }
         }
         s->acid_exits[i].x=px;s->acid_exits[i].y=py;s->acid_exits[i].tick=v->tick;
@@ -5262,6 +5582,110 @@ static int bot_acid_return_risk(const AvpMpBotState *s,double x,double y,double 
     }
     return 0;
 }
+/* R639: the ordinary peer precision guard deliberately rejects all motion
+ * near another player. That is unsuitable for a wet emergency: even a
+ * retreat away from a peer becomes impossible. Use a bounded swept-square
+ * check instead, only in the emergency escape search. All observed solids
+ * remain obstacles; incomplete observations still fail closed. */
+static int bot_cluster_peer_clear(const AvpMpBotObservation *v,
+                                  double dx,double dy,double distance)
+{
+    /* R641: world props remain solid even without a nearby peer (or
+     * with player collision disabled). The host omits disabled peers. */
+    const int require_peer=v->nearby_peer_valid && !v->player_collision_disabled;
+    if(v->prop_saturated || v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS)return 0;
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    unsigned registered=0;
+    for(unsigned i=0;i<v->prop_count;i++){
+        const AvpMpBotProp *p=&v->props[i];
+        const double cx=p->x/65536.0,cy=p->y/65536.0;
+        double r=p->halfwidth/65536.0;
+        if(require_peer && p->x==v->nearby_peer_x && p->y==v->nearby_peer_y){
+            registered=1;r=fmax(r,AVP_MP_PEER_CLEARANCE/65536.0);
+        }
+        const double ax=x-cx,ay=y-cy;
+        /* R640: the safety padding is not the native collision square.
+         * If already inside padding but outside the true square, permit
+         * motion strictly outward on an axis that already separates us.
+         * This cannot enter the actual square at any point on the ray. */
+        if(fabs(ax)<=r+0.016 && fabs(ay)<=r+0.016 &&
+           ((fabs(ax)>=r && ax*dx>1e-9) || (fabs(ay)>=r && ay*dy>1e-9)))continue;
+        r+=0.016;
+        double lo=0.0,hi=distance;
+        const double a[2]={ax,ay},d[2]={dx,dy};
+        for(unsigned j=0;j<2;j++){
+            if(fabs(d[j])<1e-9){if(fabs(a[j])>r){lo=1.0;hi=0.0;break;}}
+            else{
+                const double u=(-r-a[j])/d[j],w=(r-a[j])/d[j];
+                lo=fmax(lo,fmin(u,w));hi=fmin(hi,fmax(u,w));
+                if(lo>hi)break;
+            }
+        }
+        if(lo<=hi)return 0;
+    }
+    return !require_peer || registered!=0;
+}
+/* When remembered exits disagree inside a live cluster, never let the
+ * return guard turn a damaged player into a stationary target. Search legal
+ * local escape headings, prioritizing fewer simultaneous endpoint contacts
+ * and then total traversed exposure. Existing door, wall, prop and peer
+ * checks still apply. Only invoked after the ordinary strict guard fails. */
+static int bot_cluster_guard_escape(const AvpMpBotObservation *v,
+                                    double dx,double dy,double *ux,double *uy)
+{
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    const unsigned before=bot_cluster_contacts(v,x,y);
+    if(v->player_species==AVP_MP_ALIEN || !before ||
+       (bot_cluster_near(v,x,y,x,y)<2u &&
+        !v->nearby_peer_valid && !v->prop_count))return 0;
+    AvpMpBotObservation geometry=*v;
+    geometry.acid_count=0u;geometry.map.risk=NULL;
+    double best=-1e30;
+    for(unsigned n=0;n<16u;n++){
+        const double a=n*(2.0*BOT_PI/16.0),cx=cos(a),cy=sin(a);
+        if(!bot_step_clear_probe(&geometry,cx,cy,NULL,0.12) ||
+           !bot_short_lane_clear(&v->map,x,y,x+cx*0.12,y+cy*0.12) ||
+           !bot_cluster_peer_clear(v,cx,cy,0.12))continue;
+        /* Evaluate only a reachable horizon, not a point behind a wall. */
+        double len=0.45;
+        while(len>0.12 && (!bot_lane_segment_clear(v,x,y,x+cx*len,y+cy*len) ||
+                           !bot_cluster_peer_clear(v,cx,cy,len)))len-=0.055;
+        if(len<0.12)len=0.12;
+        const double bx=x+cx*len,by=y+cy*len;
+        unsigned end=bot_cluster_contacts(v,bx,by);
+        unsigned cost=bot_cluster_cost(v,x,y,bx,by,BOT_ACID_CONTACT);
+        double score=-(double)end*1000.0-(double)cost/(len*64.0)+
+                      len*4.0+0.5*(cx*dx+cy*dy);
+        if(score>best+1e-9){best=score;*ux=cx;*uy=cy;}
+    }
+    return best>-1e29;
+}
+/* R640: after exiting a cluster the ordinary peer guard may still veto
+ * every dry direction. Only relax that peer policy if the strict return
+ * guard found no solution. Require a fully dry swept segment, registered
+ * peer geometry, wall clearance and an actual overlapping acid cluster.
+ * Prefer a direction that advances the requested route over backtracking. */
+static int bot_cluster_dry_escape(const AvpMpBotObservation *v,
+                                  double dx,double dy,double *ux,double *uy)
+{
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    if(v->player_species==AVP_MP_ALIEN || v->player_energy<=0 ||
+       !v->nearby_peer_valid || v->player_collision_disabled ||
+       bot_cluster_contacts(v,x,y) || !bot_cluster_overlaps(v,x,y,x,y))return 0;
+    double best=-1e30;
+    for(unsigned n=0;n<16u;n++){
+        const double a=n*(2.0*BOT_PI/16.0),cx=cos(a),cy=sin(a);
+        const double bx=x+0.45*cx,by=y+0.45*cy;
+        if(bot_cluster_cost(v,x,y,bx,by,BOT_ACID_CONTACT) ||
+           !bot_step_clear_probe(v,cx,cy,NULL,0.12) ||
+           !bot_short_lane_clear(&v->map,x,y,bx,by) ||
+           !bot_lane_segment_clear(v,x,y,bx,by) ||
+           !bot_cluster_peer_clear(v,cx,cy,0.45))continue;
+        const double score=cx*dx+cy*dy;
+        if(score>best+1e-9){best=score;*ux=cx;*uy=cy;}
+    }
+    return best>-1e29;
+}
 static void bot_acid_guard_command(AvpMpBotState *s,const AvpMpBotObservation *v,
                                   AvpMpPlayerCommand *out)
 {
@@ -5301,6 +5725,8 @@ static void bot_acid_guard_command(AvpMpBotState *s,const AvpMpBotObservation *v
         score+=0.05*(cx*dx+cy*dy)/len;
         if(score>best){best=score;ux=cx;uy=cy;}
     }
+    if(best<=-1e29 && bot_cluster_guard_escape(v,dx/len,dy/len,&ux,&uy))best=0.0;
+    if(best<=-1e29 && bot_cluster_dry_escape(v,dx/len,dy/len,&ux,&uy))best=0.0;
     out->actions&=~moves;out->digital_actions&=~moves;
     out->analog_forward=out->analog_strafe=0.0f;
     out->analog_axis_mask|=3u;
@@ -5313,6 +5739,159 @@ static void bot_acid_guard_command(AvpMpBotState *s,const AvpMpBotObservation *v
     /* Drop stale navigation commitments; the host may choose a different
      * reachable objective. Combat and native interaction bits survive. */
     s->acid_lane_motion=0u;s->acid_commit_ticks=0u;
+    s->last_motion=out->actions&moves;
+}
+
+/* Last-resort motion only while actually taking damage. A tactical hold
+ * or blocked escape command must not idle in a live hazard. Do not
+ * interrupt native interaction, Facehugger, airlock or lift handling. */
+static void bot_cluster_idle_escape(AvpMpBotState *s,const AvpMpBotObservation *v,
+                                    AvpMpPlayerCommand *out)
+{
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+                         (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    if(!v->acid_count || v->player_species==AVP_MP_ALIEN || v->player_energy<=0 ||
+       v->facehugged || v->evacuation_active || v->airlock_pressure || v->lift_wait ||
+       s->objective_wait || !nav_valid(&v->map) || (out->actions&(1u<<AVP_MP_USE)))return;
+    /* R642: a digital reversal can keep a wet bot oscillating between
+     * nearby solids. Replace a moving command only if its projected
+     * escape ray intersects observed solid geometry. Restrict this new
+     * moving-command override to small groups unless consecutive native
+     * observations establish a physical stall. Dense crowds otherwise
+     * keep their existing route policy. */
+    if((out->actions&moves) || fabs(out->analog_forward)>1e-5 ||
+       fabs(out->analog_strafe)>1e-5){
+        if((!v->nearby_peer_valid && !v->prop_count) ||
+           (v->prop_count>3u && s->physical_stall<3u) ||
+           !bot_cluster_contacts(v,v->x/65536.0,v->y/65536.0))return;
+        const double h=v->heading*(2.0*BOT_PI/4294967296.0),fx=cos(h),fy=-sin(h);
+        const double f=(out->analog_axis_mask&1u)?out->analog_forward:
+            (double)!!(out->digital_actions&(1u<<AVP_MP_FORWARD))-
+            (double)!!(out->digital_actions&(1u<<AVP_MP_BACKWARD));
+        const double r=(out->analog_axis_mask&2u)?out->analog_strafe:
+            (double)!!(out->digital_actions&(1u<<AVP_MP_STRAFE_RIGHT))-
+            (double)!!(out->digital_actions&(1u<<AVP_MP_STRAFE_LEFT));
+        const double len=hypot(f,r);
+        if(len>1e-6 && bot_cluster_peer_clear(v,(f*fx-r*fy)/len,(f*fy+r*fx)/len,0.45))return;
+    }
+    double ux,uy,dx=0.0,dy=0.0;
+    if(v->has_target){
+        dx=v->target_x/65536.0-v->x/65536.0;dy=v->target_y/65536.0-v->y/65536.0;
+        const double len=hypot(dx,dy);if(len>1e-6){dx/=len;dy/=len;}
+    }
+    if(!bot_cluster_guard_escape(v,dx,dy,&ux,&uy))return;
+    const double angle=v->heading*(2.0*BOT_PI/4294967296.0),fx=cos(angle),fy=-sin(angle);
+    out->analog_axis_mask|=3u;
+    out->digital_actions&=~moves;out->actions&=~moves;
+    out->analog_forward=(float)(0.65*(ux*fx+uy*fy));
+    out->analog_strafe=(float)(0.65*(-ux*fy+uy*fx));
+    if(fabs(out->analog_forward)>1e-5)out->actions|=1u<<(out->analog_forward>0?AVP_MP_FORWARD:AVP_MP_BACKWARD);
+    if(fabs(out->analog_strafe)>1e-5)out->actions|=1u<<(out->analog_strafe>0?AVP_MP_STRAFE_RIGHT:AVP_MP_STRAFE_LEFT);
+    s->last_motion=out->actions&moves;
+}
+
+/* R645: prolonged contact can oscillate without ever triggering the
+ * stationary counter. Seek a reachable dry point, then keep that point
+ * until dry or blocked instead of switching between local minima. */
+static void bot_cluster_prolonged_escape(AvpMpBotState *s,const AvpMpBotObservation *v,
+                                        AvpMpPlayerCommand *out)
+{
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+                         (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    /* R670: 8-tick critical threshold selected by the damage fixture;
+     * keep R647's measured healthy-crowd threshold, but shorten
+     * the wait for injured actors. Use observed native energy rather than
+     * the co-op-only healing flags, so deathmatch bots also avoid acid.
+     * An accepted escape remains committed even if health is restored. */
+    const unsigned rescue_after=avp_mp_bot_health_critical(v->player_energy,v->max_energy)?8u:
+        avp_mp_bot_health_low(v->player_energy,v->max_energy)?32u:48u;
+    if(!s->acid_contact_count || v->player_species==AVP_MP_ALIEN || v->player_energy<=0 ||
+       (!s->acid_rescue_valid && s->acid_wet_ticks<rescue_after) || v->prop_count<=3u || v->facehugged ||
+       v->evacuation_active || v->airlock_pressure || v->lift_wait || s->objective_wait ||
+       !nav_valid(&v->map) || (out->actions&(1u<<AVP_MP_USE))){s->acid_rescue_valid=0u;return;}
+    double ux=0.0,uy=0.0;
+    if(s->acid_rescue_valid){
+        const double dx=s->acid_rescue_x-x,dy=s->acid_rescue_y-y,len=hypot(dx,dy);
+        if(len>0.02 && bot_cluster_peer_clear(v,dx/len,dy/len,fmin(len,0.20)) &&
+           bot_short_lane_clear(&v->map,x,y,x+dx/len*fmin(len,0.20),y+dy/len*fmin(len,0.20))){ux=dx/len;uy=dy/len;}
+        else s->acid_rescue_valid=0u;
+    }
+    if(!s->acid_rescue_valid){
+        double best=1e30;
+        for(unsigned i=0;i<64u;i++){
+            const double a=i*(2.0*BOT_PI/64.0),dx=cos(a),dy=sin(a);
+            for(unsigned j=2;j<=24u;j++){
+                const double len=j*0.05,bx=x+dx*len,by=y+dy*len;
+                if(!bot_cluster_peer_clear(v,dx,dy,len) ||
+                   !bot_short_lane_clear(&v->map,x,y,bx,by) ||
+                   !bot_lane_segment_clear(v,x,y,bx,by))break;
+                /* Require clearance beyond the exact damage boundary. */
+                int dry=1;
+                for(unsigned k=0;k<v->acid_count;k++)if(bot_acid_distance(bx,by,v->acid[k].x,v->acid[k].y)<=BOT_ACID_CLEARANCE){dry=0;break;}
+                if(!dry)continue;
+                const double score=len+0.002*bot_cluster_cost(v,x,y,bx,by,BOT_ACID_CONTACT);
+                if(score<best){best=score;ux=dx;uy=dy;s->acid_rescue_x=bx;s->acid_rescue_y=by;s->acid_rescue_valid=1u;}
+                break;
+            }
+        }
+    }
+    if(!s->acid_rescue_valid)return;
+    const double h=v->heading*(2.0*BOT_PI/4294967296.0),fx=cos(h),fy=-sin(h);
+    out->analog_axis_mask|=3u;out->digital_actions&=~moves;out->actions&=~moves;
+    out->analog_forward=(float)(0.65*(ux*fx+uy*fy));
+    out->analog_strafe=(float)(0.65*(-ux*fy+uy*fx));
+    if(fabs(out->analog_forward)>1e-5)out->actions|=1u<<(out->analog_forward>0?AVP_MP_FORWARD:AVP_MP_BACKWARD);
+    if(fabs(out->analog_strafe)>1e-5)out->actions|=1u<<(out->analog_strafe>0?AVP_MP_STRAFE_RIGHT:AVP_MP_STRAFE_LEFT);
+    s->last_motion=out->actions&moves;
+}
+
+/* R646: a bot can finish an acid escape, then idle beside a peer on
+ * a dry supply approach. Only recover a silent translation command on
+ * the final approach. Do not relax door, wall, acid or solid geometry. */
+static void bot_dry_supply_approach(AvpMpBotState *s,const AvpMpBotObservation *v,
+                                   AvpMpPlayerCommand *out)
+{
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+        (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    const double gx=v->target_x/65536.0,gy=v->target_y/65536.0;
+    const double remaining=hypot(gx-x,gy-y);
+    if(v->goal!=AVP_MP_BOT_SUPPLY || !v->has_target || !v->acid_count ||
+       !s->acid_exit_count || s->acid_contact_count || v->player_energy<=0 ||
+       v->player_species==AVP_MP_ALIEN || v->facehugged || v->hostile_target ||
+       v->melee_threat || v->melee_visible || v->evacuation_active ||
+       v->airlock_pressure || v->lift_wait || s->objective_wait ||
+       !v->nearby_peer_valid || v->player_collision_disabled ||
+       !nav_valid(&v->map) || (out->actions & ~( (1u<<AVP_MP_TURN_LEFT)|(1u<<AVP_MP_TURN_RIGHT))) ||
+       remaining>2.5 || remaining<0.02 ||
+       ((v->x>>16)==(v->target_x>>16) && (v->y>>16)==(v->target_y>>16)))return;
+    for(unsigned i=0;i<v->acid_count;i++)
+        if(bot_acid_distance(x,y,v->acid[i].x,v->acid[i].y)<2.0)return;
+    AvpMpBotRoute route={0};
+    if(!avp_mp_bot_route(&v->map,v->x>>16,v->y>>16,v->target_x>>16,v->target_y>>16,&route) ||
+       !route.valid || route.requires_door_use)return;
+    double best=0.0,ux=0.0,uy=0.0;
+    const double probe=fmin(0.45,remaining);
+    for(unsigned i=0;i<32u;i++){
+        const double a=i*(2.0*BOT_PI/32.0),dx=cos(a),dy=sin(a);
+        const double bx=x+dx*probe,by=y+dy*probe;
+        const double progress=remaining-hypot(gx-bx,gy-by);
+        if(progress<=best+1e-9 || !bot_cluster_peer_clear(v,dx,dy,probe) ||
+           !bot_short_lane_clear(&v->map,x,y,bx,by) ||
+           !bot_lane_segment_clear(v,x,y,bx,by) ||
+           !bot_step_clear_probe(v,dx,dy,NULL,0.12) ||
+           bot_acid_return_risk(s,x,y,bx,by) ||
+           bot_cluster_cost(v,x,y,bx,by,BOT_ACID_CLEARANCE))continue;
+        best=progress;ux=dx;uy=dy;
+    }
+    if(best<0.015)return;
+    const double h=v->heading*(2.0*BOT_PI/4294967296.0),fx=cos(h),fy=-sin(h);
+    out->analog_axis_mask|=3u;out->digital_actions&=~moves;out->actions&=~moves;
+    out->analog_forward=(float)(0.45*(ux*fx+uy*fy));
+    out->analog_strafe=(float)(0.45*(-ux*fy+uy*fx));
+    if(fabs(out->analog_forward)>1e-5)out->actions|=1u<<(out->analog_forward>0?AVP_MP_FORWARD:AVP_MP_BACKWARD);
+    if(fabs(out->analog_strafe)>1e-5)out->actions|=1u<<(out->analog_strafe>0?AVP_MP_STRAFE_RIGHT:AVP_MP_STRAFE_LEFT);
     s->last_motion=out->actions&moves;
 }
 
@@ -5451,7 +6030,7 @@ static int bot_vent_acid_cross(AvpMpBotState *s,const AvpMpBotObservation *v,
  * than a diagonal melee ray. A pair can face each other indefinitely with
  * no valid long forward probe and no valid strike. Search short lateral
  * approaches that improve the actual shot-box margin, NOT just distance.
- * This is a command-only fallback for stalled or regressive Alien versus visible player.
+ * This is a command-only fallback for stalled or regressive melee fighter versus visible player.
  * Preserve the generic conservative peer guard for every other planner. */
 static double bot_peer_melee_deficit(double tx,double ty)
 {
@@ -5467,7 +6046,8 @@ static unsigned bot_peer_melee_align(const AvpMpBotState *s,
         (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
     const unsigned attacks=(1u<<AVP_MP_FIRE)|(1u<<AVP_MP_ALIEN_CLAW)|
         (1u<<AVP_MP_ALIEN_TAIL)|(1u<<AVP_MP_ALIEN_BITE);
-    if(!v->deathmatch || v->player_species!=AVP_MP_ALIEN ||
+    if(!v->deathmatch || !bot_melee_weapon(v) ||
+       (v->player_species==AVP_MP_PREDATOR && (v->acid_count || s->acid_commit_ticks || s->acid_contact_count)) ||
        !v->has_target || !v->hostile_target || !v->target_visible ||
        v->goal!=AVP_MP_BOT_HOSTILE || v->target_slot<AVP_NUM_AMPS ||
        v->target_slot>=AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS ||
@@ -5475,7 +6055,7 @@ static unsigned bot_peer_melee_align(const AvpMpBotState *s,
        v->evacuation_active || v->airlock_pressure || v->lift_wait ||
        s->objective_wait || v->player_collision_disabled ||
        !v->nearby_peer_valid || !nav_valid(&v->map) ||
-       v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS ||
+       v->prop_saturated || v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS ||
        (out->actions&(attacks|(1u<<AVP_MP_USE))))return 0;
     const double x=v->x/65536.0,y=v->y/65536.0;
     const double tx=v->target_x/65536.0-x,ty=v->target_y/65536.0-y;
@@ -5568,7 +6148,7 @@ static unsigned bot_peer_unblock(AvpMpBotState *s,
        v->melee_threat || v->player_energy<=0 || v->lift_wait ||
        s->objective_wait || s->acid_commit_ticks || s->evade_ticks ||
        !v->nearby_peer_valid || v->player_collision_disabled ||
-       !nav_valid(&v->map) || v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS ||
+       !nav_valid(&v->map) || v->prop_saturated || v->prop_count>=AVP_MP_BOT_MAX_NEAR_PROPS ||
        (out->actions&(attacks|(1u<<AVP_MP_USE))))goto stop;
     if(!active && (s->objective_stall<6u || (out->actions&moves) || before>=1.30 || before<1e-6))return 0;
     if(active && s->physical_stall>=5u)goto stop;
@@ -5640,6 +6220,556 @@ stop:
     s->peer_unblock_until=0u;return 0;
 }
 
+/* Smooth only an already-selected, dry, unobstructed FOLLOW approach.
+ * Retain the existing stop distance, tactical and interaction decisions. */
+static void bot_follow_cruise(const AvpMpBotState *s,const AvpMpBotObservation *v,
+                              AvpMpPlayerCommand *out)
+{
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+        (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    if(v->goal!=AVP_MP_BOT_FOLLOW || !v->has_target || v->hostile_target ||
+       v->deathmatch || v->player_energy<=0 || v->facehugged || v->acid_count ||
+       v->melee_threat || v->melee_visible || v->other_player_alien_trapped ||
+       v->other_player_swarmed || v->retreat_to_refuge || v->retreat_to_teammate ||
+       v->evacuation_active || v->airlock_pressure || v->lift_wait ||
+       v->prop_saturated || s->follow_backoff_active || s->evade_ticks ||
+       s->acid_commit_ticks || s->peer_pass_valid || s->peer_unblock ||
+       v->tick<s->peer_yield_until || v->tick<s->damage_react_until ||
+       s->objective_wait || !(out->actions&moves) ||
+       (out->actions&((1u<<AVP_MP_USE)|(1u<<AVP_MP_FIRE))) ||
+       !nav_valid(&v->map))return;
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    const double dx=v->target_x/65536.0-x,dy=v->target_y/65536.0-y;
+    const double d=hypot(dx,dy);
+    if(d<=1.8 || d>=3.0)return;
+    const double a=v->heading*(2.0*BOT_PI/4294967296.0),fx=cos(a),fy=-sin(a);
+    const double f=(out->analog_axis_mask&1u)?out->analog_forward:
+        (double)!!(out->digital_actions&(1u<<AVP_MP_FORWARD))-
+        (double)!!(out->digital_actions&(1u<<AVP_MP_BACKWARD));
+    const double r=(out->analog_axis_mask&2u)?out->analog_strafe:
+        (double)!!(out->digital_actions&(1u<<AVP_MP_STRAFE_RIGHT))-
+        (double)!!(out->digital_actions&(1u<<AVP_MP_STRAFE_LEFT));
+    const double wx=f*fx-r*fy,wy=f*fy+r*fx,len=hypot(wx,wy);
+    /* Never brake a detour or retreat. Check the path to the personal
+     * space boundary instead of the occupied teammate position. */
+    const double probe=d-1.8;
+    if(len<1e-5 || (wx*dx+wy*dy)<0.90*len*d ||
+       !bot_lane_segment_clear(v,x,y,x+dx/d*probe,y+dy/d*probe) ||
+       !bot_step_clear_probe(v,wx/len,wy/len,NULL,fmin(0.12,probe)) ||
+       !bot_short_lane_clear(&v->map,x,y,x+wx/len*fmin(0.12,probe),
+                              y+wy/len*fmin(0.12,probe)))return;
+    const double scale=fmin(1.0,probe/1.2)/fmax(1.0,len);
+    out->analog_axis_mask|=3u;out->digital_actions&=~moves;
+    out->analog_forward=(float)(f*scale);out->analog_strafe=(float)(r*scale);
+}
+
+/* R672: a nearby patrol destination in an entirely open, dry room is
+ * a continuous direction, not a series of grid-center headings. Only
+ * replace already-selected passive travel, never an interaction or rescue.
+ * Require the full bounding rectangle (including its edges) to be free of
+ * doors and hazard costs, plus the original lane and short-step checks. */
+static void bot_patrol_cruise(AvpMpBotState *s,const AvpMpBotObservation *v,
+                              int maximum_turn,AvpMpPlayerCommand *out)
+{
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+        (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    const unsigned turns=(1u<<AVP_MP_TURN_LEFT)|(1u<<AVP_MP_TURN_RIGHT);
+    const AvpMpBotMap *m=&v->map;
+    if(v->goal!=AVP_MP_BOT_PATROL || !v->has_target || v->hostile_target ||
+       v->player_energy<=0 || v->facehugged || v->acid_count || v->prop_count ||
+       v->prop_saturated || v->nearby_peer_valid || v->melee_threat ||
+       v->melee_visible || v->other_player_alien_trapped || v->other_player_swarmed ||
+       v->retreat_to_refuge || v->retreat_to_teammate || v->evacuation_active ||
+       v->airlock_pressure || v->lift_wait || s->evade_ticks || s->acid_commit_ticks ||
+       s->peer_pass_valid || s->peer_unblock || s->objective_wait ||
+       s->objective_recovery_until>v->tick || s->nav_retarget_patrol ||
+       v->tick<s->peer_yield_until || v->tick<s->damage_react_until ||
+       s->objective_route!=1u || !(out->actions&moves) ||
+       (out->actions&((1u<<AVP_MP_USE)|(1u<<AVP_MP_FIRE))) ||
+       (out->analog_axis_mask&3u)!=3u || !nav_valid(m))return;
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    const double tx=v->target_x/65536.0,ty=v->target_y/65536.0;
+    const double dx=tx-x,dy=ty-y,d=hypot(dx,dy);
+    if(d<0.7 || d>4.5 || tx>=m->width || ty>=m->height ||
+       x>=m->width || y>=m->height)return;
+    const unsigned lx=(unsigned)fmin(x,tx),hx=(unsigned)fmax(x,tx);
+    const unsigned ly=(unsigned)fmin(y,ty),hy=(unsigned)fmax(y,ty);
+    for(unsigned cy=ly;cy<=hy;cy++)for(unsigned cx=lx;cx<=hx;cx++){
+        unsigned nx,ny,door,open;
+        if(!nav_cell(m,cx,cy)[5] ||
+           (m->risk && m->risk[nav_index(cx,cy)]) ||
+           (m->prop_risk && m->prop_risk[nav_index(cx,cy)]))return;
+        if(cx<hx && (!nav_edge(m,cx,cy,2,&nx,&ny,&door,&open) || door))return;
+        if(cy<hy && (!nav_edge(m,cx,cy,3,&nx,&ny,&door,&open) || door))return;
+    }
+    const double ux=dx/d,uy=dy/d;
+    /* Sample short spans to preserve the native margin around room walls. */
+    const unsigned samples=(unsigned)ceil(d/0.12);
+    for(unsigned i=0;i<=samples;i++){
+        const double t=(double)i/samples;
+        if(!bot_lane_wall_clear(m,x+t*dx,y+t*dy))return;
+    }
+    if(!bot_step_clear_probe(v,ux,uy,NULL,0.12) ||
+       !bot_short_lane_clear(m,x,y,x+0.12*ux,y+0.12*uy))return;
+    const double a=v->heading*(2.0*BOT_PI/4294967296.0),fx=cos(a),fy=-sin(a);
+    const double f=out->analog_forward,r=out->analog_strafe;
+    const double len=hypot(f,r);
+    if(len<0.00001 || ((f*fx-r*fy)*ux+(f*fy+r*fx)*uy)<0.4*len)return;
+    const double speed=fmin(1.0,len);
+    out->analog_forward=(float)((ux*fx+uy*fy)*speed);
+    out->analog_strafe=(float)((-ux*fy+uy*fx)*speed);
+    out->actions&=~(moves|turns);out->digital_actions&=~(moves|turns);
+    if(fabs(out->analog_forward)>1e-5)out->actions|=1u<<(out->analog_forward>0?AVP_MP_FORWARD:AVP_MP_BACKWARD);
+    if(fabs(out->analog_strafe)>1e-5)out->actions|=1u<<(out->analog_strafe>0?AVP_MP_STRAFE_RIGHT:AVP_MP_STRAFE_LEFT);
+    const double error=angle_diff(v->heading,dx,dy);
+    if(maximum_turn<=0)maximum_turn=v->player_species==AVP_MP_ALIEN?0x900:0x600;
+    const double limit=(double)maximum_turn*(2.0*BOT_PI/65536.0);
+    out->analog_turn=(float)-fmax(-1.0,fmin(1.0,error/limit));
+    if(error>BOT_PI/23.0)out->actions|=1u<<AVP_MP_TURN_LEFT;
+    if(error< -BOT_PI/23.0)out->actions|=1u<<AVP_MP_TURN_RIGHT;
+    s->last_motion=out->actions&moves;
+}
+
+/* R674: a melee fighter under fire must not endlessly dodge at range.
+ * Approach along the visible opponent's direction if the short swept path
+ * is safe. A valid attack pose is held instead of orbiting out of reach.
+ * Retain the planner's movement when blocked or responding to a different
+ * threat, a source acid hazard, a rescue, cover, a door or an egg.
+ * R678: living Marine cocoon targets also need pursuit. Fallen Marines
+ * retain the separate stun_death close-proximity movement policy. */
+static void bot_melee_close(AvpMpBotState *s,const AvpMpBotObservation *v,
+                            AvpMpPlayerCommand *out)
+{
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+        (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    s->melee_following=0u;
+    if(!bot_melee_weapon(v) || (v->player_species==AVP_MP_ALIEN && !v->alien_weapon_valid) ||
+       !v->has_target || !v->hostile_target || !v->target_visible ||
+       v->tracker_only_target ||
+       (v->goal!=AVP_MP_BOT_HOSTILE &&
+        !(v->player_species==AVP_MP_ALIEN && v->goal==AVP_MP_BOT_COCOON &&
+          v->target_is_marine && v->target_energy_positive)) ||
+       v->player_energy<=0 || v->facehugged || v->target_is_egg ||
+       (v->player_species==AVP_MP_PREDATOR && v->target_is_alien &&
+        v->target_slot<AVP_NUM_AMPS) || v->retreat_to_refuge || v->retreat_to_teammate ||
+       v->other_player_alien_trapped || v->other_player_swarmed || v->cover_flank_valid ||
+       v->lift_wait || v->airlock_pressure || v->evacuation_active || s->objective_wait ||
+       s->acid_commit_ticks || s->acid_contact_count ||
+       (out->actions&(1u<<AVP_MP_USE)) || v->prop_saturated || !nav_valid(&v->map)){
+        s->melee_sample_valid=0u;return;
+    }
+    if(v->melee_visible && (llabs((long long)v->melee_x-v->target_x)>=8192 ||
+                            llabs((long long)v->melee_y-v->target_y)>=8192))return;
+    const double x=v->x/65536.0,y=v->y/65536.0;
+    const double dx=v->target_x/65536.0-x,dy=v->target_y/65536.0-y;
+    const double d=hypot(dx,dy),aim=fabs(angle_diff(v->heading,dx,dy));
+    double retreat=0.0,vx=0.0,vy=0.0;
+    if(d>0.12 && s->melee_sample_valid && s->melee_sample_tick+1u==v->tick &&
+       s->melee_sample_target==v->target_slot && s->melee_sample_level==v->observed_world_level){
+        vx=((int64_t)v->target_x-s->melee_sample_x)/65536.0;
+        vy=((int64_t)v->target_y-s->melee_sample_y)/65536.0;
+        /* Reject teleport-sized discontinuities. Only a real
+         * displacement of the visible opponent permits the chase override. */
+        if(hypot(vx,vy)<=0.35)retreat=(vx*dx+vy*dy)/d;
+    }
+    s->melee_sample_valid=1u;s->melee_sample_tick=v->tick;
+    s->melee_sample_target=v->target_slot;s->melee_sample_level=v->observed_world_level;
+    s->melee_sample_x=v->target_x;s->melee_sample_y=v->target_y;
+    if(d<0.12)return;
+    /* Follow a visibly moving opponent sideways as well as outward.
+     * Do not chase an approaching target into its collision boundary. */
+    /* R681: slow walking opponents still move enough to require matching.
+     * 0.015 tiles/tick is above fixed-point coordinate rounding noise. */
+    const int lateral=hypot(vx,vy)>=0.015 && hypot(vx,vy)<=0.35 && retreat>=-0.015;
+    /* With player collision off, a close pursuit must still retain a
+     * useful striking distance rather than repeatedly crossing the target. */
+    const int free_peer=v->player_collision_disabled && v->deathmatch &&
+        v->target_slot>=AVP_NUM_AMPS && v->target_slot<AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS;
+    const int follow=(retreat>=0.015 || lateral) && (d>0.48 || free_peer);
+    /* R689: actual weapon-script hits improve with tighter position correction
+     * for fast-moving Deathmatch peers pursued by an Alien. Do not apply
+     * this Alien gain to cocoon targets. R690: a gentler gain improves
+     * fast free-peer Combi-Stick hits without changing native reach. */
+    const double pursuit_gain=v->player_species==AVP_MP_ALIEN && v->deathmatch &&
+        v->target_slot>=AVP_NUM_AMPS && v->target_slot<AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS &&
+        hypot(vx,vy)>0.10?0.35:
+        (v->player_species==AVP_MP_PREDATOR && free_peer &&
+         v->current_weapon==4 && hypot(vx,vy)>0.10?0.20:0.25);
+    if(s->peer_melee_align && !follow)return;
+    const int shot_box=bot_melee_source_shot_box(v,dx,dy);
+    /* R687: a stationary strike at the very edge of the nominal shot
+     * rectangle can miss repeatedly under native random spread and swing.
+     * Take a short, checked inward step when there is a small range margin
+     * to gain. Do not widen the original firing box or suppress Fire. */
+    const double a0=v->heading*(2.0*BOT_PI/4294967296.0);
+    const double margin=fmin(fabs(cos(a0)*BOT_MELEE_REACH)+BOT_MELEE_SHOT_WIDTH-fabs(dx),
+                             fabs(sin(a0)*BOT_MELEE_REACH)+BOT_MELEE_SHOT_WIDTH-fabs(dy));
+    const int rim_adjust=!follow && shot_box && aim<BOT_PI/12.0 &&
+        d>0.68 && margin<0.025 && hypot(vx,vy)<0.015;
+    double f=0.0,r=0.0;
+    if((d>0.48 || (free_peer && follow)) && (follow || !shot_box || rim_adjust)){
+        double probe=rim_adjust?0.025:fmin(0.12,d-0.44);
+        double ux=dx/d,uy=dy/d,match=1.0;
+        /* A solid moving peer is best followed along one face of its
+         * square rather than continuously pushing into its corner. Match
+         * its visible displacement while converging on an axial strike. */
+        if(follow && d<1.3 && v->nearby_peer_valid && !v->player_collision_disabled &&
+           v->nearby_peer_x==v->target_x && v->nearby_peer_y==v->target_y){
+            const int xface=fabs(dx)>=fabs(dy);
+            /* R694: on fast oblique peer pursuit the full axial velocity
+             * allowance can leave the wrist blades outside useful strike
+             * range. The half-tick allowance preserves native clearance;
+             * retain full allowance for symmetric diagonal pursuit. */
+            const double spacing_scale=v->player_species==AVP_MP_PREDATOR &&
+                v->deathmatch && v->current_weapon==1 &&
+                v->target_slot>=AVP_NUM_AMPS &&
+                v->target_slot<AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS &&
+                hypot(vx,vy)>0.135 && fabs(vx)>0.04 && fabs(vy)>0.04 &&
+                fmax(fabs(vx),fabs(vy))>1.2*fmin(fabs(vx),fabs(vy))?0.50:1.0;
+            const double ox=xface?copysign(AVP_MP_PEER_CLEARANCE/65536.0+spacing_scale*fabs(vx)+0.006,dx):0.0;
+            const double oy=xface?0.0:copysign(AVP_MP_PEER_CLEARANCE/65536.0+spacing_scale*fabs(vy)+0.006,dy);
+            const double selfx=((int64_t)v->x-s->physical_x)/65536.0;
+            const double selfy=((int64_t)v->y-s->physical_y)/65536.0;
+            const int sampled=s->physical_valid && s->physical_level==v->observed_world_level && s->physical_tick+1u==v->tick;
+            /* R682: stronger position correction with full observed velocity
+             * error damping reduces loss of contact on direction reversals. */
+            /* R692: fast diagonal solid-peer pursuit needs stronger axial
+             * correction for Predator melee. Preserve cardinal tracking,
+             * Alien control, and all native movement/strike checks.
+             * R693: wrist blades also benefit at medium diagonal speeds;
+             * the empirically selected lower threshold is weapon-specific. */
+            /* R695: symmetric fast wrist-blade pursuit benefits from a
+             * stronger axial correction, retaining the full velocity spacing
+             * and damping. Restrict to near-equal observed velocity axes. */
+            const int symmetric_fast=v->player_species==AVP_MP_PREDATOR &&
+                v->deathmatch && v->current_weapon==1 &&
+                v->target_slot>=AVP_NUM_AMPS &&
+                v->target_slot<AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS &&
+                hypot(vx,vy)>0.135 && fmin(fabs(vx),fabs(vy))>0.04 &&
+                fmax(fabs(vx),fabs(vy))<=1.2*fmin(fabs(vx),fabs(vy));
+            const double solid_gain=symmetric_fast?0.75:
+                v->player_species==AVP_MP_PREDATOR &&
+                v->deathmatch && v->target_slot>=AVP_NUM_AMPS &&
+                v->target_slot<AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS &&
+                ((fabs(vx)>0.04 && fabs(vy)>0.04 && hypot(vx,vy)>0.10) ||
+                 (v->current_weapon==1 && fabs(vx)>0.025 && fabs(vy)>0.025 && hypot(vx,vy)>0.045))?0.50:pursuit_gain;
+            /* R696: reduce velocity-error damping for almost equal-axis
+             * medium-speed solid Wrist Blade pursuit. Keep the existing
+             * position gain, clearance and high-speed/oblique policies. */
+            const int symmetric_mid=v->player_species==AVP_MP_PREDATOR &&
+                v->deathmatch && v->current_weapon==1 &&
+                v->target_slot>=AVP_NUM_AMPS &&
+                v->target_slot<AVP_NUM_AMPS+AVP_LOCAL_MP_MAX_ACTORS &&
+                hypot(vx,vy)>0.10 && hypot(vx,vy)<0.125 &&
+                fmin(fabs(vx),fabs(vy))>0.04 &&
+                fmax(fabs(vx),fabs(vy))<=1.05*fmin(fabs(vx),fabs(vy));
+            const double damping=symmetric_mid?0.75:1.0;
+            const double mx=vx+solid_gain*(dx-ox)-(sampled?damping*(selfx-vx):0.0);
+            const double my=vy+solid_gain*(dy-oy)-(sampled?damping*(selfy-vy):0.0);
+            const double len=hypot(mx,my);
+            if(len>0.001){
+                ux=mx/len;uy=my/len;
+                /* PLAYER.S/InitMove normal native limits: 20000 or
+                 * 14000 scaled by 85/100. Feedback compensates for
+                 * observed acceleration rather than changing physics. */
+                const double speed=(v->player_species==AVP_MP_ALIEN?17000.0:11900.0)/65536.0*
+                    (1.0+v->fast_movement);
+                match=fmin(1.0,len/speed*(3.0*fmax(fabs(ux),fabs(uy))+fmin(fabs(ux),fabs(uy)))/3.0);
+                probe=fmin(0.12,len);
+            }
+        }
+        if(follow && free_peer && d<1.3){
+            const double selfx=((int64_t)v->x-s->physical_x)/65536.0;
+            const double selfy=((int64_t)v->y-s->physical_y)/65536.0;
+            const int sampled=s->physical_valid && s->physical_level==v->observed_world_level && s->physical_tick+1u==v->tick;
+            /* R691: with non-solid Deathmatch peers, wrist blades
+             * land more damaging animation-driven strikes at a closer
+             * spacing in this observed speed band. Faster opponents
+             * retain the previous separation (closer spacing regressed
+             * native hit tests at 0.15 and 0.16 tiles per tick). */
+            const double target_speed=hypot(vx,vy);
+            const double spacing=v->player_species==AVP_MP_PREDATOR &&
+                v->current_weapon==1 && target_speed>0.10 && target_speed<0.145?0.35:0.52;
+            const double mx=vx+pursuit_gain*dx*(1.0-spacing/d)-(sampled?selfx-vx:0.0);
+            const double my=vy+pursuit_gain*dy*(1.0-spacing/d)-(sampled?selfy-vy:0.0);
+            const double len=hypot(mx,my);
+            if(len<0.001)return;
+            ux=mx/len;uy=my/len;
+            const double speed=(v->player_species==AVP_MP_ALIEN?17000.0:11900.0)/65536.0*
+                (1.0+v->fast_movement);
+            match=fmin(1.0,len/speed*(3.0*fmax(fabs(ux),fabs(uy))+fmin(fabs(ux),fabs(uy)))/3.0);
+            probe=fmin(0.12,len);
+        }
+        if(follow && !bot_step_clear_probe(v,ux,uy,NULL,probe))probe=fmin(probe,0.04);
+        if(!bot_step_clear_probe(v,ux,uy,NULL,probe) ||
+           !bot_short_lane_clear(&v->map,x,y,x+ux*probe,y+uy*probe) ||
+           (v->player_species!=AVP_MP_ALIEN && bot_acid_hits(v,x,y,x+ux*probe,y+uy*probe)))return;
+        /* No omitted close peer may be passed by this short-step policy. */
+        if(v->nearby_peer_valid && !v->player_collision_disabled){
+            unsigned found=0;
+            for(unsigned i=0;i<v->prop_count;i++)if(v->props[i].x==v->nearby_peer_x &&
+                    v->props[i].y==v->nearby_peer_y)found=1;
+            if(!found)return;
+        }
+        const double a=v->heading*(2.0*BOT_PI/4294967296.0),fx=cos(a),fy=-sin(a);
+        const double throttle=rim_adjust?0.20:follow?match:fmin(v->player_species==AVP_MP_ALIEN?0.96:0.85,
+                                   fmax(0.28,(d-0.44)*2.0));
+        f=(ux*fx+uy*fy)*throttle;r=(-ux*fy+uy*fx)*throttle;
+        s->melee_following=follow || rim_adjust;
+        if(follow)s->peer_melee_align=0u;
+    }else if(aim>BOT_PI/3.0 && d>0.48)return;
+    /* Hold position against a stationary opponent in reach. A moving
+     * target permits continuous checked movement with native turn/Fire. */
+    out->actions&=~moves;out->digital_actions&=~moves;
+    out->analog_axis_mask|=3u;out->analog_forward=(float)f;out->analog_strafe=(float)r;
+    if(fabs(f)>1e-5)out->actions|=1u<<(f>0?AVP_MP_FORWARD:AVP_MP_BACKWARD);
+    if(fabs(r)>1e-5)out->actions|=1u<<(r>0?AVP_MP_STRAFE_RIGHT:AVP_MP_STRAFE_LEFT);
+    s->last_motion=out->actions&moves;
+    s->evade_ticks=0u;
+}
+
+/* R674: actual native Alien weapon feedback, rather than a timed random
+ * choice. PLAYER.S defaults to claw on release, so the requested button
+ * must survive move_out, move_in and the start of the action. Native FIRE
+ * still occurs only inside the original weapon command stream. */
+static void bot_alien_native_attack(AvpMpBotState *s,
+    const AvpMpBotObservation *v,AvpMpPlayerCommand *out)
+{
+    const unsigned attacks=(1u<<AVP_MP_FIRE)|(1u<<AVP_MP_ALIEN_CLAW)|
+        (1u<<AVP_MP_ALIEN_BITE)|(1u<<AVP_MP_ALIEN_TAIL);
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+        (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    static const unsigned buttons[]={0u,1u<<AVP_MP_ALIEN_TAIL,
+        1u<<AVP_MP_ALIEN_CLAW,1u<<AVP_MP_ALIEN_BITE};
+    if(v->player_species!=AVP_MP_ALIEN || !v->alien_weapon_valid){
+        s->alien_plan_weapon=s->alien_plan_started=s->alien_plan_last_completed=0u;return;
+    }
+    const unsigned old_attack=out->actions&attacks;
+    out->actions&=~attacks;out->digital_actions&=~attacks;
+    if(!v->has_target || !v->hostile_target || !v->target_visible ||
+       v->tracker_only_target || v->facehugged || v->player_energy<=0 ||
+       (v->goal!=AVP_MP_BOT_HOSTILE && v->goal!=AVP_MP_BOT_COCOON) ||
+       (out->actions&(1u<<AVP_MP_USE)) || v->lift_wait || v->airlock_pressure ||
+       v->evacuation_active || (v->goal==AVP_MP_BOT_COCOON && !v->target_energy_positive)){
+        s->alien_plan_weapon=s->alien_plan_started=s->alien_plan_last_completed=0u;
+        return;
+    }
+    if(s->alien_plan_level!=v->observed_world_level ||
+       s->alien_plan_target!=v->target_slot ||
+       (v->tick>s->alien_plan_tick && v->tick-s->alien_plan_tick>1u) ||
+       v->tick<s->alien_plan_tick){
+        s->alien_plan_weapon=s->alien_plan_started=s->alien_plan_last_completed=0u;
+    }
+    s->alien_plan_level=v->observed_world_level;s->alien_plan_target=v->target_slot;
+    s->alien_plan_tick=v->tick;
+    const double dx=((int64_t)v->target_x-v->x)/65536.0,
+                 dy=((int64_t)v->target_y-v->y)/65536.0;
+    const double distance=hypot(dx,dy),aim=fabs(angle_diff(v->heading,dx,dy));
+    const int ready=old_attack && bot_melee_source_shot_box(v,dx,dy) && aim<BOT_PI/6.0;
+    const int approaching=distance<=1.25 && aim<BOT_PI/4.0 &&
+        (out->actions&moves) && !s->evade_ticks;
+    const int stun_tactic=!v->deathmatch && v->target_is_marine &&
+        (v->goal==AVP_MP_BOT_COCOON || (v->max_energy>0 &&
+          (int64_t)v->player_energy*100<(int64_t)v->max_energy*45));
+    if(s->alien_plan_weapon && v->alien_weapon_busy && !v->alien_weapon_equipping &&
+       v->current_weapon==s->alien_plan_weapon)s->alien_plan_started=1u;
+    if(s->alien_plan_started && !v->alien_weapon_busy){
+        s->alien_plan_last_completed=s->alien_plan_weapon;
+        s->alien_plan_weapon=s->alien_plan_started=0u;
+    }
+    /* A successful tail must never be repeated on a stunned Marine. If
+     * its action is already running, the source script still finishes. */
+    if(stun_tactic && v->target_is_stunned && s->alien_plan_weapon!=2u &&
+       !s->alien_plan_started)s->alien_plan_weapon=0u;
+    if(!s->alien_plan_weapon){
+        if(!ready && !approaching)return;
+        if(stun_tactic){
+            if(v->target_is_stunned)s->alien_plan_weapon=2u;
+            else if(v->goal==AVP_MP_BOT_COCOON && !s->alien_plan_last_completed)
+                s->alien_plan_weapon=2u;
+            else s->alien_plan_weapon=1u;
+        }else if(!s->alien_plan_last_completed && v->current_weapon==2u &&
+                 v->alien_charge[1]>=4096u)s->alien_plan_weapon=2u;
+        else if(v->alien_charge[2]>=5461u)s->alien_plan_weapon=3u;
+        else if(v->alien_charge[1]>=4096u)s->alien_plan_weapon=2u;
+        else if(v->alien_charge[0]>=4096u)s->alien_plan_weapon=1u;
+        else s->alien_plan_weapon=v->alien_charge[2]>=v->alien_charge[1] &&
+            v->alien_charge[2]>=v->alien_charge[0]?3u:
+            v->alien_charge[1]>=v->alien_charge[0]?2u:1u;
+    }
+    const unsigned weapon=s->alien_plan_weapon;
+    /* Hold the requested attack through equipment movement. At rest, do
+     * not start an attack out of range; pre-draw only a DIFFERENT weapon.
+     * A running attack may finish while closing, without selecting claw
+     * every time the target moves slightly outside the shot rectangle. */
+    /* R676: a visible opponent can back outside the ordinary draw radius
+     * during move_out/move_in. Retain the selected non-claw input only
+     * while the final checked command actually closes on that opponent.
+     * This cannot initiate a fresh attack at the extended distance. */
+    const double a=v->heading*(2.0*BOT_PI/4294967296.0);
+    const double fx=cos(a),fy=-sin(a);
+    const double forward=(out->analog_axis_mask&1u)?out->analog_forward:
+        (double)!!(out->actions&(1u<<AVP_MP_FORWARD))-!!(out->actions&(1u<<AVP_MP_BACKWARD));
+    const double strafe=(out->analog_axis_mask&2u)?out->analog_strafe:
+        (double)!!(out->actions&(1u<<AVP_MP_STRAFE_RIGHT))-!!(out->actions&(1u<<AVP_MP_STRAFE_LEFT));
+    const double closing=(forward*fx-strafe*fy)*dx+(forward*fy+strafe*fx)*dy;
+    const int pursuing_draw=weapon!=2u && v->alien_weapon_busy &&
+        v->alien_weapon_equipping && distance<=2.0 && aim<BOT_PI/4.0 &&
+        (out->actions&moves) && closing>0.10*distance && !s->evade_ticks &&
+        !v->retreat_to_refuge && !v->retreat_to_teammate;
+    if(ready || pursuing_draw || (approaching && (v->current_weapon!=weapon || v->alien_weapon_busy)) ||
+       (v->alien_weapon_busy && distance<=1.5 &&
+        (v->current_weapon==weapon || v->alien_weapon_equipping))){
+        out->actions|=buttons[weapon];out->digital_actions|=buttons[weapon];
+    }
+    /* Do not circle/backpedal out of an already valid strike while the
+     * weapon is drawing or animating. Chase again as soon as the opponent
+     * leaves reach. Leave all collision recovery and other threats intact. */
+    if(ready && !s->evade_ticks && !s->peer_melee_align && !s->melee_following &&
+       (!v->melee_visible || (v->melee_x==v->target_x && v->melee_y==v->target_y)) &&
+       distance>=0.12 && !v->retreat_to_refuge && !v->retreat_to_teammate){
+        out->actions&=~moves;out->digital_actions&=~moves;
+        out->analog_forward=out->analog_strafe=0.0f;
+        out->analog_axis_mask|=3u;s->last_motion=0u;
+    }
+}
+
+/* R698: short receding-horizon prediction using the same analog velocity
+ * approach as MovePlayer. The native 40-pixel projectile square remains
+ * authoritative. Prediction ignores future projectile wall/AMP impacts,
+ * so a dodge is conservative rather than a guarantee of avoiding damage. */
+static double bot_projectile_clearance(const AvpMpBotObservation *v,
+    double forward,double strafe,int ca,int sa,int require_safe,unsigned hold_ticks,double reject_at)
+{
+    double x=v->x/65536.0,y=v->y/65536.0,best=1e9;
+    int32_t vx=v->projectile_actor_vx,vy=v->projectile_actor_vy;
+    const unsigned count=v->projectile_count<AVP_MP_BOT_PROJECTILES?
+        v->projectile_count:AVP_MP_BOT_PROJECTILES;
+    const int shift=v->projectile_actor_dec_shift;
+    const unsigned melee_count=v->player_species==AVP_MP_MARINE?0u:
+        (v->melee_windup_count<AVP_MP_BOT_MELEE_WINDUPS?v->melee_windup_count:AVP_MP_BOT_MELEE_WINDUPS);
+    /* R701: compute the fixed melee heading once per path, not once
+     * per predicted tick. A candidate's minimum clearance can only
+     * decrease, so stop as soon as it cannot pass the caller's gate. */
+    double melee_fx[AVP_MP_BOT_MELEE_WINDUPS],melee_fy[AVP_MP_BOT_MELEE_WINDUPS];
+    for(unsigned i=0;i<melee_count;i++){
+        const double a=v->melee_windups[i].heading*(2.0*BOT_PI/4294967296.0);
+        melee_fx[i]=cos(a);melee_fy[i]=-sin(a);
+    }
+    unsigned horizon=count?12u:1u;
+    for(unsigned i=0;i<melee_count;i++)if(v->melee_windups[i].fire_in<=4u &&
+        v->melee_windups[i].fire_in+1u>horizon)horizon=v->melee_windups[i].fire_in+1u;
+    for(unsigned tick=1;tick<=horizon;tick++){
+        if(tick<=hold_ticks){
+            avp_pc_analog_velocity(&vx,&vy,ca,sa,forward,strafe,0,0,0,0,
+                v->projectile_actor_max_speed,shift);
+        }else{
+            /* Native neutral input deceleration and minimum-speed stop. */
+            const int dec=shift>=0 && shift<=15?shift:2;
+            vx-=vx>>dec;vy-=vy>>dec;
+            if(avp_pc_analog_metric(vx,vy)<0x200u*3u)vx=vy=0;
+        }
+        const double nx=x+vx/65536.0,ny=y+vy/65536.0;
+        int clear=bot_short_lane_clear(&v->map,x,y,nx,ny) &&
+            bot_lane_segment_clear(v,x,y,nx,ny) &&
+            (v->player_species==AVP_MP_ALIEN ||
+             (!bot_acid_hits(v,x,y,nx,ny) && !bot_cluster_cost(v,x,y,nx,ny,BOT_ACID_CONTACT)));
+        if(!clear){if(require_safe)return -1.0;vx=vy=0;}
+        else{x=nx;y=ny;}
+        /* Signed clearance from the original melee rectangle and ray.
+         * Hold the attacker's observed heading; replan every game tick.
+         * Cover one tick on either side of the estimated FIRE timing. */
+        for(unsigned i=0;i<melee_count;i++){
+            const AvpMpBotMeleeWindup *m=&v->melee_windups[i];
+            if(!m->fire_in || m->fire_in>4u || tick+1u<m->fire_in || tick>m->fire_in+1u)continue;
+            const double fx=melee_fx[i],fy=melee_fy[i];
+            for(unsigned phase=0;phase<2u;phase++){
+                const double dt=tick-1u+phase;
+                const double dx=x-(m->x+dt*m->vx)/65536.0,dy=y-(m->y+dt*m->vy)/65536.0;
+                const double side=fabs(dx*fy-dy*fx)-(BOT_MELEE_SHOT_WIDTH+1.0/128.0);
+                const double rear=-(dx*fx+dy*fy);
+                const double bx=fabs(dx)-fabs(fx*BOT_MELEE_REACH)-BOT_MELEE_SHOT_WIDTH;
+                const double by=fabs(dy)-fabs(fy*BOT_MELEE_REACH)-BOT_MELEE_SHOT_WIDTH;
+                const double margin=fmax(fmax(side,rear),fmax(bx,by));
+                const double d=(40u<<9)/65536.0+margin;
+                if(d<best)best=d;
+                if(best<=reject_at)return best;
+            }
+        }
+        for(unsigned i=0;i<count;i++){
+            const AvpMpBotProjectile *p=&v->projectiles[i];
+            /* The world tick can test before or after advancing the AMP.
+             * Both phases are covered rather than assuming an ordering. */
+            for(unsigned phase=0;phase<2u;phase++){
+                const double dt=tick-1u+phase;
+                const double px=(p->x+dt*p->vx)/65536.0,py=(p->y+dt*p->vy)/65536.0;
+                const double d=fmax(fabs(x-px),fabs(y-py));
+                if(d<best)best=d;
+                if(best<=reject_at)return best;
+            }
+        }
+    }
+    return best;
+}
+static void bot_projectile_dodge(AvpMpBotState *s,const AvpMpBotObservation *v,
+    AvpMpPlayerCommand *out)
+{
+    const unsigned moves=(1u<<AVP_MP_FORWARD)|(1u<<AVP_MP_BACKWARD)|
+                         (1u<<AVP_MP_STRAFE_LEFT)|(1u<<AVP_MP_STRAFE_RIGHT);
+    if((!v->projectile_count && (!v->melee_windup_count || v->player_species==AVP_MP_MARINE)) || !v->projectile_actor_max_speed || !nav_valid(&v->map) ||
+       v->facehugged || v->player_energy<=0 || v->prop_saturated || v->lift_wait ||
+       v->airlock_pressure || v->evacuation_active || s->acid_contact_count ||
+       s->acid_commit_ticks || (out->actions&(1u<<AVP_MP_USE)) ||
+       (v->goal!=AVP_MP_BOT_HOSTILE && v->goal!=AVP_MP_BOT_PATROL &&
+        v->goal!=AVP_MP_BOT_INVESTIGATE && v->goal!=AVP_MP_BOT_FOLLOW &&
+        v->goal!=AVP_MP_BOT_HEALTH && v->goal!=AVP_MP_BOT_SUPPLY))return;
+    const double h=v->heading*(2.0*BOT_PI/4294967296.0);
+    const int ca=(int)(32767.0*cos(h)),sa=(int)(32767.0*sin(h));
+    const double f=(out->analog_axis_mask&1u)?out->analog_forward:
+        (double)!!(out->actions&(1u<<AVP_MP_FORWARD))-(double)!!(out->actions&(1u<<AVP_MP_BACKWARD));
+    const double r=(out->analog_axis_mask&2u)?out->analog_strafe:
+        (double)!!(out->actions&(1u<<AVP_MP_STRAFE_RIGHT))-(double)!!(out->actions&(1u<<AVP_MP_STRAFE_LEFT));
+    const double baseline=bot_projectile_clearance(v,f,r,ca,sa,0,12u,-INFINITY);
+    if(baseline>(40u<<9)/65536.0+0.05)return;
+    double best=-1e9,bf=0,br=0;int found=0;
+    double directions_f[16],directions_r[16];
+    for(unsigned i=0;i<16u;i++){
+        const double a=i*(2.0*BOT_PI/16.0);
+        const double nf=directions_f[i]=cos(a),nr=directions_r[i]=sin(a);
+        const double clearance=bot_projectile_clearance(v,nf,nr,ca,sa,1,12u,baseline+0.04);
+        if(clearance<=baseline+0.04)continue;
+        /* Once the path clears the hit square with a margin, prefer
+         * retaining offensive progress rather than indefinitely retreating. */
+        const double score=fmin(clearance,0.50)+
+            (clearance>=0.50?0.025*(nf*f+nr*r):0.0);
+        if(score>best+1e-8){best=score;bf=nf;br=nr;found=1;}
+    }
+    /* R700: short movement bursts followed by native deceleration can
+     * clear an incoming strike without running into a distant wall.
+     * Only use a fallback whose whole predicted path clears every threat.
+     * Issue just the current tick of that plan; observe/replan next tick. */
+    if(!found){
+        for(unsigned hold=1;hold<=6u;hold++)for(unsigned i=0;i<16u;i++){
+            const double nf=directions_f[i],nr=directions_r[i];
+            const double clearance=bot_projectile_clearance(v,nf,nr,ca,sa,1,hold,
+                fmax(baseline+0.04,(40u<<9)/65536.0+0.05));
+            if(clearance<=baseline+0.04 || clearance<=(40u<<9)/65536.0+0.05)continue;
+            const double score=fmin(clearance,0.50)+
+                (clearance>=0.50?0.025*(nf*f+nr*r):0.0);
+            if(score>best+1e-8){best=score;bf=nf;br=nr;found=1;}
+        }
+    }
+    if(!found)return;
+    out->actions&=~moves;out->digital_actions&=~moves;
+    out->analog_enabled=out->enhanced_analog_enabled=1;
+    out->analog_axis_mask|=3u;
+    out->analog_forward=(float)(fabs(bf)>1e-5?bf:0.0);
+    out->analog_strafe=(float)(fabs(br)>1e-5?br:0.0);
+    if(out->analog_forward)out->actions|=1u<<(bf>0?AVP_MP_FORWARD:AVP_MP_BACKWARD);
+    if(out->analog_strafe)out->actions|=1u<<(br>0?AVP_MP_STRAFE_RIGHT:AVP_MP_STRAFE_LEFT);
+    s->last_motion=out->actions&moves;
+}
+
 /* Observe the final issued command, independent of planner branch. Count
  * only consecutive live ticks in one world; Use, facehugger and stationary
  * aiming are not translation. This counter never moves a native actor. */
@@ -5666,11 +6796,49 @@ void avp_mp_bot_step_precise(AvpMpBotState *state,const AvpMpBotObservation *v,
     if(!state->physical_valid || state->physical_level!=v->observed_world_level ||
        v->tick!=state->physical_tick+1u)state->objective_recovery_until=0u;
     bot_acid_observe_exits(state,v);
+    if(!state->physical_valid || state->physical_level!=v->observed_world_level ||
+       v->tick!=state->physical_tick+1u || !state->acid_contact_count){state->acid_wet_ticks=0u;state->acid_rescue_valid=0u;}
+    else if(state->acid_wet_ticks<1000u)state->acid_wet_ticks++;
     bot_step_precise_impl(state,v,maximum_turn,out);
+    /* R685: a dry, straight remembered melee pursuit is urgent travel,
+     * not ordinary patrol. Use the native full forward input when the
+     * existing planner already chose a clear forward lane. Never change
+     * the turn, door, hazard, or target-memory policies. */
+    if(v->player_species==AVP_MP_PREDATOR && bot_melee_weapon(v) &&
+       v->goal==AVP_MP_BOT_HOSTILE && v->has_target && v->hostile_target &&
+       v->combat_committed && !v->target_visible && !v->tracker_only_target &&
+       !v->facehugged && v->player_energy>0 && !v->fast_movement &&
+       !v->acid_count && !state->acid_contact_count && !v->prop_saturated &&
+       !v->melee_threat && !v->melee_visible && !v->retreat_to_refuge &&
+       !v->retreat_to_teammate && !v->cover_flank_valid && !v->evacuation_active &&
+       !v->lift_wait && !v->airlock_pressure && !v->other_player_alien_trapped &&
+       !v->other_player_swarmed && !state->objective_wait && state->objective_route==1u &&
+       !state->evade_ticks && !state->acid_commit_ticks && !state->peer_pass_valid &&
+       v->tick>=state->peer_yield_until && !(out->actions&(1u<<AVP_MP_USE)) &&
+       (out->analog_axis_mask&3u)==3u && out->analog_forward>0.68f &&
+       fabs(out->analog_strafe)<0.001 && fabs(out->analog_turn)<0.001 && nav_valid(&v->map)){
+        const double angle=v->heading*(2.0*BOT_PI/4294967296.0);
+        const double ux=cos(angle),uy=-sin(angle),x=v->x/65536.0,y=v->y/65536.0;
+        const double dx=v->target_x/65536.0-x,dy=v->target_y/65536.0-y;
+        if(dx*ux+dy*uy>0.68 && bot_peer_precision_clear(v,ux,uy,0.68) &&
+           bot_step_clear_probe(v,ux,uy,NULL,0.68) &&
+           bot_lane_segment_clear(v,x,y,x+ux*0.68,y+uy*0.68))
+            out->analog_forward=1.0f;
+    }
     state->peer_melee_align=bot_peer_melee_align(state,v,out);
     state->peer_unblock=bot_peer_unblock(state,v,out);
     if(state->peer_melee_align || state->peer_unblock)state->last_motion=out->actions&moves;
-    if(!bot_vent_acid_cross(state,v,out))bot_acid_guard_command(state,v,out);
+    bot_melee_close(state,v,out);
+    if(!bot_vent_acid_cross(state,v,out)){
+        bot_acid_guard_command(state,v,out);
+        bot_cluster_idle_escape(state,v,out);
+        bot_cluster_prolonged_escape(state,v,out);
+        bot_dry_supply_approach(state,v,out);
+    }
+    bot_follow_cruise(state,v,out);
+    bot_patrol_cruise(state,v,maximum_turn,out);
+    bot_alien_native_attack(state,v,out);
+    bot_projectile_dodge(state,v,out);
     /* Allow the existing native panel retry only at the interaction cell. */
     if((v->goal==AVP_MP_BOT_LIFT || v->goal==AVP_MP_BOT_EXIT ||
         v->goal==AVP_MP_BOT_MEDICAL) && (v->x>>16)==(v->target_x>>16) &&

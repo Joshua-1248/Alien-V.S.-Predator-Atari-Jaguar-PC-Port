@@ -211,6 +211,29 @@ int main(void)
     CHECK(!avp_mp_actor_scope_enter(&scope,&bad));
     CHECK(avp_mp_actor_native_capture(&again));
     CHECK(memcmp(&host,&again,sizeof(host))==0);
+    avp_april_access_mode_r878(1);
+    CHECK(avp_april_access_set_r878((AvpAprilAccessR878){4,9}));
+    CHECK(avp_mp_actor_native_capture(&host));
+    for(unsigned i=0;i<4u;i++){
+        actors[i].april_access=(AvpAprilAccessR878){(uint8_t)i,(uint8_t)(10-i)};
+        CHECK(avp_mp_actor_scope_enter(&scope,&actors[i]));
+        AvpAprilAccessR878 live=avp_april_access_get_r878();
+        CHECK(live.lower==i&&live.upper==10-i);
+        avp_april_access_adjust_r878(1,-1);
+        CHECK(avp_mp_actor_scope_leave(&scope,&actors[i]));
+        CHECK(actors[i].april_access.lower==i+1&&actors[i].april_access.upper==9-i);
+        live=avp_april_access_get_r878();CHECK(live.lower==4&&live.upper==9);
+    }
+    bad=actors[0];bad.april_access.upper=100;CHECK(!avp_mp_actor_native_restore(&bad));
+    actors[0].april_access=(AvpAprilAccessR878){99,99};
+    CHECK(avp_mp_actor_scope_enter(&scope,&actors[0]));
+    CHECK(acs_level==99u);
+    CHECK(avp_mp_actor_scope_leave(&scope,&actors[0]));
+    CHECK(actors[0].april_access.lower==99u&&actors[0].april_access.upper==99u);
+    CHECK(actors[1].april_access.lower!=99u&&actors[1].april_access.upper!=99u);
+    avp_april_access_mode_r878(0);
+    CHECK(avp_april_access_get_r878().lower==0&&avp_april_access_get_r878().upper==0);
+    puts("PASS: four independent April credential pairs and host rollback");
     puts("PASS: four actor scopes, original InitAccess-level non-Marine restoration, host rollback and HUD isolation");
     return 0;
 }

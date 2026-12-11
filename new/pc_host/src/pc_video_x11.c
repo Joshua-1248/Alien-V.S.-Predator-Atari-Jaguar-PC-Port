@@ -1,3 +1,6 @@
+#include "../../prototype_levels/prototype_art_r875.h"
+#include "../../prototype_levels/level_selection_r877.h"
+#include "../../prototype_levels/prototype_access_r878.h"
 #include "pc/pc_original_cheats.h"
 #include "pc/pc_original_cheat_input.h"
 #include "collectables.h"
@@ -47,6 +50,7 @@
 #include "jaguar/avp_gpu/overlay_presentation.h"
 #include "jaguar/avp_gpu/host_widescreen.h"
 #include "jaguar/avp_gpu/frontend_renderer.h"
+#include "pc_hi_res_menu_r872.h"
 #include "pc/pc_title_native.h"
 #include "pc/pc_title_reference.h"
 #include "jaguar/object_processor.h"
@@ -85,6 +89,9 @@
 #ifdef AVP_HAVE_XSHM
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <poll.h>
+#include "pc_void_duplicate_r599.h"
+#include "../../game_micro_optimization/static_world_reuse_r527.h"
 #ifdef AVP_XSHM_COMPAT_DECLS
 #include "pc/pc_xshm_compat.h"
 #else
@@ -95,6 +102,43 @@
 #include <errno.h>
 #ifndef _WIN32
 #include <dlfcn.h>
+#endif
+#include "pc_diagnostics_r840.h"
+static AvpDiagR840 pc_diag_r840;
+/* Main-loop messages share this recorder; existing console and --log stay intact. */
+void avp_pc_diag_vlog_r840(const char *fmt,va_list ap){
+    if(pc_diag_r840.file&&strchr(fmt,'\n'))
+        avp_diag_vrecord_r840(&pc_diag_r840,avp_diag_category_r840(fmt),avp_pc_now_ns(),fmt,ap);
+}
+static int diag_video_printf_r840(const char *fmt,...){
+    va_list ap;va_start(ap,fmt);int ret=vfprintf(stderr,fmt,ap);va_end(ap);
+    if(pc_diag_r840.file){va_start(ap,fmt);avp_pc_diag_vlog_r840(fmt,ap);va_end(ap);}return ret;
+}
+int avp_pc_video_mp_profile_enabled_r842(void){return pc_diag_r840.file&&(pc_diag_r840.mask&DIAG_TIMING);}
+void avp_pc_video_mp_profile_r842(unsigned actors,unsigned viewports,unsigned bots,
+    uint64_t bot_ns,uint64_t native_ns,uint64_t total_ns,int modal){
+    avp_diag_record_r840(&pc_diag_r840,DIAG_TIMING,avp_pc_now_ns(),
+        "[MP tick timing] actors=%u viewports=%u bots=%u bot_commands=%.3f ms native_tick=%.3f ms total=%.3f ms modal=%d\n",
+        actors,viewports,bots,bot_ns/1e6,native_ns/1e6,total_ns/1e6,modal);
+}
+static void diag_exit_r840(void){avp_diag_stop_r840(&pc_diag_r840);}
+#if !defined(_WIN32) || defined(AVP_GL_WGL_BUILD)
+#define AVP_GL_PRESENT_BUILD 1
+#include "pc_gl_present_r702.h"
+#ifdef AVP_GL_GAMEPLAY_BUILD
+/* R861: one direct-gameplay renderer, shared between GLX and opt-in WGL.
+ * Only context/window operations belong in the platform adapter. */
+#define AVP_GL_DIRECT_BUILD 1
+#include "pc_gl_stage_trace_r866.h"
+static _Thread_local AvpGLStageTraceR866 pc_gl_stage_r866;
+#define AVP_GL_STAGE_R866(label) do { if(pc_gl_stage_r866.stage) avp_gl_stage_mark_r866(&pc_gl_stage_r866,&pc_diag_r840,avp_pc_now_ns(),label); } while(0)
+#include "pc_gl_world_r704.h"
+#include "pc_gl_scanline_readback_r743.h"
+#include "pc_gl_direct_world_r792.h"
+#if defined(__linux__)
+#include "pc_gl_menu_r807.h"
+#endif
+#endif
 #endif
 #include <math.h>
 #include <stdint.h>
@@ -146,7 +190,7 @@ static int map_maker_stem_valid(const char *stem);
 #define AVP_JS_MAX_AXES 16
 #define AVP_JS_MAX_BUTTONS 32
 #define AVP_JS_MAX_DEVICES 16
-#define AVP_MENU_ITEMS 205
+#define AVP_MENU_ITEMS 218
 #define AVP_QUICK_TURN_SLOTS 4
 #define AVP_MOUSE_ACTIONS 11
 #define AVP_MM_ACTIONS 23
@@ -160,12 +204,17 @@ static const char *const mm_action_names[AVP_MM_ACTIONS]={
     "Rotate Panel Counter-Clockwise", "Rotate Panel Clockwise"};
 #include "game_micro_optimization.h"
 #include "../../game_micro_optimization/scanline_fast.h"
+#include "pc_prepared_scanlines_r747.h"
+#include "pc_gl_frontend_scale_r746.h"
+#include "pc_gl_reference_policy_r782.h"
+#include "../../game_micro_optimization/gameplay_fade_r750.h"
 #ifndef _WIN32
 #include "../../../new/game_micro_optimization/x11_fps_tile.h"
 #include "../../../new/game_micro_optimization/frame_copy_fast.h"
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
+#include "../../../new/game_micro_optimization/gameplay_fade_r623.h"
+#include "../../../new/game_micro_optimization/frame_copy_policy_r621.h"
+#include "../../../new/game_micro_optimization/fullscreen_scale_r613.h"
 #include "../../../new/game_micro_optimization/presentation_fast.h"
-#endif
 #endif
 #include "map_maker.h"
 static int map_maker_file_valid(const AvpMapMaker *owner,const char *stem);
@@ -183,17 +232,18 @@ enum {MENU_ROOT, MENU_CONTROLS, MENU_GAMEPAD, MENU_KEYS, MENU_MOUSE, MENU_CHEATS
       MENU_KEYS_PC, MENU_KEYS_FRONTEND, MENU_MOUSE_SETTINGS, MENU_MOUSE_BINDINGS,
       MENU_ENHANCEMENTS, MENU_VIDEO, MENU_FILTERING, MENU_POST_PROCESSING, MENU_VIGNETTE, MENU_SCANLINES, MENU_VR_HEADSET, MENU_AUDIO, MENU_MAP_MAKER, MENU_MM_BINDINGS, MENU_MM_KEYS, MENU_MM_MOUSE, MENU_MM_PAD,
       MENU_CHEATS_ORIGINAL, MENU_CHEATS_NEW, MENU_CHEATS_FUJI,
-      MENU_CHEATS_BANANA, MENU_CHEATS_GPS, MENU_CHEATS_LEVEL, MENU_DEBUG, MENU_MODIFIERS, MENU_ENEMY_STATS
+      MENU_CHEATS_BANANA, MENU_CHEATS_GPS, MENU_CHEATS_LEVEL, MENU_DEBUG, MENU_MODIFIERS, MENU_ENEMY_STATS, MENU_DIAGNOSTICS
 #ifdef AVP_LOCAL_MULTIPLAYER
       ,MENU_PLAYER_OPTIONS, MENU_MP_PREFERENCES, MENU_MP_CONTROLS
 #endif
 };
 
 typedef struct AvpPcSettings {
+    unsigned diagnostic_mask_r840;
     int smooth_presentation;
     unsigned presentation_hz; /* PC rasterization only, validated against 21 host rates. */
     int show_fps; /* host presentation frame counter; off by default. */
-    int renderer_requested; /* R320 Vulkan intent; active backend remains Software. */
+    int renderer_requested; /* 0 Software, 1 Vulkan (legacy hardware), 2 OpenGL. */
     char vulkan_gpu_key[AVP_VK_GPU_KEY_LENGTH]; /* empty = Automatic */
     int video_vsync; /* host-only VBlank wait, off by default; requires backend support. */
     AvpPcScanlines scanlines;
@@ -223,10 +273,12 @@ typedef struct AvpPcSettings {
     unsigned anisotropic_filter; /* 0 disabled / 2 / 4 / 8 / 16 software taps. */
     unsigned char filter_target[AVP_FILTER_TARGET_COUNT];
     int high_resolution_automap; /* R304 standalone, defaults OFF. */
+    int high_resolution_motion_tracker; /* R848 native-resolution tracker geometry, defaults off. */
     int high_resolution_tracker_blips; /* Marine scanner contacts only. */
     int high_resolution_predator_awa; /* Predator waveform output resolution. */
     unsigned predator_awa_detail; /* 0 Jaguar, 1 2x, 2 4x, 3 8x interpolation. */
     unsigned video_aspect; /* 0 4:3, 1 16:9, 2 16:10, 3 21:9, 4 32:9 */
+    int widescreen_hud; /* R850: independent of high-resolution textures */
     unsigned video_window_mode; /* 0 windowed, 1 borderless, 2 fullscreen */
     unsigned video_window_width,video_window_height; /* remembered windowed client dimensions */
     unsigned video_refresh; /* 0 = desktop default, otherwise validated monitor Hz */
@@ -242,6 +294,7 @@ typedef struct AvpPcSettings {
     int persistent_hazard_health;
     int generator_blast_radius;
     int crawl_death_interrupt;
+    int queen_kill_score; /* opt-in; original Queen deaths award no score */
     unsigned enemy_number_multiplier;
     int vent_facehuggers;
     int facehugger_instant_death;
@@ -300,11 +353,21 @@ struct AvpPcVideo {
 #ifndef _WIN32
     AvpPcIdleInhibit *idle_inhibit;
     int idle_window_mapped, idle_window_focused;
+    /* Opt-in, per-window diagnostic. Disabled in ordinary runs. */
+    int fullscreen_trace_enabled,fullscreen_trace_active;
+    unsigned fullscreen_trace_frames,fullscreen_trace_mode,fullscreen_trace_vsync;
+    unsigned fullscreen_trace_w,fullscreen_trace_h,fullscreen_trace_rw,fullscreen_trace_rh;
+    uint64_t fullscreen_trace_scale,fullscreen_trace_scan;
+    uint64_t fullscreen_trace_sum[4],fullscreen_trace_max[4];
+    uint64_t fullscreen_trace_shm,fullscreen_trace_vblank;
+    uint64_t fullscreen_trace_wait_sum[2],fullscreen_trace_wait_max[2];
+    unsigned fullscreen_trace_shm_barriers,fullscreen_trace_batch_barriers;
 #endif
     AvpJaguarFramebuffer fb,world_fb;
     AvpNewPauseView pause_view;
     AvpPcVignetteMask vignette_masks[4]; /* cached per local viewport / VR eye */
     AvpJaguarFramebuffer vr_eye_fb; /* PC-only temporary, reused sequentially for both eyes */
+    AvpJaguarFramebuffer vr_left_fb; /* R784: retain left eye for GPU composition/fallback */
     int vr_preview_yaw_deg; /* temporary display-only desktop look test, not game aim */
     float vr_preview_yaw_residual; /* fractional Ctrl+Mouse preview motion */
     int vr_screenshot_requested;
@@ -323,6 +386,7 @@ struct AvpPcVideo {
      * from VDB (title row 0); rows 0..13 keep the established +14 frontend
      * coordinate space.  Gameplay keeps the 320x228 fb. */
     AvpJaguarFramebuffer frontend_fb;
+    AvpPcMenuR872 hi_res_menu_r872;
     AvpPcTitleNative *title_native;
     int title_native_started;
     int presenting_frontend;
@@ -343,6 +407,10 @@ struct AvpPcVideo {
     uint32_t *shm_pixels[2];
     int shm_busy[2],shm_double_buffered,shm_completion_type;
     unsigned shm_write_slot;
+#ifndef _WIN32
+    AvpVoidDuplicateR599 void_duplicate;
+    unsigned void_duplicate_skips;
+#endif
 #endif
     unsigned win_w,win_h,present_w,present_h;
     int video_switch_pending;
@@ -387,6 +455,9 @@ struct AvpPcVideo {
     unsigned local_mp_dm_score_kills[AVP_LOCAL_MP_MAX_ACTORS];
     unsigned local_mp_dm_score_deaths[AVP_LOCAL_MP_MAX_ACTORS];
     uint64_t local_mp_dm_score_tick;
+    unsigned dm_result_phase_r898,dm_result_done_r898,dm_result_page_r898,dm_result_pad_held_r898;
+    unsigned dm_result_frags_r898[AVP_LOCAL_MP_MAX_ACTORS][AVP_LOCAL_MP_MAX_ACTORS];
+    unsigned dm_result_uncredited_r898[AVP_LOCAL_MP_MAX_ACTORS];
     unsigned local_mp_spy_subject[AVP_LOCAL_MP_MAX_PLAYERS];
     unsigned local_mp_spy_kills[AVP_LOCAL_MP_MAX_PLAYERS];
     unsigned local_mp_spy_deaths[AVP_LOCAL_MP_MAX_PLAYERS];
@@ -403,10 +474,13 @@ struct AvpPcVideo {
     unsigned pending_actions,quick_turn_pending; int infinite_health,infinite_ammo,freeze_enemies,tracker_cheat;
     int show_enemies_on_map; /* RE41 R227 session-only PC cheat. */
     int cheat_invincibility[4]; /* New cheat, independent of Original modes. */
+    int cheat_rapid_fire[4];
     int cheat_double_movement[4]; /* R466: 0..3 = 1x..4x, human P1-P4 only; never saved. */
     /* Session-only retail cheat switches. None are persisted in settings.cfg. */
     unsigned cheat_target; /* 0=P1 (default), 1..3=P2..P4; F12-only. */
     int cheat_level_is_new;
+    int april_available_r877,april_active_r877;
+    unsigned level_choice_r877;
     int custom_browser_mode; /* 0 none, 1 F2, 2 F12 level cheat. */
     char cheat_custom_map_stem[96];
     int orig_fuji[4],orig_banana[4],orig_position[4],orig_god[4];
@@ -416,11 +490,81 @@ struct AvpPcVideo {
     unsigned orig_species[4],orig_weapons[4];
     int orig_tracker[4],orig_actor_valid[4];
     int attacks_disabled,facehug_attach_disabled,kill_type_choice;
+    unsigned spawn_enemy_choice_r898,spawn_enemy_queued_r898[4];
     AvpPcSettings cfg; char settings_path[512];
     AvpVulkanDevices vulkan_devices; /* device enumeration and GPU selection */
+#ifdef AVP_GL_PRESENT_BUILD
+    AvpGLPresent gl_present;
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    AvpGLWorld gl_world;
+    AvpWorldScenePacket gl_scene,gl_previous_scene;
+#ifdef AVP_GL_DIRECT_BUILD
+    AvpWorldScenePacket gl_direct_scene;
+#if defined(__linux__)
+    AvpGLMenuR807 gl_menu_r807;
+#endif
+#ifdef AVP_LOCAL_MULTIPLAYER
+    unsigned gl_mp_attempt_r805,gl_mp_drawn_r805;
+    unsigned gl_mp_fade_r806[AVP_LOCAL_MP_MAX_PLAYERS][2];
+    unsigned gl_mp_notice_r842[AVP_LOCAL_MP_MAX_PLAYERS][3];
+    uint64_t gl_mp_notice_draws_r842;
+    uint64_t gl_mp_panel_draws_r806,gl_mp_fade_draws_r806;
+    uint64_t gl_mp_frames_r805,gl_mp_fallbacks_r805;
+#endif
+    AvpGLDirectCacheR792 gl_direct;
+    AvpGLDirectBankR798 gl_direct_bank;
+    AvpVkPackedArtCache gl_direct_art_cache_r820;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    /* View zero shares the ordinary direct path; other views retain their
+     * own artwork/commands so split-screen doesn't thrash texture arrays. */
+    AvpGLDirectCacheR792 gl_mp_direct_r806[AVP_LOCAL_MP_MAX_PLAYERS-1];
+    AvpGLDirectBankR798 gl_mp_bank_r806[AVP_LOCAL_MP_MAX_PLAYERS-1];
+#endif
+    uint64_t gl_direct_ok,gl_direct_rejected,gl_direct_cpu_ns,gl_direct_skips,gl_direct_gameplay_ok;
+    uint64_t gl_level_profile_views,gl_level_ray_ns,gl_level_prepare_ns;
+    uint64_t gl_reject_ns_r826,gl_reject_max_r826,gl_reject_slow_r826;
+    uint64_t gl_spike_max_r823,gl_spike_count_r823,gl_spike_upload_r823,gl_spike_hud_r823;
+    uint64_t gl_direct_blocks[10],gl_direct_art_move_bytes;
+    uint64_t gl_direct_view_blocks[12];
+    unsigned gl_direct_last_view_mask;
+    int gl_direct_last_gameplay,gl_direct_last_reason,gl_direct_last_play_result;
+    AvpGLWorldEffects gl_last_modal_effects_r835;
+    int gl_last_modal_valid_r835,gl_terminal_closed_r835;
+    unsigned gl_last_modal_w_r835,gl_last_modal_h_r835;
+    uint64_t gl_modal_captures_r835,gl_modal_fades_r835,gl_modal_pauses_r835,gl_modal_terminals_r835;
+    uint32_t *gl_terminal_packet_r837;
+    uint32_t *gl_direct_hud;
+    AvpJaguarFramebuffer gl_hud_compat_r821;
+    AvpTrackerTapeR824 gl_tracker_r824;uint64_t gl_tracker_frames_r824,gl_tracker_bytes_r824,gl_map_frames_r826,gl_scope_frames_r827,gl_combined_map_frames_r841;
+    uint64_t gl_hud_compat_frames_r821,gl_hud_compat_bytes_r821,gl_hud_compat_ns_r821,gl_fp_rgba_frames_r822;
+    const char *gl_hud_compat_reason_r821;
+    int gl_hud_compat_last_r821;
+#endif
+    uint64_t gl_tape_reuses,gl_tape_builds,gl_parity_reuses,gl_parity_full;
+    uint64_t gl_depth_serial,gl_raster_reuses,gl_raster_audits,gl_raster_audit_errors;
+    uint64_t gl_cpu_output_skips,gl_cpu_output_bytes,gl_cpu_output_recoveries;
+    int gl_raster_micro,gl_raster_hires,gl_raster_prototype;
+    unsigned gl_raster_prototype_panels;
+    AvpVkLayeredFrame gl_layered;
+    AvpVkPackedArtCache gl_art_cache;
+    AvpHybridOverlay gl_overlay;
+    int gl_world_pending,gl_world_active,gl_world_disabled;
+    int gl_complete_pending; /* current live maze render only */
+    uint64_t gl_complete_frames,gl_complete_skips,gl_filtered_capture_skips;
+    AvpGLWorldEffects gl_world_effects;
+    AvpDamagePresentationBlend gl_world_clut;
+    unsigned gl_world_rejected,gl_world_verified,gl_world_clut_frames;
+    unsigned gl_world_reasons[4];
+#endif
+#endif
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     AvpVkWsiGameplayContext *hybrid_wsi; /* borrows game's Display/Window */
-    AvpWorldScenePacket hybrid_scene; /* source rays captured in CPU world pass */
+    AvpWorldScenePacket hybrid_scene,hybrid_previous_scene;
+    AvpVkPackedArtCache hybrid_art_cache;
+    uint64_t hybrid_tape_serial,hybrid_tape_reuses,hybrid_parity_reuses;
+    uint64_t hybrid_depth_serial,hybrid_raster_reuses;
+    int hybrid_raster_micro,hybrid_raster_hires,hybrid_raster_prototype;
+    unsigned hybrid_raster_prototype_panels;
     AvpWorldScenePacket hybrid_direct_scene; /* separate ray-only GPU-world source */
     int hybrid_direct_rays_enabled; /* developer seam; normal gameplay unchanged */
     unsigned hybrid_direct_rays_ok,hybrid_direct_rays_rejected;
@@ -461,6 +605,7 @@ struct AvpPcVideo {
     AvpPcPrototypeTextures prototype_textures;
     AvpPcHiResTextures hi_res_texture_pack;
     AvpPcHiResSprites hi_res_sprite_pack;
+    unsigned char wide_hud_loaded_r858; /* Defer 427x200 assets until gameplay. */
 #ifdef AVP_LOCAL_MULTIPLAYER
     AvpLocalMpSetup local_mp;
     AvpLocalMpSetup local_mp_runtime_setup;
@@ -477,13 +622,13 @@ struct AvpPcVideo {
     unsigned local_mp_cursor;
     unsigned local_mp_page; /* F2 root/Bots/Modifiers/Options/Spycam */
     unsigned local_mp_spy_bind_player; /* F2 Spycam P1-P4 binding target */
-    unsigned local_mp_snapshot_level[AVP_LOCAL_MP_MAX_PLAYERS]; /* door history map identity */
-    unsigned local_mp_render_level[AVP_LOCAL_MP_MAX_PLAYERS]; /* actual displayed map */
+    unsigned local_mp_render_level[AVP_LOCAL_MP_MAX_PLAYERS]; /* owner map, not spy subject */
     struct {
         s32 wep_x,wep_y;
         s16 overlay_id,overlay_species,overlay_weapon,swing_x,swing_y;
         unsigned char swing_enabled;
-        u8 overlay_visible,valid;
+        u8 overlay_visible;
+        AvpMpSpyPoseStamp stamp;
         AvpDamagePresentationSample damage;
     } local_mp_spy_weapon[AVP_LOCAL_MP_MAX_ACTORS];
     /* Per-viewport crosshair sway follows the same interpolated pose as the
@@ -527,9 +672,7 @@ struct AvpPcVideo {
     Window hybrid_fps_window;
     Pixmap host_fps_pixmap;
     AvpMicroFpsTile micro_fps_tile;
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
-    AvpMicroTitleCache micro_title_cache;
-#endif
+    AvpMicroTitleCache micro_title_cache; /* R596: both Linux compilers; avoid redundant WM property notifications. */
     int hybrid_fps_visible;
     int hybrid_fps_passthrough_unavailable;
 #ifdef AVP_LOCAL_MULTIPLAYER
@@ -568,6 +711,9 @@ static void avp_pc_hybrid_wsi_close(AvpPcVideo *v)
     if(!v)return;
     avp_vk_wsi_gameplay_suspend(v->hybrid_wsi);
     avp_vk_layered_frame_dispose(&v->hybrid_layered);
+    avp_vk_packed_art_cache_dispose(&v->hybrid_art_cache);
+    avp_world_scene_destroy(&v->hybrid_previous_scene);
+    v->hybrid_depth_serial=0;
     avp_world_scene_destroy(&v->hybrid_scene);
     avp_world_scene_destroy(&v->hybrid_direct_scene);
     avp_hybrid_overlay_invalidate(&v->hybrid_overlay);
@@ -591,7 +737,7 @@ static void avp_pc_hybrid_wsi_configure(AvpPcVideo *v,int preference_changed)
         v->hybrid_last_block=AVP_HYBRID_FRAME_READY;
         v->hybrid_block_log_count=0;
     }
-    if(!v->cfg.renderer_requested || !v->dpy || !v->win ||
+    if(v->cfg.renderer_requested!=1 || !v->dpy || !v->win ||
        !v->win_w || !v->win_h || v->hybrid_wsi_attempted)return;
     v->hybrid_wsi_attempted=1;
     if(v->hybrid_wsi){
@@ -603,10 +749,10 @@ static void avp_pc_hybrid_wsi_configure(AvpPcVideo *v,int preference_changed)
             v->win_w,v->win_h,v->cfg.vulkan_gpu_key,v->cfg.video_vsync,&report);
     }
     if(!avp_vk_wsi_gameplay_ready(v->hybrid_wsi)){
-        fprintf(stderr,"[Hybrid Vulkan] GPU WSI unavailable: %s; Software remains active.\n",report.detail);
+        diag_video_printf_r840("[Hybrid Vulkan] GPU WSI unavailable: %s; Software remains active.\n",report.detail);
         return;
     }
-    fprintf(stderr,"[Hybrid Vulkan] Persistent same-window WSI prepared (%s; %ux%u); Software remains active pending GPU/overlay composition.\n",
+    diag_video_printf_r840("[Hybrid Vulkan] Persistent same-window WSI prepared (%s; %ux%u); Software remains active pending GPU/overlay composition.\n",
         report.device_name,report.width,report.height);
 }
 /* R359: never recreate for every frame. Window changes can invalidate Vulkan
@@ -616,9 +762,9 @@ static void avp_pc_hybrid_wsi_on_resize(AvpPcVideo *v)
 {
     AvpVkWsiSmoke report={0};
     if(!v || !avp_vk_wsi_gameplay_ready(v->hybrid_wsi) ||
-       !v->cfg.renderer_requested)return;
+       v->cfg.renderer_requested!=1)return;
     if(!avp_vk_wsi_gameplay_resize(v->hybrid_wsi,v->win_w,v->win_h,&report)){
-        fprintf(stderr,"[Hybrid Vulkan] Swapchain resize failed: %s; Software remains active.\n",report.detail);
+        diag_video_printf_r840("[Hybrid Vulkan] Swapchain resize failed: %s; Software remains active.\n",report.detail);
         avp_pc_hybrid_wsi_close(v);
         v->hybrid_wsi_attempted=1; /* next explicit change may retry */
     }
@@ -633,11 +779,11 @@ static void avp_pc_hybrid_block_report(AvpPcVideo *v,AvpHybridFrameBlock why)
         v->hybrid_last_block=why;
         return;
     }
-    if(!v->cfg.renderer_requested)return;
+    if(v->cfg.renderer_requested!=1)return;
     if(v->hybrid_last_block==why)return;
     v->hybrid_last_block=why;
     if(v->hybrid_block_log_count++>=24u)return;
-    fprintf(stderr,"[Hybrid Vulkan] No gameplay GPU frame: %s; original Software frame shown.\n",
+    diag_video_printf_r840("[Hybrid Vulkan] No gameplay GPU frame: %s; original Software frame shown.\n",
         avp_hybrid_frame_block_detail(why));
 }
 static AvpHybridFrameBlock avp_pc_hybrid_fast_gate(const AvpPcVideo *v,
@@ -645,7 +791,7 @@ static AvpHybridFrameBlock avp_pc_hybrid_fast_gate(const AvpPcVideo *v,
 {
     AvpHybridFrameConditions c={0};
     if(!v)return AVP_HYBRID_FRAME_VIEWPORT;
-    c.requested=v->cfg.renderer_requested;
+    c.requested=v->cfg.renderer_requested==1;
     c.wsi_ready=avp_vk_wsi_gameplay_ready(v->hybrid_wsi);
     c.menu_open=v->menu_open;
     c.frontend=v->presenting_frontend;
@@ -655,6 +801,7 @@ static AvpHybridFrameBlock avp_pc_hybrid_fast_gate(const AvpPcVideo *v,
     c.vr_preview=v->cfg.vr_sbs_preview;
     c.crosshair_overlay=v->cfg.crosshair_enabled&&!map_on;
     c.vignette=v->cfg.vignette_enabled&&v->cfg.vignette_strength;
+    c.gpu_vignette=1;
     c.viewport_width=v->present_w;c.viewport_height=v->present_h;
     c.window_width=v->win_w;c.window_height=v->win_h;
     return avp_hybrid_frame_gate(&c);
@@ -696,12 +843,16 @@ static int avp_pc_hybrid_preflight(AvpPcVideo *v)
  * Neither ray/texture data nor a CPU framebuffer is yet submitted to Vulkan. */
 static int avp_pc_hybrid_scene_ensure(AvpPcVideo *v,unsigned w,unsigned h)
 {
-    if(!v || !avp_vk_wsi_gameplay_ready(v->hybrid_wsi) || !v->cfg.renderer_requested ||
+    if(!v || !avp_vk_wsi_gameplay_ready(v->hybrid_wsi) || v->cfg.renderer_requested!=1 ||
        !w || !h)return 0;
     if(v->hybrid_scene.width!=w || v->hybrid_scene.height!=h){
-        avp_vk_layered_frame_dispose(&v->hybrid_layered);
+        if(v->hybrid_previous_scene.width!=w || v->hybrid_previous_scene.height!=h){
+            avp_vk_layered_frame_dispose(&v->hybrid_layered);
+            avp_world_scene_destroy(&v->hybrid_previous_scene);
+            v->hybrid_depth_serial=0;
+        }
         avp_world_scene_destroy(&v->hybrid_scene);
-    avp_world_scene_destroy(&v->hybrid_direct_scene);
+        avp_world_scene_destroy(&v->hybrid_direct_scene);
         avp_hybrid_overlay_invalidate(&v->hybrid_overlay);
         v->hybrid_overlay_ready=0;
         v->hybrid_scene_ready=0;
@@ -715,6 +866,52 @@ static int avp_pc_hybrid_scene_ensure(AvpPcVideo *v,unsigned w,unsigned h)
  * whose independent original texture/layer oracle exactly matches the world
  * that the original game just drew, before actor/weapon/HUD composition.
  * Source RGB is never uploaded to Vulkan: it exists here solely as a gate. */
+/* R780: reuse the same exact source/depth proof as OpenGL, never a camera
+ * hash. Debug direct-ray experiments and full validation opt out. */
+static int avp_pc_hybrid_reuse_allowed(const AvpPcVideo *v)
+{
+    const char *mode=getenv("AVP_VULKAN_TAPE_REUSE");
+    const char *audit=getenv("AVP_HYBRID_FULL_VALIDATE");
+    return !v->hybrid_direct_rays_enabled && (!mode||strcmp(mode,"0")) &&
+        (!audit||strcmp(audit,"1"));
+}
+static int avp_pc_hybrid_raster_allowed(const AvpPcVideo *v)
+{
+    const char *mode=getenv("AVP_VULKAN_RASTER_REUSE");
+    return avp_pc_hybrid_reuse_allowed(v) && (!mode||strcmp(mode,"0")) &&
+        (!(v->gpu.host_filter_mask&(1u<<AVP_FILTER_GEOMETRY)) ||
+         (!v->gpu.host_filter_mode&&v->gpu.host_aniso<=1u));
+}
+static int avp_pc_hybrid_raster_restore(void *opaque,AvpWorldScenePacket *scene,
+    AvpJaguarFramebuffer *fb,const AvpAvpGpuState *state)
+{
+    AvpPcVideo *v=opaque;
+    if(!avp_pc_hybrid_raster_allowed(v)||state!=&v->gpu||!v->hybrid_depth_serial||
+       state->host_world_render_serial-1u!=v->hybrid_depth_serial||
+       v->hybrid_raster_micro!=state->host_game_micro_optimization||
+       v->hybrid_raster_hires!=!!v->cfg.hi_res_textures||
+       v->hybrid_raster_prototype!=!!v->cfg.prototype_texture_restoration||
+       v->hybrid_raster_prototype_panels!=v->prototype_textures.applied)return 0;
+    return avp_vk_layered_frame_restore_world_exact(&v->hybrid_layered,
+        &v->hybrid_previous_scene,scene,state,fb->pixels,(size_t)fb->width*fb->height);
+}
+static int avp_pc_hybrid_tape_prepare(AvpPcVideo *v,const AvpWorldScenePacket *scene)
+{
+    if(avp_pc_hybrid_reuse_allowed(v) && avp_vk_layered_frame_reuse_exact(
+       &v->hybrid_layered,&v->hybrid_previous_scene,scene,&v->gpu)){
+        v->hybrid_tape_reuses++;return 1;
+    }
+    avp_vk_layered_frame_dispose(&v->hybrid_layered);
+    if(!avp_vk_layered_frame_build_cached(scene,&v->gpu,&v->hybrid_layered,
+        &v->hybrid_art_cache))return 0;
+    /* Monotonic identity: zero disables upload reuse; never wrap/recycle. */
+    if(v->hybrid_tape_serial!=UINT64_MAX)v->hybrid_tape_serial++;
+    if(scene==&v->hybrid_scene){
+        AvpWorldScenePacket old=v->hybrid_previous_scene;
+        v->hybrid_previous_scene=v->hybrid_scene;v->hybrid_scene=old;
+    }else avp_world_scene_invalidate(&v->hybrid_previous_scene);
+    return 1;
+}
 static int avp_pc_hybrid_verify_source_world(AvpPcVideo *v)
 {
     uint32_t errors=UINT32_MAX;
@@ -725,18 +922,24 @@ static int avp_pc_hybrid_verify_source_world(AvpPcVideo *v)
      * comparison. Previous path generated an additional full RGBA buffer,
      * copied it, then scanned all pixels a second time. This performs the
      * SAME full exact-color/alpha check with no intermediate framebuffer. */
-    match=avp_vk_layered_frame_validated_tape_matches_world(&v->hybrid_layered,
-       v->hybrid_overlay.world,v->hybrid_overlay.width,
-       v->hybrid_overlay.width,v->hybrid_overlay.height,&errors);
+    int reused=0;
+    if(avp_pc_hybrid_reuse_allowed(v))
+        match=avp_vk_layered_frame_cached_world_matches(&v->hybrid_layered,
+            v->hybrid_overlay.world,v->hybrid_overlay.width,
+            v->hybrid_overlay.width,v->hybrid_overlay.height,&errors,&reused);
+    else match=avp_vk_layered_frame_validated_tape_matches_world(&v->hybrid_layered,
+        v->hybrid_overlay.world,v->hybrid_overlay.width,
+        v->hybrid_overlay.width,v->hybrid_overlay.height,&errors);
+    if(reused)v->hybrid_parity_reuses++;
     if(!match && v->hybrid_parity_failures++==0u)
-        fprintf(stderr,"[Hybrid Vulkan] First source/world parity mismatch (%u pixels); Software fallback preserved.\n",errors);
+        diag_video_printf_r840("[Hybrid Vulkan] First source/world parity mismatch (%u pixels); Software fallback preserved.\n",errors);
     return match;
 }
 
 /* Only complete supported gameplay frames may take the same-window GPU
  * route. The original full Software frame is always available if this fails.
  * Menus, title, X11 overlays, fades, and special presentation use Software. */
-static int avp_pc_hybrid_try_present(AvpPcVideo *v,int show_status)
+static int avp_pc_hybrid_try_present(AvpPcVideo *v,int show_status,const AvpHybridPostFx *effects)
 {
     AvpVkWsiSmoke report={0};
     AvpHybridFrameBlock block;
@@ -767,10 +970,11 @@ static int avp_pc_hybrid_try_present(AvpPcVideo *v,int show_status)
     }
     if(!avp_vk_wsi_gameplay_present_hybrid(v->hybrid_wsi,&v->hybrid_layered,
         &v->hybrid_overlay,v->present_w,v->present_h,
+        avp_pc_hybrid_reuse_allowed(v)&&v->hybrid_tape_serial!=UINT64_MAX?v->hybrid_tape_serial:0,
         v->hybrid_shaders.vertex,v->hybrid_shaders.world,
-        v->hybrid_shaders.foreground,&v->cfg.scanlines,&report)){
+        v->hybrid_shaders.foreground,&v->cfg.scanlines,effects,&report)){
         if(avp_vk_wsi_gameplay_rebuild_pending(v->hybrid_wsi))return 0;
-        fprintf(stderr,"[Hybrid Vulkan] Game-window draw unavailable: %s; complete Software fallback.\n",report.detail);
+        diag_video_printf_r840("[Hybrid Vulkan] Game-window draw unavailable: %s; complete Software fallback.\n",report.detail);
         avp_pc_hybrid_wsi_close(v);
         v->hybrid_wsi_attempted=1;
         return 0;
@@ -779,13 +983,13 @@ static int avp_pc_hybrid_try_present(AvpPcVideo *v,int show_status)
     v->hybrid_present_active=1;
     v->hybrid_frames_presented++;
     if(v->hybrid_frames_presented==1u)
-        fprintf(stderr,"[Hybrid Vulkan] First source-world + actor/HUD GPU frame accepted in game window (%ux%u).\n",report.width,report.height);
+        diag_video_printf_r840("[Hybrid Vulkan] First source-world + actor/HUD GPU frame accepted in game window (%ux%u).\n",report.width,report.height);
     return 1;
 }
 #endif
 
-static int pc_x_error(Display*d,XErrorEvent*e){char buf[256];XGetErrorText(d,e->error_code,buf,sizeof(buf));fprintf(stderr,"X11 error: code=%u request=%u minor=%u resource=0x%lx: %s\n",e->error_code,e->request_code,e->minor_code,e->resourceid,buf);fflush(stderr);return 0;}
-static int pc_x_io_error(Display*d){(void)d;fprintf(stderr,"Display I/O error\n");fflush(stderr);
+static int pc_x_error(Display*d,XErrorEvent*e){char buf[256];XGetErrorText(d,e->error_code,buf,sizeof(buf));diag_video_printf_r840("X11 error: code=%u request=%u minor=%u resource=0x%lx: %s\n",e->error_code,e->request_code,e->minor_code,e->resourceid,buf);fflush(stderr);return 0;}
+static int pc_x_io_error(Display*d){(void)d;diag_video_printf_r840("Display I/O error\n");fflush(stderr);
 #ifdef _WIN32
     ExitProcess(111);
 #else
@@ -801,6 +1005,7 @@ static int pc_x_io_error(Display*d){(void)d;fprintf(stderr,"Display I/O error\n"
  * This is fully disabled in the original direct XShm path when V-Sync is Off.
  * XPresent is optional, loaded at runtime (no new Linux build dependency). */
 #ifndef _WIN32
+#include "pc_x11_present_r597.h"
 #define AVP_PRESENT_IDLE_NOTIFY 2
 #define AVP_PRESENT_IDLE_MASK (1u << AVP_PRESENT_IDLE_NOTIFY)
 #define AVP_PRESENT_OPTION_COPY 2u
@@ -815,7 +1020,11 @@ static Bool avp_present_idle_predicate(Display *dpy,XEvent *event,XPointer data)
 static void avp_present_init(AvpPcVideo *v)
 {
     int opcode=0,event_base=0,error_base=0;
-    v->present_library=dlopen("libXpresent.so.1",RTLD_NOW|RTLD_LOCAL);
+    /* XPresent registers Xlib display-close hooks, even after a failed
+     * extension query. Keep the single loader reference for process life. */
+    static void *present_lib_r822;static int present_tried_r822;
+    if(!present_tried_r822){present_tried_r822=1;present_lib_r822=dlopen("libXpresent.so.1",RTLD_NOW|RTLD_LOCAL);}
+    v->present_library=present_lib_r822;
     if(!v->present_library)return;
 #define LOAD_PRESENT_SYMBOL(dst,name) (*(void **)(&(dst))=dlsym(v->present_library,(name)))
     LOAD_PRESENT_SYMBOL(v->present_query_extension,"XPresentQueryExtension");
@@ -826,12 +1035,12 @@ static void avp_present_init(AvpPcVideo *v)
     if(!v->present_query_extension||!v->present_select_input||
        !v->present_free_input||!v->present_pixmap||
        !v->present_query_extension(v->dpy,&opcode,&event_base,&error_base)){
-        dlclose(v->present_library);v->present_library=NULL;
+        v->present_library=NULL;
         v->present_pixmap=NULL;return;
     }
     v->present_opcode=opcode;
     v->present_event_id=v->present_select_input(v->dpy,v->win,AVP_PRESENT_IDLE_MASK);
-    if(!v->present_event_id){dlclose(v->present_library);v->present_library=NULL;
+    if(!v->present_event_id){v->present_library=NULL;
         v->present_pixmap=NULL;}
 }
 static void avp_present_shutdown(AvpPcVideo *v)
@@ -839,7 +1048,7 @@ static void avp_present_shutdown(AvpPcVideo *v)
     if(v->present_library){
         if(v->dpy&&v->win&&v->present_event_id)
             v->present_free_input(v->dpy,v->win,v->present_event_id);
-        dlclose(v->present_library);v->present_library=NULL;
+        v->present_library=NULL;
     }
 }
 static int avp_present_available(const AvpPcVideo *v)
@@ -855,7 +1064,15 @@ static void avp_present_wait_vblank(AvpPcVideo *v)
     XFlush(v->dpy);
     /* This idle notification guarantees the pixmap may be reused safely.
      * XIfEvent leaves input/window events queued for the normal event loop. */
-    XIfEvent(v->dpy,&event,avp_present_idle_predicate,(XPointer)v);
+    if(avp_x11_wait_event_r597(v->dpy,&event,avp_present_idle_predicate,(XPointer)v,250u))return;
+    /* XSync cannot prove Present scanout completion. Disable this optional
+     * path for the session and retire the uncertain pixmap. Preserve the
+     * configured V-Sync preference for the next launch. */
+    v->present_free_input(v->dpy,v->win,v->present_event_id);
+    v->present_event_id=0;
+    v->backbuf=avp_x11_retire_present_r597(v->dpy,v->win,v->gc,v->backbuf,
+        v->win_w,v->win_h,(unsigned)DefaultDepth(v->dpy,v->screen));
+    diag_video_printf_r840("[Software X11] Present idle timeout; V-Sync unavailable for this session; retired backbuffer.\n");
 }
 #else
 /* Software Win32/GDI frontend: DwmFlush waits for the Desktop Window
@@ -879,12 +1096,41 @@ static void avp_present_wait_vblank(AvpPcVideo *v)
     AvpDwmFlushFn fn=avp_dwm_flush_fn();(void)v;if(fn)(void)fn();
 }
 #endif
+static void diag_snapshot_r840(const AvpPcVideo *v,uint64_t now){
+    AvpDiagR840 *d=&pc_diag_r840;
+    if(!d->file)return;
+    avp_diag_record_r840(d,DIAG_RENDER,now,"[Renderer snapshot] requested=%d window=%ux%u vsync=%d smooth=%d presentation_hz=%u\n",v->cfg.renderer_requested,v->win_w,v->win_h,v->cfg.video_vsync,v->cfg.smooth_presentation,v->cfg.presentation_hz);
+#ifdef AVP_GL_PRESENT_BUILD
+    avp_diag_record_r840(d,DIAG_RENDER,now,"[OpenGL snapshot] ready=%d device=%s GL=%d.%d\n",v->gl_present.ready,v->gl_present.device,v->gl_present.gl_major_r820,v->gl_present.gl_minor_r820);
+#endif
+    avp_diag_record_r840(d,DIAG_HUD,now,"[HUD settings] enhanced_map=%d enhanced_tracker=%d full_tracker=%d hatch_completion=%d remembered_map=%d EM=%d thermal=%d IR=%d enhanced_background=%d\n",v->cfg.high_resolution_automap,v->cfg.high_resolution_tracker_blips,v->cfg.high_resolution_motion_tracker,v->cfg.fill_automap_hatch_gaps,v->cfg.remember_automap,v->cfg.enhanced_predator_electromagnetic,v->cfg.enhanced_predator_thermal,v->cfg.enhanced_predator_infrared,v->cfg.enhanced_predator_background);
+    avp_diag_record_r840(d,DIAG_GAME,now,"[Gameplay snapshot] level=%u species=%u enemy_multiplier=%u player_xy=%08x/%08x angle=%u (simulation remains CPU)\n",(unsigned)cur_level,(unsigned)player_type,(unsigned)v->cfg.enemy_number_multiplier,(unsigned)x_pos,(unsigned)y_pos,(unsigned)centre_angle);
+    avp_diag_record_r840(d,DIAG_AUDIO,now,"[Audio settings] channels=%u speaker_mode=%u subwoofers=%u music=%u sfx=%u ambience=%u voice=%u\n",v->cfg.sound_effect_channels,v->cfg.audio_speaker_mode,v->cfg.audio_subwoofers,v->cfg.audio_music_volume,v->cfg.audio_sfx_volume,v->cfg.audio_ambience_volume,v->cfg.audio_voice_volume);
+    avp_diag_record_r840(d,DIAG_ART,now,"[Artwork settings] hi_res=%d prototype=%d world_resolution=%d\n",v->cfg.hi_res_textures,v->cfg.prototype_texture_restoration,v->cfg.high_resolution_world);
+#ifdef AVP_GL_DIRECT_BUILD
+    avp_diag_record_r840(d,DIAG_RENDER,now,"[OpenGL counters cumulative] direct=%llu rejected=%llu skipped=%llu last_result=%d; gates view=%llu filter=%llu context=%llu rays=%llu world=%llu actors=%llu HUD=%llu weapons=%llu draw=%llu effects=%llu\n",(unsigned long long)v->gl_direct_ok,(unsigned long long)v->gl_direct_rejected,(unsigned long long)v->gl_direct_skips,v->gl_direct_last_play_result,(unsigned long long)v->gl_direct_blocks[0],(unsigned long long)v->gl_direct_blocks[1],(unsigned long long)v->gl_direct_blocks[2],(unsigned long long)v->gl_direct_blocks[3],(unsigned long long)v->gl_direct_blocks[4],(unsigned long long)v->gl_direct_blocks[5],(unsigned long long)v->gl_direct_blocks[6],(unsigned long long)v->gl_direct_blocks[7],(unsigned long long)v->gl_direct_blocks[8],(unsigned long long)v->gl_direct_blocks[9]);
+    avp_diag_record_r840(d,DIAG_TIMING,now,"[GPU timing cumulative] direct_views=%llu submit_mean=%.3f ms submit_max=%.3f ms GPU_scenery_mean=%.3f ms rays_mean=%.3f ms prep_mean=%.3f ms reject_max=%.3f ms spikes=%llu\n",(unsigned long long)v->gl_direct_ok,v->gl_direct_ok?v->gl_direct_cpu_ns/1e6/v->gl_direct_ok:0.,v->gl_spike_max_r823/1e6,v->gl_direct.gpu_samples?v->gl_direct.gpu_ns/1e6/v->gl_direct.gpu_samples:0.,v->gl_level_profile_views?v->gl_level_ray_ns/1e6/v->gl_level_profile_views:0.,v->gl_level_profile_views?v->gl_level_prepare_ns/1e6/v->gl_level_profile_views:0.,v->gl_reject_max_r826/1e6,(unsigned long long)v->gl_spike_count_r823);
+    avp_diag_record_r840(d,DIAG_ART,now,"[Artwork counters cumulative] art_uploads=%llu art_bytes=%llu art_reuses=%llu scene_bytes=%llu bank_bytes=%zu array_allocations=%llu layer_updates=%llu mipmaps=%llu\n",(unsigned long long)v->gl_direct.art_uploads,(unsigned long long)v->gl_direct.art_bytes,(unsigned long long)v->gl_direct.art_reuses,(unsigned long long)v->gl_direct.scene_bytes,v->gl_direct_bank.words*4u,(unsigned long long)v->gl_direct.native_array_allocs,(unsigned long long)v->gl_direct.native_layer_updates,(unsigned long long)v->gl_direct.native_mipmap_builds);
+    avp_diag_record_r840(d,DIAG_ART,now,"[Foreground counters] actor_bytes=%llu actor_uploads=%llu weapon_bytes=%llu weapon_uploads=%llu weapon_reuses=%llu weapon_alternate_hits=%llu\n",(unsigned long long)v->gl_direct.foreground_bytes[0],(unsigned long long)v->gl_direct.foreground_uploads[0],(unsigned long long)v->gl_direct.foreground_bytes[1],(unsigned long long)v->gl_direct.foreground_uploads[1],(unsigned long long)v->gl_direct.foreground_reuses[1],(unsigned long long)v->gl_direct.weapon_bank_hits_r842);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    avp_diag_record_r840(d,DIAG_RENDER,now,"[Multiplayer GPU counters] complete_frames=%llu rejected_frames=%llu primary_draws=%llu kill_notice_views=%llu\n",(unsigned long long)v->gl_mp_frames_r805,(unsigned long long)v->gl_mp_fallbacks_r805,(unsigned long long)v->gl_direct.frames,(unsigned long long)v->gl_mp_notice_draws_r842);
+#endif
+    avp_diag_record_r840(d,DIAG_HUD,now,"[HUD counters cumulative] native_bytes=%llu enhanced_bytes=%llu tracker_views=%llu automap_views=%llu combined_map_views=%llu AWA_views=%llu compatibility_views=%llu readback_upload_bytes=%llu mean_compat_ms=%.3f last_compat=%d\n",(unsigned long long)v->gl_world.hud_upload_bytes,(unsigned long long)v->gl_world.tracker_bytes_r826,(unsigned long long)v->gl_tracker_frames_r824,(unsigned long long)v->gl_map_frames_r826,(unsigned long long)v->gl_combined_map_frames_r841,(unsigned long long)v->gl_scope_frames_r827,(unsigned long long)v->gl_hud_compat_frames_r821,(unsigned long long)v->gl_hud_compat_bytes_r821,v->gl_hud_compat_frames_r821?v->gl_hud_compat_ns_r821/1e6/v->gl_hud_compat_frames_r821:0.,v->gl_hud_compat_last_r821);
+    avp_diag_record_r840(d,DIAG_MODAL,now,"[Modal counters cumulative] captures=%llu fades=%llu pauses=%llu terminals=%llu fade_level=%u\n",(unsigned long long)v->gl_modal_captures_r835,(unsigned long long)v->gl_modal_fades_r835,(unsigned long long)v->gl_modal_pauses_r835,(unsigned long long)v->gl_modal_terminals_r835,(unsigned)fade_level);
+#endif
+}
 static void avp_fps_count_host_frame(AvpPcVideo *v)
 {
-    if(v->cfg.show_fps)avp_pc_fps_meter_present(&v->fps_meter,avp_pc_now_ns());
+    if(v->cfg.show_fps||pc_diag_r840.file){
+        uint64_t now=avp_pc_now_ns();
+        if(v->cfg.show_fps)avp_pc_fps_meter_present(&v->fps_meter,now);
+        if(pc_diag_r840.file){avp_diag_frame_r840(&pc_diag_r840,now);
+            if(now-pc_diag_r840.window_ns>=1000000000ull){avp_diag_frame_summary_r840(&pc_diag_r840,now);diag_snapshot_r840(v,now);avp_diag_flush_r840(&pc_diag_r840);}}
+    }
 }
 
 static void settings_defaults(AvpPcSettings*c){memset(c,0,sizeof(*c));
+    c->diagnostic_mask_r840=DIAG_ALL;
     c->enemy_number_multiplier=1;
     c->vent_facehuggers=0;
     c->facehugger_instant_death=0;
@@ -930,12 +1176,15 @@ static int parse_distance_mode(const char *s,int fallback,int choices)
     return end&&end!=s&&!*end&&n>=0&&n<choices?(int)n:fallback;
 }
 static void load_settings(AvpPcVideo*v){FILE*f;char linebuf[256];int keypad_strafe_r241=0;settings_defaults(&v->cfg);
+    avp_prototype_actor_request_r884(AVP_ACTORS_MATCH_R884);
 #ifdef AVP_LOCAL_MULTIPLAYER
     avp_local_mp_defaults(&v->local_mp);
     avp_mp_input_defaults(&v->local_mp_controls);
     v->local_mp_control_player=1;
 #endif
     make_settings_path(v);f=fopen(v->settings_path,"r");if(!f)return;while(fgets(linebuf,sizeof(linebuf),f)){char*k=linebuf,*eq,*val,*nl;while(*k==' '||*k=='\t')k++;if(*k=='#'||*k=='\n'||!*k)continue;eq=strchr(k,'=');if(!eq)continue;*eq=0;val=eq+1;nl=strpbrk(val,"\r\n");if(nl)*nl=0;
+    if(!strcmp(k,"misc.prototype_actor_set")){avp_prototype_actor_request_r884(parse_distance_mode(val,0,AVP_ACTORS_CHOICES_R884));continue;}
+    if(!strcmp(k,"debug.diagnostic_mask")){char *end=NULL;unsigned long n=strtoul(val,&end,0);if(end!=val&&!*end&&n<=DIAG_ALL)v->cfg.diagnostic_mask_r840=(unsigned)n;continue;}
 #ifdef AVP_LOCAL_MULTIPLAYER
         if(avp_mp_input_parse_setting(&v->local_mp_controls,k,val))continue;
         if(!strcmp(k,"local_multiplayer.enabled"))v->local_mp.enabled=(unsigned)parse_bool(val,(int)v->local_mp.enabled);
@@ -943,6 +1192,7 @@ static void load_settings(AvpPcVideo*v){FILE*f;char linebuf[256];int keypad_stra
         else if(!strcmp(k,"local_multiplayer.dm_score_limit"))v->local_mp.dm_score_limit=(unsigned)atoi(val);
         else if(!strcmp(k,"local_multiplayer.dm_time_limit"))v->local_mp.dm_time_limit=(unsigned)atoi(val);
         else if(!strcmp(k,"local_multiplayer.dm_fast_movement"))v->local_mp.dm_fast_movement=(unsigned)parse_bool(val,(int)v->local_mp.dm_fast_movement);
+        else if(!strcmp(k,"local_multiplayer.dm_movement_speed")){unsigned n=(unsigned)atoi(val);if(n>=1u&&n<=4u)v->local_mp.dm_fast_movement=n-1u;}
         else if(!strcmp(k,"local_multiplayer.dm_fast_equip"))v->local_mp.dm_fast_equip=(unsigned)parse_bool(val,(int)v->local_mp.dm_fast_equip);
         else if(!strcmp(k,"local_multiplayer.dm_enemies"))v->local_mp.dm_enemies=(unsigned)parse_bool(val,(int)v->local_mp.dm_enemies);
         else if(!strcmp(k,"local_multiplayer.dm_level"))v->local_mp.dm_level=(unsigned)atoi(val);
@@ -1021,9 +1271,10 @@ static void load_settings(AvpPcVideo*v){FILE*f;char linebuf[256];int keypad_stra
             v->cfg.audio_ambience_on=parse_bool(val,v->cfg.audio_ambience_on);
         else if(!strcmp(k,"audio.ambient_hissing_noises"))
             v->cfg.audio_hissing_on=parse_bool(val,v->cfg.audio_hissing_on);
-        else if(!strcmp(k,"video.renderer"))v->cfg.renderer_requested=!strcmp(val,"hardware");
+        else if(!strcmp(k,"video.renderer"))v->cfg.renderer_requested=(!strcmp(val,"hardware")||!strcmp(val,"vulkan"))?1:!strcmp(val,"opengl")?2:0;
         else if(!strcmp(k,"video.hardware_gpu"))snprintf(v->cfg.vulkan_gpu_key,
             sizeof(v->cfg.vulkan_gpu_key),"%s",val);
+        else if(!strcmp(k,"video.widescreen_hud"))v->cfg.widescreen_hud=parse_bool(val,v->cfg.widescreen_hud);
         else if(!strcmp(k,"video.aspect")){unsigned val_aspect=(unsigned)atoi(val);v->cfg.video_aspect=val_aspect<5u?val_aspect:0u;}
         else if(!strcmp(k,"video.window_mode")){unsigned m=(unsigned)atoi(val);v->cfg.video_window_mode=m<3u?m:0u;}
         else if(!strcmp(k,"video.window_width")){unsigned n=(unsigned)atoi(val);if(n>=320u&&n<=7680u)v->cfg.video_window_width=n;}
@@ -1070,11 +1321,13 @@ static void load_settings(AvpPcVideo*v){FILE*f;char linebuf[256];int keypad_stra
         else if(!strcmp(k,"modifier.facehugger_instant_death")){v->cfg.facehugger_instant_death=(!strcmp(val,"true")||!strcmp(val,"1"));}
         else if(!strcmp(k,"modifier.vent_facehuggers")){v->cfg.vent_facehuggers=(!strcmp(val,"true")||!strcmp(val,"1"));}
         else if(!strcmp(k,"modifier.enemy_number_multiplier")){int n=atoi(val);v->cfg.enemy_number_multiplier=(n>=1&&n<=4)?(unsigned)n:1u;}
+        else if(!strcmp(k,"enhancement.queen_kill_score"))v->cfg.queen_kill_score=parse_bool(val,v->cfg.queen_kill_score);
         else if(!strcmp(k,"enhancement.crawl_death_interrupt"))v->cfg.crawl_death_interrupt=parse_bool(val,v->cfg.crawl_death_interrupt);
         else if(!strcmp(k,"enhancement.generator_blast_radius"))v->cfg.generator_blast_radius=parse_bool(val,v->cfg.generator_blast_radius);
         else if(!strcmp(k,"enhancement.game_micro_optimization"))v->cfg.game_micro_optimization=parse_bool(val,v->cfg.game_micro_optimization);
         else if(!strcmp(k,"controls.analog_movement"))v->cfg.analog_movement=parse_bool(val,v->cfg.analog_movement);else if(!strcmp(k,"enhancement.enhanced_analog_controls"))v->cfg.enhanced_analog_controls=parse_bool(val,v->cfg.enhanced_analog_controls);else if(!strcmp(k,"controls.turn_sensitivity"))v->cfg.turn_sensitivity=(float)atof(val);else if(!strcmp(k,"controls.turn_speed"))v->cfg.turn_speed=(float)atof(val);else if(!strcmp(k,"mouse.enabled"))v->cfg.mouse_enabled=parse_bool(val,v->cfg.mouse_enabled);else if(!strcmp(k,"mouse.sensitivity"))v->cfg.mouse_sensitivity=(float)atof(val);else if(!strcmp(k,"mouse.acceleration"))v->cfg.mouse_acceleration=(float)atof(val);else if(!strncmp(k,"mouse.button_",13)){int i=atoi(k+13);if(i>=0&&i<AVP_MOUSE_ACTIONS)v->cfg.mouse_button[i]=atoi(val);}else if(!strcmp(k,"audio.motion_tracker_sounds"))v->cfg.tracker_sounds_enabled=parse_bool(val,v->cfg.tracker_sounds_enabled);else if(!strcmp(k,"audio.player_pain_sounds"))v->cfg.player_pain_sounds_enabled=parse_bool(val,v->cfg.player_pain_sounds_enabled);else if(!strcmp(k,"audio.facehug_pain_sounds"))v->cfg.facehug_pain_sounds_enabled=parse_bool(val,v->cfg.facehug_pain_sounds_enabled);else if(!strcmp(k,"audio.facehug_shake_pain_sounds"))v->cfg.facehug_shake_pain_sounds_enabled=parse_bool(val,v->cfg.facehug_shake_pain_sounds_enabled);else if(!strcmp(k,"enhancement.high_resolution_world"))v->cfg.high_resolution_world=parse_bool(val,v->cfg.high_resolution_world);else if(!strcmp(k,"enhancement.extend_draw_distance"))v->cfg.extend_draw_distance=parse_distance_mode(val,v->cfg.extend_draw_distance,AVP_HOST_DRAW_DISTANCE_CHOICES);else if(!strcmp(k,"enhancement.unlimited_shooting_range"))v->cfg.unlimited_shooting_range=parse_bool(val,v->cfg.unlimited_shooting_range);else if(!strcmp(k,"enhancement.extend_fog_distance"))v->cfg.extend_fog_distance=parse_distance_mode(val,v->cfg.extend_fog_distance,AVP_HOST_FOG_DISTANCE_CHOICES);else if(!strcmp(k,"enhancement.prototype_texture_restoration"))v->cfg.prototype_texture_restoration=parse_bool(val,v->cfg.prototype_texture_restoration);else if(!strcmp(k,"enhancement.hi_res_textures"))v->cfg.hi_res_textures=parse_bool(val,v->cfg.hi_res_textures);
 else if(!strcmp(k,"enhancement.high_resolution_automap"))v->cfg.high_resolution_automap=parse_bool(val,v->cfg.high_resolution_automap);
+else if(!strcmp(k,"enhancement.high_resolution_motion_tracker"))v->cfg.high_resolution_motion_tracker=parse_bool(val,v->cfg.high_resolution_motion_tracker);
 else if(!strcmp(k,"enhancement.high_resolution_tracker_blips"))v->cfg.high_resolution_tracker_blips=parse_bool(val,v->cfg.high_resolution_tracker_blips);
 else if(!strcmp(k,"enhancement.high_resolution_predator_awa"))v->cfg.high_resolution_predator_awa=parse_bool(val,v->cfg.high_resolution_predator_awa);
 else if(!strcmp(k,"enhancement.predator_awa_detail")){unsigned n=(unsigned)atoi(val);v->cfg.predator_awa_detail=n<=3u?n:0u;}else if(!strcmp(k,"enhancement.smooth_presentation"))v->cfg.smooth_presentation=parse_bool(val,v->cfg.smooth_presentation);else if(!strcmp(k,"gamepad.enabled"))v->cfg.gamepad_enabled=parse_bool(val,v->cfg.gamepad_enabled);else if(!strcmp(k,"gamepad.device_path"))snprintf(v->cfg.gamepad_device,sizeof(v->cfg.gamepad_device),"%s",val);else if(!strcmp(k,"gamepad.deadzone")){v->cfg.deadzone=(float)atof(val);if(!isfinite(v->cfg.deadzone))v->cfg.deadzone=0.20f;for(int i=0;i<AVP_JS_MAX_AXES;i++)v->cfg.axis_deadzone[i]=v->cfg.deadzone;}
@@ -1172,6 +1425,7 @@ if(v->cfg.key_map>=XK_1&&v->cfg.key_map<=XK_4)v->cfg.key_map=XK_Tab;}
 static void save_settings(const AvpPcVideo*v){
     FILE*f=fopen(v->settings_path,"w");if(!f)return;
     fprintf(f,"# AVP Jaguar PC port host options\n# controller_mode=jaguar exposes a virtual Atari Jaguar pad to the retail code.\n# controller_mode=pc retains the modern/custom action mapping.\n\n");
+    fprintf(f,"debug.diagnostic_mask=%u\n",v->cfg.diagnostic_mask_r840);
     fprintf(f,"controller_mode=%s\n",v->cfg.controller_mode_jaguar?"jaguar":"pc");
     fprintf(f,"controls.keypad_7_9_strafe=1\n");
 #ifdef AVP_LOCAL_MULTIPLAYER
@@ -1179,6 +1433,7 @@ static void save_settings(const AvpPcVideo*v){
     fprintf(f,"local_multiplayer.game_mode=%u\nlocal_multiplayer.dm_score_limit=%u\nlocal_multiplayer.dm_time_limit=%u\nlocal_multiplayer.dm_fast_movement=%s\n", 
         v->local_mp.game_mode,v->local_mp.dm_score_limit,v->local_mp.dm_time_limit,
         v->local_mp.dm_fast_movement?"true":"false");
+    fprintf(f,"local_multiplayer.dm_movement_speed=%u\n",v->local_mp.dm_fast_movement+1u);
     fprintf(f,"local_multiplayer.dm_fast_equip=%s\nlocal_multiplayer.dm_enemies=%s\nlocal_multiplayer.dm_level=%u\nlocal_multiplayer.dm_level_travel=%s\n",
         v->local_mp.dm_fast_equip?"true":"false",v->local_mp.dm_enemies?"true":"false",v->local_mp.dm_level,
         v->local_mp.dm_level_travel?"true":"false");
@@ -1211,9 +1466,9 @@ static void save_settings(const AvpPcVideo*v){
         }
     avp_mp_input_write_settings(&v->local_mp_controls,f);
 #endif
-    fprintf(f,"video.renderer=%s\n",v->cfg.renderer_requested?"hardware":"software");
+    fprintf(f,"video.renderer=%s\n",v->cfg.renderer_requested==2?"opengl":v->cfg.renderer_requested==1?"hardware":"software");
     fprintf(f,"video.hardware_gpu=%s\n",v->cfg.vulkan_gpu_key);
-    fprintf(f,"video.aspect=%u\n",v->cfg.video_aspect);
+    fprintf(f,"video.aspect=%u\nvideo.widescreen_hud=%s\n",v->cfg.video_aspect,v->cfg.widescreen_hud?"true":"false");
     for(int i=0;i<AVP_MM_ACTIONS;i++)
         fprintf(f,"map_maker.key_%d=0x%lx\nmap_maker.mouse_%d=%d\nmap_maker.button_%d=%d\n",
             i,v->cfg.mm_key[i],i,v->cfg.mm_mouse[i],i,v->cfg.mm_button[i]);
@@ -1248,6 +1503,7 @@ static void save_settings(const AvpPcVideo*v){
     fprintf(f,"enhancement.prototype_texture_restoration=%s\n",v->cfg.prototype_texture_restoration?"true":"false");
     fprintf(f,"enhancement.hi_res_textures=%s\n",v->cfg.hi_res_textures?"true":"false");
     fprintf(f,"enhancement.high_resolution_automap=%s\n",v->cfg.high_resolution_automap?"true":"false");
+    fprintf(f,"enhancement.high_resolution_motion_tracker=%s\n",v->cfg.high_resolution_motion_tracker?"true":"false");
     fprintf(f,"enhancement.high_resolution_tracker_blips=%s\n",v->cfg.high_resolution_tracker_blips?"true":"false");
     fprintf(f,"enhancement.high_resolution_predator_awa=%s\n",v->cfg.high_resolution_predator_awa?"true":"false");
     fprintf(f,"enhancement.predator_awa_detail=%u\n",v->cfg.predator_awa_detail);
@@ -1260,6 +1516,7 @@ static void save_settings(const AvpPcVideo*v){
     fprintf(f,"modifier.vent_facehuggers=%s\n",v->cfg.vent_facehuggers?"true":"false");
     for(unsigned e=0;e<AVP_STAT_ENEMIES;e++)for(unsigned j=0;j<AVP_STAT_FIELDS;j++)
         fprintf(f,"modifier.enemy_stat.%u.%u=%u\n",e,j,avp_stat_units(v->cfg.enemy_stats[e][j]));
+    fprintf(f,"enhancement.queen_kill_score=%s\n",v->cfg.queen_kill_score?"true":"false");
     fprintf(f,"enhancement.crawl_death_interrupt=%s\n",v->cfg.crawl_death_interrupt?"true":"false");
     fprintf(f,"enhancement.generator_blast_radius=%s\n",v->cfg.generator_blast_radius?"true":"false");
     fprintf(f,"enhancement.remember_automap=%s\n",v->cfg.remember_automap?"true":"false");
@@ -1291,6 +1548,7 @@ static void save_settings(const AvpPcVideo*v){
     fprintf(f,"enhancement.predator_cloaked_kills_half_value=%s\n",
             v->cfg.predator_cloaked_kills_half_value?"true":"false");
     fprintf(f,"enhancement.enemy_activation_distance=%d\n",v->cfg.enemy_activation_distance);
+    fprintf(f,"misc.prototype_actor_set=%d\n",avp_prototype_actor_request_get_r884());
     fprintf(f,"misc.marine_start_shotgun=%s\n",v->cfg.marine_start_shotgun?"true":"false");
     fprintf(f,"misc.alien_cocoon_infinite_ammo_assist=%s\n",v->cfg.alien_cocoon_infinite_ammo_assist?"true":"false");
     fprintf(f,"misc.hud_fixed_hue=%s\n",v->cfg.hud_fixed_hue?"true":"false");
@@ -1469,11 +1727,40 @@ static void button_desc(char*out,size_t n,int token){
 }
 
 static void begin_capture(AvpPcVideo*v,int mode,int target){v->capture_mode=mode;v->capture_target=target;memcpy(v->js_prev_axes,v->js_axes,sizeof(v->js_axes));memcpy(v->js_prev_buttons,v->js_buttons,sizeof(v->js_buttons));}
+/* Invalidate borrowed aperture data before replacing the mounted art. */
+static void invalidate_world_art_r891(AvpPcVideo *v){
+    if(!v)return;
+    avp_static_world_invalidate(v->gpu.host_static_world);
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    v->gl_depth_serial=0u;
+    avp_world_scene_invalidate(&v->gl_scene);
+    avp_world_scene_invalidate(&v->gl_previous_scene);
+    v->gl_world_pending=0;v->gl_world_active=0;
+#ifdef AVP_GL_DIRECT_BUILD
+    avp_world_scene_invalidate(&v->gl_direct_scene);
+    v->gl_last_modal_valid_r835=0;
+#endif
+#endif
+#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+    v->hybrid_depth_serial=0;
+    avp_world_scene_invalidate(&v->hybrid_scene);
+    avp_world_scene_invalidate(&v->hybrid_previous_scene);
+    avp_world_scene_invalidate(&v->hybrid_direct_scene);
+    v->hybrid_scene_ready=0;v->hybrid_world_parity_ready=0;
+#endif
+}
 static void prototype_texture_update(AvpPcVideo *v)
 {
     char exe[4096],loaded_from[4096];ssize_t size;
     const char *custom=getenv("AVP_PROTOTYPE_TEXTURE_DIR");
-    if(!v)return;
+    if(!v||v->gpu.host_prototype_material_r874)return;
+    invalidate_world_art_r891(v);
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    v->gl_depth_serial=0u;
+#endif
+#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+    v->hybrid_depth_serial=0;
+#endif
     size=readlink("/proc/self/exe",exe,sizeof(exe)-1u);
     if(size<=0||(size_t)size>=sizeof(exe))exe[0]=0;
     else exe[size]=0;
@@ -1485,20 +1772,27 @@ static void prototype_texture_update(AvpPcVideo *v)
             v->gpu.panel_tex,v->gpu.qconv,v->gpu.qconv_size);
     if(v->cfg.prototype_texture_restoration){
         if(v->prototype_textures.applied)
-            fprintf(stderr,"Prototype textures: loaded %u panels from %s\n",
+            diag_video_printf_r840("Prototype textures: loaded %u panels from %s\n",
                     v->prototype_textures.applied,loaded_from);
         else
-            fprintf(stderr,"Prototype textures: no valid pack found. "
+            diag_video_printf_r840("Prototype textures: no valid pack found. "
                     "Place prototype_texture_restoration beside the executable "
                     "or set AVP_PROTOTYPE_TEXTURE_DIR.\n");
     }
 }
 static void hi_res_texture_update(AvpPcVideo *v)
 {
+    invalidate_world_art_r891(v);
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    if(v)v->gl_depth_serial=0u;
+#endif
+#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+    if(v)v->hybrid_depth_serial=0;
+#endif
     if(v && v->gpu.host_filter_cache)avp_filter_cache_clear(v->gpu.host_filter_cache);
     char exe[4096];
     if(!v)return;
-    if(!v->cfg.hi_res_textures){avp_pc_hi_res_sprites_destroy(&v->hi_res_sprite_pack);return;}
+    if(!v->cfg.hi_res_textures)avp_pc_hi_res_sprites_destroy(&v->hi_res_sprite_pack);
 #ifdef _WIN32
     {DWORD count=GetModuleFileNameA(NULL,exe,(DWORD)sizeof(exe));
      if(!count||count>=sizeof(exe))exe[0]=0;}
@@ -1507,22 +1801,51 @@ static void hi_res_texture_update(AvpPcVideo *v)
      if(count<=0||(size_t)count>=sizeof(exe))exe[0]=0;
      else exe[count]=0;}
 #endif
+    if(v->cfg.hi_res_textures){
+    if(!v->gpu.host_prototype_material_r874){
     avp_pc_hi_res_textures_load(&v->hi_res_texture_pack,exe,
         v->gpu.qconv,v->gpu.qconv_size);
     avp_pc_hi_res_textures_build_notices(&v->hi_res_texture_pack,
         v->gpu.panel_tex,v->gpu.qconv,v->gpu.qconv_size);
+    }
     {
         const uint8_t *aaf[63]; size_t sizes[63];
         for(unsigned i=0;i<63u;i++){aaf[i]=v->gpu.aaf[i];sizes[i]=v->gpu.aaf_size[i];}
         avp_pc_hi_res_sprites_load(&v->hi_res_sprite_pack,exe,aaf,sizes);
-        fprintf(stderr,"Hi-res sprites: %u props, %u enemies, %u weapons, %u HUD backgrounds loaded\n",
+        diag_video_printf_r840("Hi-res sprites: %u props, %u enemies, %u weapons, %u HUD backgrounds loaded\n",
             v->hi_res_sprite_pack.images.prop_count,
             v->hi_res_sprite_pack.images.enemy_count,
             v->hi_res_sprite_pack.images.weapon_count,
             v->hi_res_sprite_pack.images.hud_count);
     }
-    fprintf(stderr,"Hi-res textures: %u source panels and %u hi-res signs prepared beside executable\n",
+    diag_video_printf_r840("Hi-res textures: %u source panels and %u hi-res signs prepared beside executable\n",
             v->hi_res_texture_pack.applied,v->hi_res_texture_pack.notices_composed);
+    }
+    /* R858: do not decode/integrate widescreen HUD resources in title/menu.
+     * Standard hi_res_hud is loaded as before; wide artwork is independent. */
+    v->wide_hud_loaded_r858=0u;
+}
+/* One lazy asset loader for all gameplay presentation backends. Nothing in
+ * title animation or F12 frontend needs the widened HUD image. */
+static void avp_pc_wide_hud_ensure_r858(AvpPcVideo *v)
+{
+    char exe[4096];
+    if(!v || v->wide_hud_loaded_r858)return;
+    /* Do not retry failed external textures every frame; bundled assets are
+     * the normal fallback and a texture reload resets this marker. */
+    v->wide_hud_loaded_r858=1u;
+#ifdef _WIN32
+    {DWORD len=GetModuleFileNameA(NULL,exe,(DWORD)sizeof(exe));
+     if(!len||len>=sizeof(exe))exe[0]=0;}
+#else
+    {ssize_t len=readlink("/proc/self/exe",exe,sizeof(exe)-1u);
+     if(len<=0||(size_t)len>=sizeof(exe))exe[0]=0;else exe[len]=0;}
+#endif
+    const uint64_t t0=avp_pc_now_ns();
+    const unsigned loaded=avp_pc_wide_hud_load_r850(&v->hi_res_sprite_pack,exe,
+        v->gpu.hud_pal,v->cfg.hi_res_textures);
+    diag_video_printf_r840("[Widescreen HUD R858] in-game load %u/3 assets in %.3f ms; never decoded during title/intro.\n",
+        loaded,(avp_pc_now_ns()-t0)/1e6);
 }
 static int cheat_player_adjust_new(AvpPcVideo *v,int id);
 static void cheat_queue_player_action(AvpPcVideo *v,unsigned action);
@@ -1542,6 +1865,13 @@ static void menu_adjust(AvpPcVideo*v,int dir){
     }
     if(avp_new_invincibility_menu_adjust(v))return;
     /* Session-only selector: P1-P4 are independent, never stored in settings. */
+    if(v->menu_page==MENU_CHEATS_NEW && v->menu_index==217){
+        v->spawn_enemy_choice_r898=(v->spawn_enemy_choice_r898+(dir>0?1u:6u))%7u;return;
+    }
+    if(v->menu_page==MENU_CHEATS_NEW && v->menu_index==214){
+        if(v->cheat_target<4u)v->cheat_rapid_fire[v->cheat_target]^=1;
+        return;
+    }
     if(v->menu_page==MENU_CHEATS_NEW && v->menu_index==197){
         if(v->cheat_target<4u)
             v->cheat_double_movement[v->cheat_target]=avp_pc_move_menu_step(v->cheat_double_movement[v->cheat_target],dir);
@@ -1554,6 +1884,7 @@ static void menu_adjust(AvpPcVideo*v,int dir){
     case 157:v->cfg.marine_pulse_los_hits=!v->cfg.marine_pulse_los_hits;break;
     case 200:v->cfg.persistent_enemy_health=!v->cfg.persistent_enemy_health;break;
     case 201:v->cfg.persistent_hazard_health=!v->cfg.persistent_hazard_health;break;
+    case 210:v->cfg.queen_kill_score=!v->cfg.queen_kill_score;break;
     case 204:v->cfg.crawl_death_interrupt=!v->cfg.crawl_death_interrupt;break;
     case 202:v->cfg.generator_blast_radius=!v->cfg.generator_blast_radius;break;
     case 209:v->cfg.facehugger_instant_death=!v->cfg.facehugger_instant_death;break;
@@ -1565,6 +1896,7 @@ static void menu_adjust(AvpPcVideo*v,int dir){
     case 191:v->cfg.normalize_diagonal_enemy_movement_speed=!v->cfg.normalize_diagonal_enemy_movement_speed;break;
     case 192:v->cfg.hi_res_textures=!v->cfg.hi_res_textures;hi_res_texture_update(v);break;
     case 193:v->cfg.high_resolution_automap=!v->cfg.high_resolution_automap;break;
+    case 211:v->cfg.high_resolution_motion_tracker=!v->cfg.high_resolution_motion_tracker;break;
     case 194:v->cfg.high_resolution_tracker_blips=!v->cfg.high_resolution_tracker_blips;break;
     case 195:v->cfg.high_resolution_predator_awa=!v->cfg.high_resolution_predator_awa;break;
     case 196:v->cfg.predator_awa_detail=(v->cfg.predator_awa_detail+(dir>0?1u:3u))%4u;break;
@@ -1584,6 +1916,7 @@ static void menu_adjust(AvpPcVideo*v,int dir){
     case 170:v->cfg.unlimited_shooting_range=!v->cfg.unlimited_shooting_range;break;
     case 168:v->cfg.extend_fog_distance=avp_host_distance_cycle(v->cfg.extend_fog_distance,dir,AVP_HOST_FOG_DISTANCE_CHOICES);break;
     case 169:v->cfg.prototype_texture_restoration=!v->cfg.prototype_texture_restoration;prototype_texture_update(v);break;
+    case 216:avp_prototype_actor_request_r884((avp_prototype_actor_request_get_r884()+AVP_ACTORS_CHOICES_R884+(dir>0?1:-1))%AVP_ACTORS_CHOICES_R884);break;
     case 160:v->cfg.marine_start_shotgun=!v->cfg.marine_start_shotgun;break;
     case 171:v->cfg.hud_fixed_hue=!v->cfg.hud_fixed_hue;break;
     case 187:v->cfg.alien_cocoon_infinite_ammo_assist=!v->cfg.alien_cocoon_infinite_ammo_assist;break;
@@ -1597,7 +1930,7 @@ static void menu_adjust(AvpPcVideo*v,int dir){
     case 166:
         /* Return to the actual Jaguar title. Do not launch another game or
          * route through the F2 multiplayer setup screen. */
-        if(!v->frontend_input){
+        {
             v->pending_actions|=AVP_PC_ACTION_RESTART_TITLE;
             v->menu_open=0;
             v->pad_buffered=0;
@@ -1605,12 +1938,15 @@ static void menu_adjust(AvpPcVideo*v,int dir){
             v->quick_turn_pending=0;
         }
         break;
-    case 146:v->cfg.buffer_short_presses=!v->cfg.buffer_short_presses;v->pad_buffered=0;v->use_button_buffered=0;break;case 5:v->cfg.move_invert=!v->cfg.move_invert;break;case 7:v->cfg.strafe_invert=!v->cfg.strafe_invert;break;case 9:v->cfg.turn_invert=!v->cfg.turn_invert;break;case 23:v->species_request=(v->species_request+dir+3)%3;v->species_dirty=1;break;case 24:v->cfg.full_cpu_systems=!v->cfg.full_cpu_systems;break;case 25:v->cfg.controller_mode_jaguar=!v->cfg.controller_mode_jaguar;break;case 48:v->pending_actions|=AVP_PC_ACTION_RESTORE_HEALTH;break;case 49:v->pending_actions|=AVP_PC_ACTION_RESTORE_AMMO;break;case 50:v->infinite_health=!v->infinite_health;break;case 51:v->infinite_ammo=!v->infinite_ammo;break;case 52:v->pending_actions|=AVP_PC_ACTION_GIVE_WEAPONS;break;case 53:v->pending_actions|=AVP_PC_ACTION_QUICKSAVE;break;case 54:v->pending_actions|=AVP_PC_ACTION_QUICKLOAD;break;case 55:v->menu_open=0;break;case 56:v->cfg.high_resolution_world=!v->cfg.high_resolution_world;v->presenting_world_hires=0;break;
+    case 146:v->cfg.buffer_short_presses=!v->cfg.buffer_short_presses;v->pad_buffered=0;v->use_button_buffered=0;break;case 5:v->cfg.move_invert=!v->cfg.move_invert;break;case 7:v->cfg.strafe_invert=!v->cfg.strafe_invert;break;case 9:v->cfg.turn_invert=!v->cfg.turn_invert;break;case 23:v->species_request=(v->species_request+dir+3)%3;v->species_dirty=1;break;case 24:v->cfg.full_cpu_systems=!v->cfg.full_cpu_systems;break;case 25:v->cfg.controller_mode_jaguar=!v->cfg.controller_mode_jaguar;break;case 48:v->pending_actions|=AVP_PC_ACTION_RESTORE_HEALTH;break;case 49:v->pending_actions|=AVP_PC_ACTION_RESTORE_AMMO;break;case 50:v->infinite_health=!v->infinite_health;break;case 51:v->infinite_ammo=!v->infinite_ammo;break;case 52:v->pending_actions|=AVP_PC_ACTION_GIVE_WEAPONS;break;case 53:if(!v->frontend_input)v->pending_actions|=AVP_PC_ACTION_QUICKSAVE;break;case 54:v->pending_actions|=AVP_PC_ACTION_QUICKLOAD;break;case 55:v->menu_open=0;break;case 56:v->cfg.high_resolution_world=!v->cfg.high_resolution_world;v->presenting_world_hires=0;break;
     case 123:v->kill_type_choice=(v->kill_type_choice+dir+8)%8;break;
     case 124:v->pending_actions|=AVP_PC_ACTION_KILL_SELECTED;break;
     case 125:v->pending_actions|=AVP_PC_ACTION_KILL_ALL;break;
     case 175:cheat_queue_player_action(v,AVP_PC_ACTION_CLEAR_ENEMIES);break;
     case 176:cheat_queue_player_action(v,AVP_PC_ACTION_CLEAR_HAZARDS);break;
+    case 212:cheat_queue_player_action(v,AVP_PC_ACTION_OPEN_ALL_DOORS);break;
+    case 213:cheat_queue_player_action(v,AVP_PC_ACTION_ACTIVATE_EGGS);break;
+    case 215:cheat_queue_player_action(v,AVP_PC_ACTION_SECURITY_99);break;
     case 126:v->facehug_attach_disabled=!v->facehug_attach_disabled;break;
     case 127:v->attacks_disabled=!v->attacks_disabled;break;
     case 128:v->cfg.facehug_pain_sounds_enabled=!v->cfg.facehug_pain_sounds_enabled;avp_player_set_facehug_pain_sounds(v->cfg.facehug_pain_sounds_enabled);break;
@@ -1658,10 +1994,10 @@ static const int jag_gamepad_items[]={26,27,28,29,30,31,32,33,34,35,36,37,38,39,
 static const int frontend_gamepad_items[]={117,118,119,120,121,122,162};
 static const int pc_keyboard_items[]={13,14,15,16,17,18,19,20,21,22,60,61,62,63,64,65,66,67,81,82,85,86,87,149,150,151,152};
 static const int frontend_keyboard_items[]={111,112,113,114,115,116,161};
-static const int cheat_items[]={48,49,50,198,51,52,57,58,59,76,109,123,124,125,175,176,126,127,173,189,197};
+static const int cheat_items[]={48,49,50,198,51,52,57,58,59,215,76,109,123,124,125,175,176,126,127,173,189,197,212,213,214,217};
 /* Only enhancements live here. Stable IDs preserve config and binding behavior. */
-static const int enhancement_items[]={0,172,199,56,192,193,194,195,196,167,177,168,169,170,146,147,148,157,158,204,200,201,202,163,188,174,190,191,178,179,180,181,182,183,184,185,186};
-static const int misc_items[]={23,24,53,54,55,77,110,128,129,171,187,166
+static const int enhancement_items[]={0,172,199,56,192,193,211,194,195,196,167,177,168,169,170,146,147,148,157,158,204,200,201,202,163,188,174,190,191,178,179,180,181,182,183,210,184,185,186};
+static const int misc_items[]={23,24,53,54,55,77,110,128,129,171,187,216,166
 #ifdef AVP_LOCAL_MULTIPLAYER
 ,159
 #endif
@@ -1822,6 +2158,22 @@ static void menu_audio_adjust(AvpPcVideo *v,int row,int dir)
     avp_pc_video_audio_apply_settings(v);
     save_settings(v);
 }
+static void menu_diagnostics_choose_r840(AvpPcVideo *v,int row){
+    AvpDiagR840 *d=&pc_diag_r840;uint64_t now=avp_pc_now_ns();
+    if(row==0||row==DIAG_COUNT+1){
+        int was=d->file!=NULL;
+        if(!was){if(!avp_diag_start_r840(d,v->settings_path,v->cfg.diagnostic_mask_r840,now))return;
+            static int registered;if(!registered){atexit(diag_exit_r840);registered=1;}}
+        if(was)avp_diag_frame_summary_r840(d,now);
+        diag_snapshot_r840(v,now);avp_diag_flush_r840(d);
+        if((row==0&&was)||(row==DIAG_COUNT+1&&!was))avp_diag_stop_r840(d);
+    }else if(row>=1&&row<=DIAG_COUNT){
+        if(d->file)avp_diag_frame_summary_r840(d,now);
+        v->cfg.diagnostic_mask_r840^=1u<<(row-1);d->mask=v->cfg.diagnostic_mask_r840;
+        if(d->file){fprintf(d->file,"--- categories changed: mask 0x%02x ---\n",d->mask);avp_diag_flush_r840(d);}
+        save_settings(v);
+    }
+}
 static int menu_count(const AvpPcVideo*v){switch(v->menu_page){
     case MENU_ROOT:return
 #ifdef AVP_LOCAL_MULTIPLAYER
@@ -1829,15 +2181,15 @@ static int menu_count(const AvpPcVideo*v){switch(v->menu_page){
 #else
         9;
 #endif
-    case MENU_DEBUG:return 1;case MENU_AUDIO:return 11;case MENU_MAP_MAKER:return 0;
+    case MENU_DEBUG:return 2;case MENU_DIAGNOSTICS:return DIAG_COUNT+2;case MENU_AUDIO:return 11;case MENU_MAP_MAKER:return 0;
     case MENU_MM_BINDINGS:return 3;
     case MENU_MM_KEYS:case MENU_MM_MOUSE:case MENU_MM_PAD:return AVP_MM_ACTIONS;
     case MENU_POST_PROCESSING:return 2;case MENU_VIGNETTE:return 2;case MENU_SCANLINES:return 7;
     case MENU_VR_HEADSET:return 7;case MENU_FILTERING:return AVP_FILTER_TARGET_COUNT;case MENU_VIDEO:return
 #ifdef AVP_LOCAL_MULTIPLAYER
-        18; /* R320 Renderer + Hardware GPU precede the original 16 */
+        19; /* R850: widescreen HUD independent toggle */
 #else
-        16; /* R320 Renderer + Hardware GPU precede the original 14 */
+        17; /* R850: widescreen HUD independent toggle */
 #endif
     case MENU_CONTROLS:return 4;
     case MENU_GAMEPAD:return 3;case MENU_KEYS:return v->cfg.controller_mode_jaguar?1:2;
@@ -1856,7 +2208,7 @@ static int menu_count(const AvpPcVideo*v){switch(v->menu_page){
     case MENU_CHEATS_FUJI:return 9;
     case MENU_CHEATS_BANANA:return 11;
     case MENU_CHEATS_GPS:return 4;
-    case MENU_CHEATS_LEVEL:return 6;
+    case MENU_CHEATS_LEVEL:return 8;
     case MENU_MISC:return COUNT(misc_items);
     case MENU_ENHANCEMENTS:return COUNT(enhancement_items);
     case MENU_MODIFIERS:return 3+AVP_STAT_ENEMIES;
@@ -1937,24 +2289,74 @@ static void menu_scanlines_adjust(AvpPcVideo *v,int row,int dir)
     if(field){int n=(int)*field+(dir<0?-step:step);*field=(uint32_t)(n<lo?lo:n>hi?hi:n);}
     save_settings(v);
 }
+/* Same layout and menu state; only the drawing backend changes. */
+static void menu_color_r807(AvpPcVideo *v,unsigned long color){
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(v->gl_menu_r807.capture){v->gl_menu_r807.white=color!=BlackPixel(v->dpy,v->screen);return;}
+#endif
+    XSetForeground(v->dpy,v->gc,color);
+}
+static void menu_rect_r807(AvpPcVideo *v,Drawable target,int x,int y,unsigned w,unsigned h){
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(v->gl_menu_r807.capture){avp_gl_menu_emit_r807(&v->gl_menu_r807,x,y,(int)w,(int)h,-1);return;}
+#endif
+    XFillRectangle(v->dpy,target,v->gc,x,y,w,h);
+}
+static void menu_text_r807(AvpPcVideo *v,Drawable target,int x,int y,const char *text,int n){
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(v->gl_menu_r807.capture){avp_gl_menu_text_r807(&v->gl_menu_r807,x,y,text,n);return;}
+#endif
+    XDrawString(v->dpy,target,v->gc,x,y,text,n);
+}
 static void menu_video_adjust(AvpPcVideo *v,int row,int dir)
 {
     int previous_count;
     if(!v || !dir || row>=menu_count(v)-3)return; /* submenu entries */
     if(row==0){
-        /* Hardware selects automatic Vulkan gameplay presentation in builds
-         * with the backend. Unsupported scenes retain Software fallback. */
-        v->cfg.renderer_requested=!v->cfg.renderer_requested;
+        /* Software -> OpenGL -> Vulkan; legacy hardware means Vulkan. */
+        int index=v->cfg.renderer_requested==1?2:v->cfg.renderer_requested==2?1:0;
+        index=(index+(dir>0?1:2))%3;
+        v->cfg.renderer_requested=index==1?2:index==2?1:0;
+#ifdef AVP_GL_PRESENT_BUILD
+#ifdef AVP_GL_GAMEPLAY_BUILD
+        avp_gl_world_reset(&v->gl_world);avp_vk_layered_frame_dispose(&v->gl_layered);avp_vk_packed_art_cache_dispose(&v->gl_art_cache);
+        v->gl_world_pending=v->gl_world_active=v->gl_world_disabled=0;
+        v->gl_tape_builds=v->gl_tape_reuses=v->gl_parity_reuses=v->gl_parity_full=0;
+        v->gl_depth_serial=v->gl_raster_reuses=v->gl_raster_audits=v->gl_raster_audit_errors=0;
+        v->gl_world_rejected=v->gl_world_verified=v->gl_world_clut_frames=0;
+        memset(v->gl_world_reasons,0,sizeof(v->gl_world_reasons));
+#endif
+#ifdef AVP_GL_DIRECT_BUILD
+#if defined(__linux__)
+    avp_gl_menu_forget_r807(&v->gl_menu_r807);
+#endif
+    v->gl_last_modal_valid_r835=0;
+    avp_gl_direct_cache_forget_r792(&v->gl_direct);
+    /* R867: keep the immutable primary CPU bank across renderer selection.
+     * Exact source IDs and LUT validation still run on the next draw.
+     * The new GL context must upload its own bank; no GPU handles survive.
+     * Secondary banks retain their existing teardown policy. */
+    if(v->gl_direct_bank.data)
+        diag_video_printf_r840("[OpenGL R867] retained primary CPU artwork bank: %zu bytes; GPU objects reset.\n",v->gl_direct_bank.words*4u);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    for(unsigned i=0;i<AVP_LOCAL_MP_MAX_PLAYERS-1;i++){
+        avp_gl_direct_cache_forget_r792(&v->gl_mp_direct_r806[i]);
+        avp_gl_direct_bank_free_r798(&v->gl_mp_bank_r806[i]);
+    }
+#endif
+#endif
+        avp_gl_close_r702(&v->gl_present);
+#endif
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
         avp_pc_hybrid_wsi_configure(v,1);
 #endif
-        if(v->cfg.renderer_requested)
-            fprintf(stderr,"[Vulkan] Hardware selected; attempting Hybrid Vulkan for eligible gameplay frames (Software fallback retained).\n");
+        diag_video_printf_r840("[Renderer] %s selected; Software fallback retained.\n",
+            v->cfg.renderer_requested==2?"OpenGL":v->cfg.renderer_requested==1?"Vulkan":"Software");
         save_settings(v);
         return;
     }
     if(row==1){
-        if(!v->cfg.renderer_requested)return;
+        if(v->cfg.renderer_requested!=1)return;
         int i=avp_vk_find_selected(&v->vulkan_devices,v->cfg.vulkan_gpu_key);
         int count=(int)v->vulkan_devices.count;
         if(count==0)return;
@@ -2018,6 +2420,19 @@ static void menu_video_adjust(AvpPcVideo *v,int row,int dir)
     }
     else if(row==8)v->cfg.disable_fog=!v->cfg.disable_fog;
 #endif
+    if(row==previous_count-6){
+        v->cfg.widescreen_hud=!v->cfg.widescreen_hud;
+        /* A HUD which is switched ON must not stay silently inactive merely
+         * because the aspect ratio was still set to 4:3. Use 16:9 as the
+         * obvious wide default; switching the HUD OFF does not change FOV. */
+        if(v->cfg.widescreen_hud && v->cfg.video_aspect==0u){
+            v->cfg.video_aspect=1u;
+            (void)resize_surface(v,v->win_w,v->win_h);
+            diag_video_printf_r840("[Widescreen HUD R851] enabled 16:9 aspect ratio with Widescreen HUD.\n");
+        }
+        diag_video_printf_r840("[Widescreen HUD R851] switched %s (aspect=%u).\n",
+                              v->cfg.widescreen_hud?"ON":"OFF",v->cfg.video_aspect);
+    }
     if(row==previous_count-5){
         int n=(int)v->cfg.texture_filter_mode+(dir>0?1:-1);
         v->cfg.texture_filter_mode=(unsigned)((n+3)%3);
@@ -2091,6 +2506,8 @@ static void original_cheat_adjust(AvpPcVideo *v,int row,int dir)
         return;
     }
     if(v->menu_page==MENU_CHEATS_LEVEL){
+        if(row==6){v->level_choice_r877=avp_select_cycle_r877(v->level_choice_r877,dir,v->april_available_r877,0);return;}
+        if(row==7)return; /* Only explicit Enter commits an absolute selection. */
         if(row==4){if(dir>0)custom_browser_open(v,2);return;}
         if(row==5){
             if((v->cheat_level_is_new||v->orig_banana[p]) &&
@@ -2222,6 +2639,10 @@ static void mp_controls_adjust(AvpPcVideo *v,int row,int dir,int accept);
 #endif
 static void menu_choose(AvpPcVideo*v){
     int id=menu_id(v,v->menu_cursor);v->menu_index=id;
+    if(v->menu_page==MENU_CHEATS_NEW && id==217){
+        if(!v->frontend_input && v->cheat_target<4u){v->spawn_enemy_queued_r898[v->cheat_target]=v->spawn_enemy_choice_r898;cheat_queue_player_action(v,AVP_PC_ACTION_SPAWN_ENEMY_R898);}
+        return;
+    }
     if(v->menu_page==MENU_MODIFIERS && v->menu_cursor>0 && v->menu_cursor<=AVP_STAT_ENEMIES){
         v->menu_enemy_stat=(unsigned)(v->menu_cursor-1);v->menu_page=MENU_ENEMY_STATS;v->menu_cursor=0;return;
     }
@@ -2259,7 +2680,9 @@ static void menu_choose(AvpPcVideo*v){
         mp_controls_adjust(v,v->menu_cursor,1,1);return;
     }
 #endif
+    if(v->menu_page==MENU_DIAGNOSTICS){menu_diagnostics_choose_r840(v,v->menu_cursor);return;}
     if(v->menu_page==MENU_DEBUG){
+        if(v->menu_cursor==1){v->menu_page=MENU_DIAGNOSTICS;v->menu_cursor=0;return;}
         if(v->menu_cursor==0 && !v->frontend_input)
             v->pending_actions|=AVP_PC_ACTION_REFRESH_LEVEL;
         return;
@@ -2288,6 +2711,21 @@ static void menu_choose(AvpPcVideo*v){
         original_cheat_adjust(v,v->menu_cursor,1);return;
     }
     if(v->menu_page==MENU_CHEATS_LEVEL){
+        if(v->menu_cursor==7){
+            if((v->cheat_level_is_new||v->orig_banana[v->cheat_target]) &&
+               avp_select_native_r877(v->level_choice_r877) &&
+               avp_select_available_r880(v->level_choice_r877,v->april_available_r877)){
+                v->menu_open=0;
+#ifdef AVP_LOCAL_MULTIPLAYER
+                if(v->local_mp_walktest){
+                    v->local_mp.dm_level=v->level_choice_r877;
+                    v->local_mp.level_explicit=1u;v->local_mp_launch_pending=1;
+                }else
+#endif
+                v->pending_actions|=AVP_PC_ACTION_SELECT_LEVEL_R877;
+            }
+            return;
+        }
         original_cheat_adjust(v,v->menu_cursor,1);return;
     }
     if(v->menu_page==MENU_MM_BINDINGS){
@@ -2331,6 +2769,7 @@ static void menu_choose(AvpPcVideo*v){
 static void menu_back(AvpPcVideo*v){if(v->capture_mode){v->capture_mode=0;return;}
     switch(v->menu_page){
     case MENU_ROOT:v->menu_open=0;break;
+    case MENU_DIAGNOSTICS:v->menu_page=MENU_DEBUG;v->menu_cursor=1;return;
     case MENU_ENEMY_STATS:v->menu_page=MENU_MODIFIERS;v->menu_cursor=(int)v->menu_enemy_stat+1;return;
     case MENU_CHEATS_ORIGINAL:case MENU_CHEATS_NEW:v->menu_page=MENU_CHEATS;break;
     case MENU_CHEATS_FUJI:case MENU_CHEATS_BANANA:case MENU_CHEATS_GPS:
@@ -2388,7 +2827,7 @@ static const char *menu_caption(int page){switch(page){
     case MENU_ENHANCEMENTS:return "Enhancements";
     case MENU_MODIFIERS:return "Modifiers";
     case MENU_ENEMY_STATS:return "Enemy Modifiers";
-    case MENU_DEBUG:return "Debug";
+    case MENU_DEBUG:return "Debug";case MENU_DIAGNOSTICS:return "Diagnostics - diagnostics.log";
 #ifdef AVP_LOCAL_MULTIPLAYER
     case MENU_PLAYER_OPTIONS:return "Player Options";
     case MENU_MP_PREFERENCES:return "Player Preferences";
@@ -2399,7 +2838,7 @@ static int mouse_action_down(const AvpPcVideo*v,int action){int b=v->cfg.mouse_b
 static void mouse_grab_update(AvpPcVideo*v){
     int want=v->cfg.mouse_enabled&&!v->menu_open&&!v->frontend_input&&v->mouse_focused;
 #ifdef AVP_LOCAL_MULTIPLAYER
-    if(v->local_mp_open)want=0;
+    if(v->local_mp_open||v->dm_result_phase_r898)want=0;
 #endif
     if(want==v->mouse_grabbed)return;
     if(want){
@@ -2474,32 +2913,51 @@ static void present_shm_event(AvpPcVideo *v,const XEvent *event)
     if(done->shmseg==v->shm.shmseg)v->shm_busy[0]=0;
     if(done->shmseg==v->shm_alt.shmseg)v->shm_busy[1]=0;
 }
-static Bool present_shm_completion_predicate(Display*d,XEvent *e,XPointer user)
+/* R596: a queued upload can fail to deliver a completion event. At high
+ * frame rates an unconditional XIfEvent can then block the game forever.
+ * A bounded event wait followed by an ordered server round trip proves
+ * that both queued reads are finished, even without a completion event. */
+#include "pc_xshm_wait_r596.h"
+/* R624: attribute the existing single-buffer synchronization separately.
+ * This preserves the server round trip and ownership semantics verbatim. */
+static void present_shm_sync_r624(AvpPcVideo *v)
 {
-    const AvpPcVideo *v=(const AvpPcVideo *)user;
-    (void)d;
-    return e->type==v->shm_completion_type;
+#ifndef _WIN32
+    const uint64_t start=v->fullscreen_trace_active?avp_pc_now_ns():0u;
+#endif
+    XSync(v->dpy,False);
+#ifndef _WIN32
+    if(v->fullscreen_trace_active)v->fullscreen_trace_shm+=avp_pc_now_ns()-start;
+#endif
 }
 static void present_shm_next_writer(AvpPcVideo *v)
 {
-    XEvent e;
     unsigned next;
     if(!v||!v->shm_double_buffered)return;
     v->shm_busy[v->shm_write_slot]=1;
     next=v->shm_write_slot^1u;
-    /* Consume already-delivered completion events without a round trip. */
-    while(XCheckTypedEvent(v->dpy,v->shm_completion_type,&e))
-        present_shm_event(v,&e);
-    while(v->shm_busy[next]){
-        XIfEvent(v->dpy,&e,present_shm_completion_predicate,(XPointer)v);
-        present_shm_event(v,&e);
+#ifndef _WIN32
+    const uint64_t start=v->fullscreen_trace_active?avp_pc_now_ns():0u;
+#endif
+    const int barrier=avp_xshm_wait_writer_r596(v->dpy,v->shm_completion_type,
+        v->shm.shmseg,v->shm_alt.shmseg,v->shm_busy,next);
+#ifndef _WIN32
+    if(v->fullscreen_trace_active){
+        v->fullscreen_trace_shm+=avp_pc_now_ns()-start;
+        v->fullscreen_trace_shm_barriers+=(unsigned)barrier;
     }
+#else
+    (void)barrier;
+#endif
     v->shm_write_slot=next;
     v->present_img=v->shm_images[next];
     v->present_pixels=v->shm_pixels[next];
 }
 static void present_destroy_image(AvpPcVideo*v)
 {
+#ifndef _WIN32
+    avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
     if(v->shm_active){
         /* Detach only once the server has finished all queued SHM reads. */
         XSync(v->dpy,False);
@@ -2576,7 +3034,7 @@ static int resize_surface(AvpPcVideo*v,unsigned win_w,unsigned win_h)
             v->shm_double_buffered=1;
         const char *verbose=getenv("AVP_SOFTWARE_TIMINGS");
         if(verbose && verbose[0]=='1' && !verbose[1])
-            fprintf(stderr,"[Software X11] %ux%u MIT-SHM %s\n",pw,ph,
+            diag_video_printf_r840("[Software X11] %ux%u MIT-SHM %s\n",pw,ph,
                 v->shm_double_buffered?"two-buffer asynchronous":"single-buffer synchronized");
     }
 #endif
@@ -2599,6 +3057,22 @@ static void scale_present(AvpPcVideo *v)
         unsigned h=v->present_h,w=(unsigned)(((unsigned long long)h*320u+120u)/240u);
         if(w>v->present_w){w=v->present_w;h=(unsigned)(((unsigned long long)w*240u+160u)/320u);}
         const unsigned x0=(v->present_w-w)/2u,y0=(v->present_h-h)/2u;
+        if(avp_pc_menu_scale_r872(&v->hi_res_menu_r872,&v->frontend_fb,v->present_pixels,
+                v->present_w,v->present_h,x0,y0,w,h))return;
+#ifndef _WIN32
+        if(v->cfg.game_micro_optimization && v->cfg.video_window_mode &&
+           v->cfg.renderer_requested!=1 && v->present_w<=4096u &&
+           (uint64_t)v->present_w*v->present_h>=1440u*1080u &&
+           v->frontend_fb.width>=320u && v->frontend_fb.height>=254u &&
+           avp_fullscreen_scale_parallel_r613(v->frontend_fb.pixels+(size_t)14u*v->frontend_fb.width,
+               320u,240u,v->frontend_fb.width,v->present_pixels,v->present_w,v->present_h,x0,y0,w,h))return;
+#endif
+        /* R746: exact serial OpenGL frontend scaling, independent of the
+         * optional Software micro mode. Preserve the old fallback. */
+        if(v->cfg.renderer_requested==2 &&
+           avp_gl_frontend_scale_r746(v->frontend_fb.pixels,
+               v->frontend_fb.width,v->frontend_fb.height,v->present_pixels,
+               v->present_w,v->present_h,x0,y0,w,h))return;
         memset(v->present_pixels,0,(size_t)v->present_w*v->present_h*sizeof(uint32_t));
         for(unsigned y=0;y<h;y++){
             const unsigned sy=14u+(unsigned)(((unsigned long long)y*240u)/h);
@@ -2615,15 +3089,32 @@ static void scale_present(AvpPcVideo *v)
        v->cfg.video_window_mode && v->gameplay_crosshair && !v->menu_open &&
        srcfb==&v->world_fb && srcfb->width==v->present_w &&
        srcfb->height==v->present_h && v->present_w>=1920u && v->present_h>=1080u){
+#if defined(__linux__) && defined(__SSE2__) && defined(__x86_64__)
+        if(avp_frame_copy_cached_eligible_r621(v->present_w,v->present_h,
+            v->cfg.renderer_requested==1,v->cfg.vr_sbs_preview,
+            v->cfg.vignette_enabled && v->cfg.vignette_strength>=50u && !v->gpu.computer_active,
+            &v->cfg.scanlines)){
+            avp_micro_frame_copy_cached_r621(srcfb->pixels,v->present_pixels,v->present_w,v->present_h);
+            return;
+        }
+#endif
         avp_micro_frame_copy_parallel(srcfb->pixels,v->present_pixels,v->present_w,v->present_h);
         return;
     }
+    /* R614: native-height widescreen world also uses the exact parallel scaler. */
+    if(v->cfg.game_micro_optimization && v->cfg.video_window_mode &&
+       v->cfg.renderer_requested!=1 && srcfb->height==228u &&
+       ((srcfb==&v->fb && srcfb->width==320u) ||
+        (srcfb==&v->world_fb && !v->cfg.high_resolution_world &&
+         srcfb->width>=320u && srcfb->width<=1280u)) && v->present_w<=4096u &&
+       (uint64_t)v->present_w*v->present_h>=1440u*1080u &&
+       avp_fullscreen_scale_parallel_r613(srcfb->pixels,srcfb->width,srcfb->height,
+           srcfb->width,v->present_pixels,v->present_w,v->present_h,0u,0u,v->present_w,v->present_h))return;
 #endif
     avp_pc_scale_nearest32(srcfb->pixels,srcfb->width,srcfb->height,
                            v->present_pixels,v->present_w,v->present_h);
 }
 
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
 /* Only notify the window manager when the main title changes. */
 static void avp_pc_store_main_title(AvpPcVideo *v,const char *title)
 {
@@ -2636,7 +3127,6 @@ static void avp_pc_store_main_title(AvpPcVideo *v,const char *title)
 #endif
 }
 
-#endif
 AvpPcVideo *avp_pc_video_create(unsigned w,unsigned h,const char *title){AvpPcVideo*v=calloc(1,sizeof(*v));XSizeHints hints;if(!v)return NULL;avp_mm_init(&v->map_maker);avp_gpu_state_init(&v->gpu);
     v->gpu.host_filter_cache=avp_filter_cache_create();v->vblank_epoch_ns=avp_pc_now_ns();v->js_fd=-1;
 #ifdef AVP_LOCAL_MULTIPLAYER
@@ -2647,6 +3137,9 @@ AvpPcVideo *avp_pc_video_create(unsigned w,unsigned h,const char *title){AvpPcVi
     memset(v->local_mp_spy_active,0,sizeof v->local_mp_spy_active);
 #endif
     v->mouse_focused=1;v->previous_poll_pad=0xffffffffu;load_settings(v);
+#ifndef _WIN32
+    {const char *trace=getenv("AVP_FULLSCREEN_TRACE");v->fullscreen_trace_enabled=trace&&!strcmp(trace,"1");}
+#endif
     /* Pre-R21 settings stored Tab as Mode; migrate to dedicated keypad Enter.
      * Tab is now Copy in the 3D editor. */
     if(v->cfg.mm_key[MM_MODE]==XK_Tab)v->cfg.mm_key[MM_MODE]=XK_KP_Enter;
@@ -2662,11 +3155,8 @@ AvpPcVideo *avp_pc_video_create(unsigned w,unsigned h,const char *title){AvpPcVi
     #ifndef _WIN32
     v->idle_inhibit=avp_pc_idle_inhibit_create(v->dpy);
 #endif
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
     v->screen=DefaultScreen(v->dpy);w=v->cfg.video_window_width;h=v->cfg.video_window_height;v->win=XCreateSimpleWindow(v->dpy,RootWindow(v->dpy,v->screen),0,0,w,h,0,BlackPixel(v->dpy,v->screen),BlackPixel(v->dpy,v->screen));if(!v->win){avp_pc_video_destroy(v);return NULL;}avp_pc_store_main_title(v,title);XSelectInput(v->dpy,v->win,ExposureMask|KeyPressMask|KeyReleaseMask|StructureNotifyMask|FocusChangeMask|PointerMotionMask|ButtonPressMask|ButtonReleaseMask);
-#else
-    v->screen=DefaultScreen(v->dpy);w=v->cfg.video_window_width;h=v->cfg.video_window_height;v->win=XCreateSimpleWindow(v->dpy,RootWindow(v->dpy,v->screen),0,0,w,h,0,BlackPixel(v->dpy,v->screen),BlackPixel(v->dpy,v->screen));if(!v->win){avp_pc_video_destroy(v);return NULL;}XStoreName(v->dpy,v->win,title);XSelectInput(v->dpy,v->win,ExposureMask|KeyPressMask|KeyReleaseMask|StructureNotifyMask|FocusChangeMask|PointerMotionMask|ButtonPressMask|ButtonReleaseMask);
-#endif
+
 #ifndef _WIN32
     {static const char empty[]={0};Pixmap blank=XCreateBitmapFromData(v->dpy,v->win,empty,1,1);if(blank){XColor c;memset(&c,0,sizeof(c));v->invisible_cursor=XCreatePixmapCursor(v->dpy,blank,blank,&c,&c,0,0);XFreePixmap(v->dpy,blank);}}
 #endif
@@ -2682,7 +3172,7 @@ AvpPcVideo *avp_pc_video_create(unsigned w,unsigned h,const char *title){AvpPcVi
         v->dpy,(uintptr_t)v->win
 #endif
     );
-    fprintf(stderr,"[Vulkan discovery] %s. Active renderer: Software.\n",v->vulkan_devices.status);
+    diag_video_printf_r840("[Vulkan discovery] %s. Active renderer: Software.\n",v->vulkan_devices.status);
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     /* R380: the saved Video > Renderer setting is the sole user-facing GPU
      * switch. The Vulkan-enabled executable attempts supported gameplay
@@ -2693,7 +3183,7 @@ AvpPcVideo *avp_pc_video_create(unsigned w,unsigned h,const char *title){AvpPcVi
     {const char *direct=getenv("AVP_VULKAN_DIRECT_RAYS");
      v->hybrid_direct_rays_enabled=direct&&strcmp(direct,"1")==0;
      if(v->hybrid_direct_rays_enabled)
-         fprintf(stderr,"[Vulkan direct rays] Independent GPU-world ray source enabled for verification; CPU foreground remains in use.\n");}}
+         diag_video_printf_r840("[Vulkan direct rays] Independent GPU-world ray source enabled for verification; CPU foreground remains in use.\n");}}
     avp_pc_hybrid_wsi_configure(v,0);
 #endif
     if(v->cfg.video_window_mode)video_apply_display(v);
@@ -2708,12 +3198,12 @@ int avp_pc_video_local_mp_walktest_mode(AvpPcVideo *v,int enable)
     if(!v)return 0;
     v->local_mp_walktest=!!enable;
     v->local_mp_dm_status[0]='\0';
+    v->dm_result_phase_r898=v->dm_result_done_r898=v->dm_result_page_r898=0u;
     v->local_mp_dm_score_players=0u;
     v->local_mp_render_alpha=1.0;
     memset(v->local_mp_spy_weapon,0,sizeof(v->local_mp_spy_weapon));
     memset(v->local_mp_crosshair_swing_x,0,sizeof(v->local_mp_crosshair_swing_x));
     memset(v->local_mp_crosshair_swing_enabled,0,sizeof(v->local_mp_crosshair_swing_enabled));
-    memset(v->local_mp_snapshot_level,0,sizeof(v->local_mp_snapshot_level));
     memset(v->local_mp_render_level,0,sizeof(v->local_mp_render_level));
     memset(v->local_mp_spy_count,0,sizeof(v->local_mp_spy_count));
     memset(v->local_mp_spy_pad_held,0,sizeof(v->local_mp_spy_pad_held));
@@ -2785,6 +3275,8 @@ static int local_mp_view_ensure(AvpPcVideo *v,unsigned player)
     /* Borrow only. A renderer can allocate private HUD scratch and wall
      * occlusion, so detach them from the owner before its first draw. */
     *s=v->gpu;
+    s->host_static_world=NULL;
+    s->host_static_world_allowed=0;
     s->hud_native_tiles=NULL;
     s->host_hud_replay_storage=NULL;
     avp_gpu_sprite_scratch_detach(&s->host_aaf_sprite_scratch);
@@ -2843,7 +3335,7 @@ static void local_mp_waveform_select_species(AvpAvpGpuState *scope,unsigned spec
 
 /* Called with the SUBJECT's original Jaguar actor globals scoped, before
  * advancing one 10-Hz tick. Avoid allocating GPU rasters for headless bots. */
-int avp_pc_video_local_mp_snapshot_spy_weapon(AvpPcVideo *v,unsigned subject)
+int avp_pc_video_local_mp_snapshot_spy_weapon(AvpPcVideo *v,unsigned subject,u64 tick)
 {
     AvpFirstPersonOverlayState overlay;
     if(!v||subject>=AVP_LOCAL_MP_MAX_ACTORS)return 0;
@@ -2863,12 +3355,43 @@ int avp_pc_video_local_mp_snapshot_spy_weapon(AvpPcVideo *v,unsigned subject)
     v->local_mp_spy_weapon[subject].swing_enabled=(unsigned char)!!overlay.swing_enabled;
     v->local_mp_spy_weapon[subject].damage=avp_damage_sample(fade_c,xtra_c,
         player_type,cur_level,fade_level==0 && !destruct_flag && !player_dead && player_energy>0);
-    v->local_mp_spy_weapon[subject].valid=1u;
+    v->local_mp_spy_weapon[subject].stamp=(AvpMpSpyPoseStamp){tick,(unsigned)cur_level};
     return 1;
+}
+void avp_pc_video_local_mp_invalidate_spy_weapon(AvpPcVideo *v,unsigned subject)
+{
+    if(v && subject<AVP_LOCAL_MP_MAX_ACTORS)
+        v->local_mp_spy_weapon[subject].stamp.tick=0;
+}
+#ifdef AVP_GL_DIRECT_BUILD
+static int avp_pc_gl_direct_view_r805(AvpPcVideo *v,AvpAvpGpuState *state,const u8 *maze,u16 mw,u16 mh,
+    u32 xpos,u32 ypos,u32 angle,unsigned level,unsigned w,unsigned h,int rom_ok,u64 vbl,int mp_view);
+#endif
+int avp_pc_video_local_mp_gpu_attempt_r805(const AvpPcVideo *v){
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    return v&&v->gl_mp_attempt_r805;
+#else
+    (void)v;return 0;
+#endif
+}
+void avp_pc_video_local_mp_gpu_fade_r806(AvpPcVideo *v,unsigned viewer,unsigned life,unsigned vent){
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(v&&viewer<AVP_LOCAL_MP_MAX_PLAYERS){v->gl_mp_fade_r806[viewer][0]=life;v->gl_mp_fade_r806[viewer][1]=vent;}
+#else
+    (void)v;(void)viewer;(void)life;(void)vent;
+#endif
+}
+void avp_pc_video_local_mp_gpu_notice_r842(AvpPcVideo *v,unsigned viewer,unsigned kind,unsigned other,int type){
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(v&&viewer<AVP_LOCAL_MP_MAX_PLAYERS){v->gl_mp_notice_r842[viewer][0]=kind;v->gl_mp_notice_r842[viewer][1]=other;v->gl_mp_notice_r842[viewer][2]=(unsigned)type;}
+#else
+    (void)v;(void)viewer;(void)kind;(void)other;(void)type;
+#endif
 }
 int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned subject,
     const u8 *maze,u16 width,u16 height,u32 xpos,u32 ypos,u32 angle,
-    unsigned level,u64 vblank,AvpLocalMpSourceFrame *out)
+    unsigned level,u64 vblank,const AvpMpWorldPresentationHistory *world_history,
+    AvpLocalMpSourceFrame *out)
 {
     AvpAvpGpuState *state,*subject_state=NULL;
     AvpJaguarFramebuffer *fb;
@@ -2897,7 +3420,7 @@ int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned su
        level<1u||level>15u||subject>=AVP_LOCAL_MP_MAX_ACTORS||
        !local_mp_view_ensure(v,player))return 0;
     state=v->local_mp_views[player].state;
-    if(avp_mp_life_level_changed(&v->local_mp_render_level[player],level)){
+    if(!spying && avp_mp_life_level_changed(&v->local_mp_render_level[player],level)){
         /* Smooth Presentation must never blend a duct's door bytes,
          * weapon/overlay pose or actor interpolation into the destination
          * level's first fade-in field. All 15 maps can have equal dimensions. */
@@ -2907,41 +3430,32 @@ int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned su
         state->map_smooth_camera=0u;
     }
     local_mp_waveform_select_species(state,(unsigned)player_type>>2);
-    if(spying){
-        const AvpAvpGpuState *previous=NULL;
-        int previous_matches_level=0;
-        if(subject<AVP_LOCAL_MP_MAX_PLAYERS){
-            previous=v->local_mp_views[subject].state;
-            previous_matches_level=(v->local_mp_snapshot_level[subject]==level);
-        }
-        /* Borrow the observed WORLD's previous creature/object positions,
-         * rather than the viewing player's previous sub-level. A bot has
-         * no private snapshot, so pin AMP history to the live world for
-         * this single render; it must not animate stationary props. */
-        avp_mp_spy_entities_begin(state,previous,previous_matches_level,
+    /* Every viewport observes the same pre-tick world, regardless of actor
+     * simulation order. Do not overwrite its personal pose snapshot. */
+    {
+        const int previous_matches_tick=avp_mp_world_presentation_matches(
+            world_history,level,width,height,vblank);
+        /* Use the observed WORLD's preceding tick, including headless
+         * subjects. Camera, AMP poses and doors share the same alpha. */
+        avp_mp_spy_entities_begin(state,world_history,previous_matches_tick,
                   level1amps,avp_amp_slot_generation,&saved_entities);
         saved_prev_maze_size=state->prev_maze_size;
         memcpy(saved_prev_maze,state->prev_maze,sizeof saved_prev_maze);
-        /* Never interpolate a door against a different level's bytes.
-         * Human subjects have their own 10-Hz snapshot; headless bot
-         * subjects have no such previous map, so use the LIVE opening bytes
-         * instead of fabricating one from the observer's old sub-level. */
         state->prev_maze_size=0u;
-        if(subject<AVP_LOCAL_MP_MAX_PLAYERS){
-            AvpAvpGpuState *previous=v->local_mp_views[subject].state;
-            if(previous && previous->have_prev_sim &&
-               v->local_mp_snapshot_level[subject]==level &&
-               previous->prev_maze_size==(size_t)width*height*8u){
-                memcpy(state->prev_maze,previous->prev_maze,
-                       previous->prev_maze_size);
-                state->prev_maze_size=previous->prev_maze_size;
-            }
+        if(previous_matches_tick){
+            memcpy(state->prev_maze,world_history->maze,world_history->maze_size);
+            state->prev_maze_size=world_history->maze_size;
         }
+    }
+    if(spying){
+        const int pose_matches=avp_mp_spy_pose_matches(
+            v->local_mp_spy_weapon[subject].stamp,level,vblank);
         /* The viewer's scratch GPU owns the framebuffer, but the weapon
          * interpolation history must come from the observed actor. This
          * includes P5-P20 bots, which have no private render buffer. */
         saved_damage=state->prev_damage;
-        state->prev_damage=v->local_mp_spy_weapon[subject].damage;
+        state->prev_damage=pose_matches?v->local_mp_spy_weapon[subject].damage:
+            (AvpDamagePresentationSample){0};
         saved_wep_x=state->prev_wep_x;saved_wep_y=state->prev_wep_y;
         saved_overlay_id=state->prev_overlay_id;
         saved_overlay_species=state->prev_overlay_species;
@@ -2949,7 +3463,7 @@ int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned su
         saved_overlay_visible=state->prev_overlay_visible;
         saved_overlay_valid=state->prev_overlay_snapshot_valid;
         saved_swing_x=state->prev_swing_x;saved_swing_y=state->prev_swing_y;
-        state->prev_overlay_snapshot_valid=v->local_mp_spy_weapon[subject].valid;
+        state->prev_overlay_snapshot_valid=(u8)pose_matches;
         if(state->prev_overlay_snapshot_valid){
             state->prev_wep_x=v->local_mp_spy_weapon[subject].wep_x;
             state->prev_wep_y=v->local_mp_spy_weapon[subject].wep_y;
@@ -3015,12 +3529,20 @@ int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned su
           v->local_mp_controls.player[subject].gamepad_analog_movement &&
           v->local_mp_controls.player[subject].gamepad_enhanced_analog_controls));
     state->host_widescreen_fov=avp_host_has_extra_columns(fb->width,fb->height);
+    state->host_widescreen_hud=v->cfg.widescreen_hud&&state->host_widescreen_fov;
+    /* R900: multiplayer enters this renderer directly, bypassing the
+     * single-player lazy asset loader. Load the shared art only when a
+     * viewport can actually display it, including spy-camera views. */
+    if(state->host_widescreen_hud)
+        avp_pc_wide_hud_ensure_r858(v);
+    state->host_external_sprites=&v->hi_res_sprite_pack.images;
     state->host_hud_full_resolution=(unsigned char)!!v->cfg.high_resolution_world;
     state->host_filter_mode=(unsigned char)v->cfg.texture_filter_mode;
     state->host_aniso=(unsigned char)v->cfg.anisotropic_filter;
     state->host_filter_mask=0u;
     for(unsigned fi=0;fi<AVP_FILTER_TARGET_COUNT;fi++)if(v->cfg.filter_target[fi])state->host_filter_mask|=(unsigned char)(1u<<fi);
     state->host_hires_automap=(unsigned char)!!v->cfg.high_resolution_automap;
+    state->host_hires_motion_tracker=(unsigned char)!!v->cfg.high_resolution_motion_tracker;
     state->host_hires_tracker_blips=(unsigned char)!!v->cfg.high_resolution_tracker_blips;
     state->host_hires_predator_awa=(unsigned char)!!v->cfg.high_resolution_predator_awa;
     state->host_predator_awa_detail=(unsigned char)v->cfg.predator_awa_detail;
@@ -3045,13 +3567,17 @@ int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned su
         v->local_mp_crosshair_swing_x[player]=crosshair_pose.swing_x;
         v->local_mp_crosshair_swing_enabled[player]=crosshair_pose.swing_enabled;
     }
-    avp_gpu_render_maze(state,fb,maze,width,height,xpos,ypos,angle,
+    int gpu_attempt=avp_pc_video_local_mp_gpu_attempt_r805(v),gpu_ok=0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(gpu_attempt)gpu_ok=avp_pc_gl_direct_view_r805(v,state,maze,width,height,xpos,ypos,angle,level,fb->width,fb->height,1,vblank,(int)player);
+#endif
+    if(!gpu_attempt)avp_gpu_render_maze(state,fb,maze,width,height,xpos,ypos,angle,
                         1,level,vblank,v->cfg.smooth_presentation,
                         v->cfg.debug_immediate_in_game);
+    avp_mp_spy_entities_end(state,&saved_entities);
+    memcpy(state->prev_maze,saved_prev_maze,sizeof saved_prev_maze);
+    state->prev_maze_size=saved_prev_maze_size;
     if(spying){
-        avp_mp_spy_entities_end(state,&saved_entities);
-        memcpy(state->prev_maze,saved_prev_maze,sizeof saved_prev_maze);
-        state->prev_maze_size=saved_prev_maze_size;
         state->prev_damage=saved_damage;
         state->prev_wep_x=saved_wep_x;state->prev_wep_y=saved_wep_y;
         state->prev_overlay_id=saved_overlay_id;
@@ -3072,8 +3598,13 @@ int avp_pc_video_local_mp_render_actor(AvpPcVideo *v,unsigned player,unsigned su
         memcpy(state->predator_scope_seg_valid,saved_scope_segment_valid,
                sizeof saved_scope_segment_valid);
     }
+    if(gpu_attempt){
+        if(!gpu_ok)return 0;
+        out->pixels=NULL;out->width=fb->width;out->height=fb->height;out->pitch=0;out->gpu_drawn=1;
+        return 1;
+    }
     if(!fb->pixels)return 0;
-    out->pixels=fb->pixels;
+    out->gpu_drawn=0;out->pixels=fb->pixels;
     out->width=fb->width;out->height=fb->height;out->pitch=fb->width;
     return 1;
 }
@@ -3128,8 +3659,6 @@ int avp_pc_video_local_mp_snapshot_actor(AvpPcVideo *v,unsigned player,
        !local_mp_view_ensure(v,player))return 0;
     state=v->local_mp_views[player].state;
     avp_gpu_snapshot_sim(state,maze,width,height);
-    v->local_mp_snapshot_level[player]=(cur_level>=1 && cur_level<=15)?
-        (unsigned)cur_level:0u;
     return 1;
 }
 #endif
@@ -3162,6 +3691,8 @@ static int map_editor_ensure(AvpPcVideo *v)
     }
     s=malloc(sizeof(*s));if(!s)return 0;
     *s=v->gpu;
+    s->host_static_world=NULL;
+    s->host_static_world_allowed=0;
     s->hud_native_tiles=NULL;
     s->host_hud_replay_storage=NULL;
     avp_gpu_sprite_scratch_detach(&s->host_aaf_sprite_scratch);
@@ -3178,12 +3709,159 @@ static int map_editor_ensure(AvpPcVideo *v)
      if(!avp_jaguar_framebuffer_init(&v->map_editor_fb,width,456u)){free(s);return 0;}}
     v->map_editor_gpu=s;return 1;
 }
+#ifdef AVP_GL_DIRECT_BUILD
+static const char *const avp_gl_direct_reasons_r820[]={"view/settings", "geometry filter/AF", "GL context/viewport/V-Sync", "ray capture", "world artwork/spans", "actor artwork/filter", "HUD artwork/filter/effect", "weapon artwork/filter", "GPU world/foreground draw", "GPU effects/swap"};
+static const char *const avp_gl_direct_view_names_r804[]={
+    "invalid ROM/maze", "source-world disabled by environment", "native CRY experiment",
+    "F12 menu open", "frontend", "computer terminal", "automap (scenery-only)",
+    "debug status", "VR preview", "GPS overlay", "invalid viewport", "active multiplayer/menu"};
+#endif
 void avp_pc_video_destroy(AvpPcVideo*v){if(!v)return;
+    if(pc_diag_r840.file){uint64_t now=avp_pc_now_ns();avp_diag_frame_summary_r840(&pc_diag_r840,now);diag_snapshot_r840(v,now);avp_diag_flush_r840(&pc_diag_r840);}
+#ifdef AVP_GL_PRESENT_BUILD
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    if(v->gl_world.modal_rgb_uploads_r836||v->gl_world.modal_rgb_reuses_r836)
+        diag_video_printf_r840("[OpenGL modal RGB R836] %llu uploads (%llu partial), %llu exact reuses, %llu bytes.\n",
+            (unsigned long long)v->gl_world.modal_rgb_uploads_r836,(unsigned long long)v->gl_world.modal_rgb_partial_r836,
+            (unsigned long long)v->gl_world.modal_rgb_reuses_r836,(unsigned long long)v->gl_world.modal_rgb_bytes_r836);
+    if(v->gl_world.stereo_frames)
+        diag_video_printf_r840("[OpenGL R784] Stereo frames=%llu, CPU composition passes skipped=%llu.\n",
+            (unsigned long long)v->gl_world.stereo_frames,(unsigned long long)v->gl_world.stereo_cpu_skips);
+    if(v->gl_complete_frames||v->gl_filtered_capture_skips)
+        diag_video_printf_r840("[OpenGL R783] Complete source frames=%llu, CPU output passes skipped=%llu, unsupported filtered captures bypassed=%llu.\n",
+            (unsigned long long)v->gl_complete_frames,(unsigned long long)v->gl_complete_skips,
+            (unsigned long long)v->gl_filtered_capture_skips);
+    if(v->gl_cpu_output_skips||v->gl_cpu_output_recoveries)
+        diag_video_printf_r840("[OpenGL R782] CPU final-output passes skipped=%llu (logical output bytes=%llu), lazy fallback recoveries=%llu.\n",
+            (unsigned long long)v->gl_cpu_output_skips,(unsigned long long)v->gl_cpu_output_bytes,
+            (unsigned long long)v->gl_cpu_output_recoveries);
+    if(v->gl_world.frames||v->gl_world_rejected)diag_video_printf_r840("[OpenGL] Summary: %u source frames, %u readbacks verified, %u rejected captures, %u texture uploads, %u texture reuses.\n",v->gl_world.frames,v->gl_world_verified,v->gl_world_rejected,v->gl_world.uploads,v->gl_world.reuses);
+    if(v->gl_world.frames)diag_video_printf_r840("[OpenGL] GPU source-art cache: %llu returning-slot reuses, %llu evictions, %llu uploaded bytes, %zu logical retained bytes.\n",
+        (unsigned long long)v->gl_world.art_return_reuses,(unsigned long long)v->gl_world.art_evictions,
+        (unsigned long long)v->gl_world.art_upload_bytes,v->gl_world.art_retained_bytes);
+    if(v->gl_world.frames)diag_video_printf_r840("[OpenGL] CLUT shader frames: %u; bilinear source frames: %u.\n",v->gl_world_clut_frames,v->gl_world.filtered_frames);
+    if(v->gl_world.frames)diag_video_printf_r840("[OpenGL] Geometry transfers: %u uploads (%u partial), %u reuses, %llu bytes; foreground transfers: %u uploads, %u reuses, %llu bytes.\n",
+        v->gl_world.geometry_uploads,v->gl_world.geometry_partial_uploads,v->gl_world.geometry_reuses,(unsigned long long)v->gl_world.geometry_bytes,
+        v->gl_world.foreground_uploads,v->gl_world.foreground_reuses,(unsigned long long)v->gl_world.foreground_bytes);
+    if(v->gl_world_rejected)diag_video_printf_r840("[OpenGL] Capture rejection breakdown: incomplete scene=%u, foreground cap=%u, layered source=%u, world parity=%u.\n",v->gl_world_reasons[0],v->gl_world_reasons[1],v->gl_world_reasons[2],v->gl_world_reasons[3]);
+    if(v->gl_world.compact_geometry_uploads)diag_video_printf_r840("[OpenGL R791] Compact bilinear geometry: %llu uploads, %llu logical transfer bytes avoided.\n",
+        (unsigned long long)v->gl_world.compact_geometry_uploads,(unsigned long long)v->gl_world.compact_geometry_bytes_avoided);
+    if(v->gl_tape_builds||v->gl_tape_reuses)diag_video_printf_r840("[OpenGL] CPU projection tape: %llu builds, %llu exact reuses.\n",(unsigned long long)v->gl_tape_builds,(unsigned long long)v->gl_tape_reuses);
+    if(v->gl_world.frames)diag_video_printf_r840("[OpenGL] Certified tape submissions: %llu geometry packs, %llu art comparisons, %llu CRY comparisons avoided; %llu logical source bytes.\n",
+        (unsigned long long)v->gl_world.tape_pack_skips,(unsigned long long)v->gl_world.tape_art_skips,
+        (unsigned long long)v->gl_world.tape_lut_skips,(unsigned long long)v->gl_world.tape_bytes_avoided);
+    if(v->gl_world.frames)diag_video_printf_r840("[OpenGL] Cross-tape CRY reuse: %llu comparisons avoided; %llu logical source bytes.\n",
+        (unsigned long long)v->gl_world.cross_tape_lut_skips,(unsigned long long)(v->gl_world.cross_tape_lut_skips*65536u*4u));
+    if(v->gl_world.frames)diag_video_printf_r840("[OpenGL] Cross-tape art reuse: %llu comparisons avoided; %llu logical source bytes.\n",
+        (unsigned long long)v->gl_world.cross_tape_art_skips,(unsigned long long)v->gl_world.cross_tape_art_bytes);
+    if(v->gl_raster_reuses||v->gl_raster_audits||v->gl_raster_audit_errors)
+        diag_video_printf_r840("[OpenGL] CPU world raster: %llu exact restores, %llu independent audits, %llu audit failures.\n",
+            (unsigned long long)v->gl_raster_reuses,(unsigned long long)v->gl_raster_audits,
+            (unsigned long long)v->gl_raster_audit_errors);
+    if(v->gl_parity_reuses||v->gl_parity_full)diag_video_printf_r840("[OpenGL] CPU world parity: %llu full comparisons, %llu exact snapshot comparisons.\n",(unsigned long long)v->gl_parity_full,(unsigned long long)v->gl_parity_reuses);
+    if(v->gl_art_cache.hits||v->gl_art_cache.misses)diag_video_printf_r840("[OpenGL] CPU source-art cache: %llu hits, %llu misses, %llu packed bytes avoided, %zu retained bytes.\n",
+        (unsigned long long)v->gl_art_cache.hits,(unsigned long long)v->gl_art_cache.misses,
+        (unsigned long long)v->gl_art_cache.packed_bytes_avoided,v->gl_art_cache.retained_bytes);
+    if(v->gl_world.frames)diag_video_printf_r840("[OpenGL] CPU hidden-art cache: %llu pressure evictions, %llu impossible admissions bypassed.\n",(unsigned long long)v->gl_art_cache.hidden_evictions,(unsigned long long)v->gl_art_cache.pressure_bypasses);
+#ifdef AVP_GL_DIRECT_BUILD
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(v->gl_mp_frames_r805||v->gl_mp_fallbacks_r805)diag_video_printf_r840("[OpenGL direct multiplayer] %llu complete GPU frames; %llu rejected GPU frames.\n",(unsigned long long)v->gl_mp_frames_r805,(unsigned long long)v->gl_mp_fallbacks_r805);
+    diag_video_printf_r840("[OpenGL multiplayer UI] %llu GPU glyph panel frames, %llu GPU fade views.\n",(unsigned long long)v->gl_mp_panel_draws_r806,(unsigned long long)v->gl_mp_fade_draws_r806);
+    if(v->gl_mp_frames_r805){
+        for(unsigned p=0;p<AVP_LOCAL_MP_MAX_PLAYERS;p++){
+            const AvpGLDirectCacheR792 *c=p?&v->gl_mp_direct_r806[p-1]:&v->gl_direct;
+            const AvpGLDirectBankR798 *b=p?&v->gl_mp_bank_r806[p-1]:&v->gl_direct_bank;
+            if(c->frames)diag_video_printf_r840("[OpenGL multiplayer cache P%u] %llu draws, %llu texture-array builds, %llu art uploads, %llu bank reuses, effective AF %.1fx.\n",p+1u,(unsigned long long)c->frames,(unsigned long long)c->native_builds,(unsigned long long)c->art_uploads,(unsigned long long)b->hits,c->native_effective_af);
+        }
+    }
+#endif
+    if(v->gl_fp_rgba_frames_r822)diag_video_printf_r840("[OpenGL RGBA weapons] %llu successful replacement weapon views.\n",(unsigned long long)v->gl_fp_rgba_frames_r822);
+    if(v->gl_direct_gameplay_ok)diag_video_printf_r840("[OpenGL direct gameplay] %llu successful world+actors+weapons+HUD frames; native HUD uploaded %llu bytes (%llu updates, %llu reused). No CPU world raster or parity pass.\n",
+        (unsigned long long)v->gl_direct_gameplay_ok,(unsigned long long)v->gl_world.hud_upload_bytes,
+        (unsigned long long)v->gl_world.hud_uploads,(unsigned long long)v->gl_world.hud_reuses);
+    if(v->gl_direct_ok)diag_video_printf_r840("[OpenGL direct foreground] Actor source %llu bytes (%llu uploads, %llu reuses); weapon source %llu bytes (%llu uploads, %llu reuses).\n",
+        (unsigned long long)v->gl_direct.foreground_bytes[0],(unsigned long long)v->gl_direct.foreground_uploads[0],(unsigned long long)v->gl_direct.foreground_reuses[0],
+        (unsigned long long)v->gl_direct.foreground_bytes[1],(unsigned long long)v->gl_direct.foreground_uploads[1],(unsigned long long)v->gl_direct.foreground_reuses[1]);
+    if(v->gl_direct_bank.hits||v->gl_direct_bank.builds)diag_video_printf_r840("[OpenGL direct world bank] %llu builds, %llu exact reuses, %llu CPU packed-bank bytes avoided.\n",
+        (unsigned long long)v->gl_direct_bank.builds,(unsigned long long)v->gl_direct_bank.hits,(unsigned long long)v->gl_direct_bank.bytes_avoided);
+    if(v->gl_direct_art_move_bytes)diag_video_printf_r840("[OpenGL direct foreground] %llu bytes of duplicate CPU source-bank copying avoided by ownership transfer.\n",(unsigned long long)v->gl_direct_art_move_bytes);
+    if(v->gl_direct.actor_gpu_copy_bytes)diag_video_printf_r840("[OpenGL direct actors] %llu bytes copied GPU-to-GPU for exact alpha blending; no CPU backdrop upload.\n",(unsigned long long)v->gl_direct.actor_gpu_copy_bytes);
+    if(v->gl_direct.fp_gpu_copy_bytes)diag_video_printf_r840("[OpenGL direct weapons] %llu bytes copied GPU-to-GPU for exact filtered edge blending; no CPU backdrop upload.\n",(unsigned long long)v->gl_direct.fp_gpu_copy_bytes);
+    if(v->gl_direct_art_cache_r820.hits||v->gl_direct_art_cache_r820.misses)
+        diag_video_printf_r840("[OpenGL direct art cache] %llu hits, %llu misses, %llu pressure bypasses, %zu retained bytes.\n",
+        (unsigned long long)v->gl_direct_art_cache_r820.hits,(unsigned long long)v->gl_direct_art_cache_r820.misses,
+        (unsigned long long)v->gl_direct_art_cache_r820.pressure_bypasses,v->gl_direct_art_cache_r820.retained_bytes);
+    avp_vk_packed_art_cache_dispose(&v->gl_direct_art_cache_r820);
+    free(v->gl_direct_hud);v->gl_direct_hud=NULL;
+    free(v->gl_terminal_packet_r837);v->gl_terminal_packet_r837=NULL;
+    free(v->gl_tracker_r824.words);memset(&v->gl_tracker_r824,0,sizeof(v->gl_tracker_r824));
+    if(v->gl_tracker_frames_r824||v->gl_map_frames_r826||v->gl_scope_frames_r827)diag_video_printf_r840("[OpenGL enhanced HUD ink] %llu tracker + %llu automap + %llu Predator AWA GPU-composited views; %llu actual coverage upload bytes (%llu updates, %llu reuses), %llu unconditionally streamed bytes equivalent; no HUD readback on these views.\n",(unsigned long long)v->gl_tracker_frames_r824,(unsigned long long)v->gl_map_frames_r826,(unsigned long long)v->gl_scope_frames_r827,(unsigned long long)v->gl_world.tracker_bytes_r826,(unsigned long long)v->gl_world.tracker_uploads_r826,(unsigned long long)v->gl_world.tracker_reuses_r826,(unsigned long long)v->gl_tracker_bytes_r824);
+    if(v->gl_hud_compat_frames_r821)diag_video_printf_r840("[OpenGL HUD compatibility] %llu frames; %llu bytes transferred (crop read + upload); mean readback + HUD %.3f ms. GPU world raster retained.\n",
+        (unsigned long long)v->gl_hud_compat_frames_r821,(unsigned long long)v->gl_hud_compat_bytes_r821,
+        (double)v->gl_hud_compat_ns_r821/1e6/v->gl_hud_compat_frames_r821);
+    avp_jaguar_framebuffer_destroy(&v->gl_hud_compat_r821);
+#endif
+    avp_gl_world_reset(&v->gl_world);avp_vk_layered_frame_dispose(&v->gl_layered);avp_vk_packed_art_cache_dispose(&v->gl_art_cache);
+    avp_world_scene_destroy(&v->gl_scene);
+    avp_world_scene_destroy(&v->gl_previous_scene);
+#ifdef AVP_GL_DIRECT_BUILD
+    if(v->gl_direct_ok||v->gl_direct_rejected)diag_video_printf_r840("[OpenGL direct scenery benchmark] %llu GPU world frames (including HUD compatibility), %llu rejected; mean CPU submit incl. swap %.3f ms; %llu scene bytes, %llu art bytes (%llu uploads, %llu reuses). Direct benchmark may omit actors/weapons/HUD; direct gameplay includes native foreground. Enhanced Predator vision supported with native HUD coverage; unsupported cases retain compatibility. GPU final effects enabled.\n",(unsigned long long)v->gl_direct_ok,(unsigned long long)v->gl_direct_rejected,v->gl_direct_ok?(double)v->gl_direct_cpu_ns/1000000.0/v->gl_direct_ok:0.0,(unsigned long long)v->gl_direct.scene_bytes,(unsigned long long)v->gl_direct.art_bytes,(unsigned long long)v->gl_direct.art_uploads,(unsigned long long)v->gl_direct.art_reuses);
+    if(v->gl_direct.art_append_uploads_r825)diag_video_printf_r840("[OpenGL resident append] %llu suffix uploads, %llu bytes, %llu prefix bytes avoided.\n",(unsigned long long)v->gl_direct.art_append_uploads_r825,(unsigned long long)v->gl_direct.art_append_bytes_r825,(unsigned long long)v->gl_direct.art_append_avoided_r825);
+    if(v->gl_direct_bank.prefix_copy_avoided_r828)diag_video_printf_r840("[OpenGL resident CPU bank] %llu prefix-copy bytes avoided, %zu reserved bytes.\n",(unsigned long long)v->gl_direct_bank.prefix_copy_avoided_r828,v->gl_direct_bank.capacity_r828*4u);
+    if(v->gl_direct_bank.builds)diag_video_printf_r840("[OpenGL resident world bank] %llu subset reuses, %llu extensions, %zu resident bytes.\n",(unsigned long long)v->gl_direct_bank.retained_views_r823,(unsigned long long)v->gl_direct_bank.extended_r823,v->gl_direct_bank.words*4u);
+    if(v->gl_direct_rejected)diag_video_printf_r840("[OpenGL rejected attempts] mean %.3f ms, max %.3f ms, %llu >=16 ms (excludes subsequent fallback draw).\n",v->gl_reject_ns_r826/1e6/v->gl_direct_rejected,v->gl_reject_max_r826/1e6,(unsigned long long)v->gl_reject_slow_r826);
+    if(v->gl_direct_ok)diag_video_printf_r840("[OpenGL submit spikes] %llu >=16 ms; %llu with world upload; %llu with HUD >=8 ms; max %.3f ms.\n",(unsigned long long)v->gl_spike_count_r823,(unsigned long long)v->gl_spike_upload_r823,(unsigned long long)v->gl_spike_hud_r823,v->gl_spike_max_r823/1e6);
+    if(v->gl_level_profile_views)diag_video_printf_r840("[OpenGL level CPU stages] %llu successful views (all players); mean rays %.3f ms, artwork+span preparation %.3f ms. Excludes GPU draws and swap.\n",(unsigned long long)v->gl_level_profile_views,(double)v->gl_level_ray_ns/1000000.0/v->gl_level_profile_views,(double)v->gl_level_prepare_ns/1000000.0/v->gl_level_profile_views);
+    if(v->gl_direct.scene_uploads)diag_video_printf_r840("[OpenGL scene stream] %llu uploads, %llu exact reuses, %llu bytes avoided; %llu span visits / %llu per-group scan visits (primary view).\n",(unsigned long long)v->gl_direct.scene_uploads,(unsigned long long)v->gl_direct.scene_reuses,(unsigned long long)v->gl_direct.scene_bytes_avoided,(unsigned long long)v->gl_direct.native_span_visits,(unsigned long long)v->gl_direct.native_span_visits_full);
+    if(v->gl_direct.scene_partial_uploads)diag_video_printf_r840("[OpenGL scene dirty ranges] %llu partial uploads, %llu ranges, %llu additional bytes avoided (primary view).\n",(unsigned long long)v->gl_direct.scene_partial_uploads,(unsigned long long)v->gl_direct.scene_partial_ranges,(unsigned long long)v->gl_direct.scene_partial_bytes_avoided);
+    if(v->gl_direct.native_wall_vertices_full)diag_video_printf_r840("[OpenGL level raster] %llu wall vertices submitted / %llu unbatched; %llu depth-first flat draws.\n",(unsigned long long)v->gl_direct.native_wall_vertices,(unsigned long long)v->gl_direct.native_wall_vertices_full,(unsigned long long)v->gl_direct.native_early_flat_draws);
+    if(v->gl_direct.native_opaque_draws||v->gl_direct.native_cutout_draws)diag_video_printf_r840("[OpenGL wall early depth] %llu opaque draws, %llu coverage-tested draws.\n",(unsigned long long)v->gl_direct.native_opaque_draws,(unsigned long long)v->gl_direct.native_cutout_draws);
+    if(v->gl_direct.native_array_allocs||v->gl_direct.native_array_reuses)diag_video_printf_r840("[OpenGL level artwork] %llu array allocations, %llu retained arrays, %llu converted layers, %llu mipmap generations.\n",(unsigned long long)v->gl_direct.native_array_allocs,(unsigned long long)v->gl_direct.native_array_reuses,(unsigned long long)v->gl_direct.native_layer_updates,(unsigned long long)v->gl_direct.native_mipmap_builds);
+    if(v->gl_direct.native_copied_layers_r830)diag_video_printf_r840("[OpenGL resident array growth] %llu GPU-copied layers, %llu mip levels, %llu bytes; unchanged artwork conversion avoided.\n",(unsigned long long)v->gl_direct.native_copied_layers_r830,(unsigned long long)v->gl_direct.native_copied_levels_r830,(unsigned long long)v->gl_direct.native_copy_bytes_r830);
+    if(v->gl_direct.native_mip_layer_updates_r828)diag_video_printf_r840("[OpenGL selective mipmaps] %llu changed layers, %llu unchanged/spare layers avoided.\n",(unsigned long long)v->gl_direct.native_mip_layer_updates_r828,(unsigned long long)v->gl_direct.native_mip_layers_avoided_r828);
+    if(v->gl_direct.native_draws)diag_video_printf_r840("[OpenGL GPU texture filtering] %llu GPU mip/AF draw calls; %llu texture-array builds; effective AF %.1fx (device maximum %.1fx). No CPU destination texture filtering on these draws.\n",(unsigned long long)v->gl_direct.native_draws,(unsigned long long)v->gl_direct.native_builds,v->gl_direct.native_effective_af,v->gl_direct.native_max_af);
+    if(v->gl_direct.bank_compare_avoided)diag_video_printf_r840("[OpenGL direct immutable bank] %llu CPU comparison bytes avoided.\n",(unsigned long long)v->gl_direct.bank_compare_avoided);
+    if(v->gl_direct_skips)diag_video_printf_r840("[OpenGL direct scenery benchmark] %llu frames ineligible for direct rendering.\n",(unsigned long long)v->gl_direct_skips);
+    if(v->gl_direct_skips||v->gl_direct_rejected)diag_video_printf_r840("[OpenGL direct fallback totals] view/settings=%llu geometry filter/AF=%llu context/viewport=%llu rays=%llu world artwork/spans=%llu actors=%llu HUD=%llu weapons=%llu world draw=%llu effects/swap=%llu.\n",
+        (unsigned long long)v->gl_direct_blocks[0],(unsigned long long)v->gl_direct_blocks[1],(unsigned long long)v->gl_direct_blocks[2],(unsigned long long)v->gl_direct_blocks[3],(unsigned long long)v->gl_direct_blocks[4],(unsigned long long)v->gl_direct_blocks[5],(unsigned long long)v->gl_direct_blocks[6],(unsigned long long)v->gl_direct_blocks[7],(unsigned long long)v->gl_direct_blocks[8],(unsigned long long)v->gl_direct_blocks[9]);
+    if(v->gl_direct_blocks[0]){
+        diag_video_printf_r840("[OpenGL direct view gate totals] (simultaneous flags may overlap):");
+        for(unsigned i=0;i<12u;i++)if(v->gl_direct_view_blocks[i])
+            diag_video_printf_r840(" %s=%llu;",avp_gl_direct_view_names_r804[i],(unsigned long long)v->gl_direct_view_blocks[i]);
+        fputc('\n',stderr);
+    }
+    if(v->gl_direct.gpu_samples)diag_video_printf_r840("[OpenGL direct scenery benchmark] Asynchronous GPU scenery draw mean %.3f ms (%llu completed queries, %llu unavailable slots; excludes CPU preparation, final effects, swap, explicit upload calls).\n",(double)v->gl_direct.gpu_ns/1000000.0/v->gl_direct.gpu_samples,(unsigned long long)v->gl_direct.gpu_samples,(unsigned long long)v->gl_direct.gpu_query_skips);
+#if defined(__linux__)
+    diag_video_printf_r840("[OpenGL menu] %llu GPU draws, %llu rectangles/glyphs, %llu command bytes, %llu atlas uploads, %llu command uploads, %llu reuses.\n",(unsigned long long)v->gl_menu_r807.draws,(unsigned long long)v->gl_menu_r807.rects,(unsigned long long)v->gl_menu_r807.bytes,(unsigned long long)v->gl_menu_r807.atlas_uploads,(unsigned long long)v->gl_menu_r807.command_uploads,(unsigned long long)v->gl_menu_r807.command_reuses);
+#endif
+    avp_world_scene_destroy(&v->gl_direct_scene);
+#endif
+    avp_vk_layered_frame_dispose(&v->gl_layered);
+    avp_hybrid_overlay_destroy(&v->gl_overlay);
+#endif
+#ifdef AVP_GL_DIRECT_BUILD
+#if defined(__linux__)
+    avp_gl_menu_forget_r807(&v->gl_menu_r807);
+#endif
+    v->gl_last_modal_valid_r835=0;
+    avp_gl_direct_cache_forget_r792(&v->gl_direct);
+    avp_gl_direct_bank_free_r798(&v->gl_direct_bank);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    for(unsigned i=0;i<AVP_LOCAL_MP_MAX_PLAYERS-1;i++){
+        avp_gl_direct_cache_forget_r792(&v->gl_mp_direct_r806[i]);
+        avp_gl_direct_bank_free_r798(&v->gl_mp_bank_r806[i]);
+    }
+#endif
+#endif
+    diag_video_printf_r840("[Video shutdown] releasing OpenGL context.\n");
+    avp_gl_close_r702(&v->gl_present);
+#endif
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     /* Vulkan's Xlib surface must go before XDestroyWindow/XCloseDisplay. */
     avp_pc_hybrid_wsi_close(v);
 #endif
     for(unsigned i=0;i<4u;i++)avp_pc_vignette_destroy(&v->vignette_masks[i]);
+    diag_video_printf_r840("[Video shutdown] releasing host views and saving settings.\n");
     avp_pc_title_native_destroy(v->title_native);save_settings(v);
     map_editor_release(v);
     avp_mm_destroy(&v->map_maker);
@@ -3215,8 +3893,9 @@ if(v->mouse_grabbed&&v->dpy){XUngrabPointer(v->dpy,CurrentTime);v->mouse_grabbed
     free(v->local_mp_terminal_background);
     free(v->scanline_mp_raw);
 #endif
+    diag_video_printf_r840("[Video shutdown] releasing filter cache, artwork and framebuffers.\n");
     avp_filter_cache_destroy(v->gpu.host_filter_cache);v->gpu.host_filter_cache=NULL;
-    free(v->gameplay_fade_snapshot);avp_pc_hi_res_sprites_destroy(&v->hi_res_sprite_pack);avp_pc_hi_res_textures_destroy(&v->hi_res_texture_pack);avp_pc_prototype_textures_destroy(&v->prototype_textures);avp_gpu_state_destroy(&v->gpu);if(v->img){v->img->data=NULL;XDestroyImage(v->img);}avp_jaguar_framebuffer_destroy(&v->fb);avp_jaguar_framebuffer_destroy(&v->world_fb);avp_jaguar_framebuffer_destroy(&v->vr_eye_fb);avp_jaguar_framebuffer_destroy(&v->frontend_fb);present_destroy_image(v);
+    avp_pc_menu_destroy_r872(&v->hi_res_menu_r872);free(v->gameplay_fade_snapshot);avp_pc_hi_res_sprites_destroy(&v->hi_res_sprite_pack);avp_pc_hi_res_textures_destroy(&v->hi_res_texture_pack);avp_pc_prototype_textures_destroy(&v->prototype_textures);avp_gpu_state_destroy(&v->gpu);if(v->img){v->img->data=NULL;XDestroyImage(v->img);}avp_jaguar_framebuffer_destroy(&v->fb);avp_jaguar_framebuffer_destroy(&v->world_fb);avp_jaguar_framebuffer_destroy(&v->vr_eye_fb);avp_jaguar_framebuffer_destroy(&v->vr_left_fb);avp_jaguar_framebuffer_destroy(&v->frontend_fb);present_destroy_image(v);
 #ifndef _WIN32
     avp_present_shutdown(v);
 #endif
@@ -3240,6 +3919,7 @@ if(v->mouse_grabbed&&v->dpy){XUngrabPointer(v->dpy,CurrentTime);v->mouse_grabbed
     if(v->dpy && v->host_dm_window)XDestroyWindow(v->dpy,v->host_dm_window);
 #endif
 #endif
+    diag_video_printf_r840("[Video shutdown] closing window/display.\n");
     if(v->dpy){if(v->backbuf)XFreePixmap(v->dpy,v->backbuf);if(v->gc)XFreeGC(v->dpy,v->gc);if(v->win)XDestroyWindow(v->dpy,v->win);XCloseDisplay(v->dpy);}
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     /* R352: close the borrowed Display BEFORE unloading the last VkInstance.
@@ -3247,13 +3927,20 @@ if(v->mouse_grabbed&&v->dpy){XUngrabPointer(v->dpy,CurrentTime);v->mouse_grabbed
     avp_hybrid_overlay_destroy(&v->hybrid_overlay);
     avp_vk_wsi_gameplay_destroy(v->hybrid_wsi);
 #endif
-    free(v);}
+    free(v);diag_video_printf_r840("[Video shutdown] complete.\n");}
 int avp_pc_video_load_retail_textures(AvpPcVideo *v,const AvpRomImage *rom)
 {
+    invalidate_world_art_r891(v);
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    if(v)v->gl_depth_serial=0u;
+#endif
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     if(v){
         avp_vk_layered_frame_dispose(&v->hybrid_layered);
         avp_world_scene_invalidate(&v->hybrid_scene);
+        avp_world_scene_invalidate(&v->hybrid_previous_scene);
+        avp_vk_packed_art_cache_dispose(&v->hybrid_art_cache);
+        v->hybrid_depth_serial=0;
         avp_world_scene_invalidate(&v->hybrid_direct_scene);
         avp_hybrid_overlay_invalidate(&v->hybrid_overlay);
         v->hybrid_overlay_ready=0;
@@ -3267,16 +3954,92 @@ int avp_pc_video_load_retail_textures(AvpPcVideo *v,const AvpRomImage *rom)
     if(!v)return 0;
     map_editor_release(v); /* Borrowed ROM assets are about to be reloaded. */
     avp_pc_prototype_textures_destroy(&v->prototype_textures);
+    if(v->gpu.host_prototype_material_r874){
+        v->gpu.host_prototype_material_r874=NULL;
+        v->gpu.host_prototype_group_r889=0;
+        avp_pc_hi_res_textures_destroy(&v->hi_res_texture_pack);
+        if(v->gpu.host_filter_cache)avp_filter_cache_clear(v->gpu.host_filter_cache);
+    }
     {int count=avp_gpu_assets_load_retail(&v->gpu,rom);
      avp_pc_prototype_textures_capture(&v->prototype_textures,&v->gpu);
      prototype_texture_update(v);
      v->gpu.host_world_tex=v->hi_res_texture_pack.image;
+     v->gpu.host_world_apertures_r869=v->hi_res_texture_pack.aperture_r869;
+    v->gpu.host_native_apertures_r890=v->hi_res_texture_pack.native_aperture_r890;
      v->gpu.host_notice_tex=v->hi_res_texture_pack.notice;
      v->gpu.host_external_sprites=&v->hi_res_sprite_pack.images;
      v->gpu.host_world_tex_enabled=&v->cfg.hi_res_textures;
      if(!v->gpu.host_filter_cache)v->gpu.host_filter_cache=avp_filter_cache_create();
      hi_res_texture_update(v);
      return count;}
+}
+
+/* Mount April art in the normal game's existing GPU state. A missing used
+ * resource fails the mount instead of displaying a retail panel. */
+int avp_pc_video_bind_april_r875(AvpPcVideo *v,const char *root,const u8 *materials,int group){
+    AvpGpuRgbImage base[74]={0};AvpPcHiResTextures *pack=calloc(1,sizeof(*pack));
+    unsigned used[63]={0},framed[63]={0},nonstatic[63]={0},count=0;size_t budget=0;
+    unsigned char april_pairs[13][256];
+    if(!v||!root||!materials||!pack){free(pack);return 0;}
+    if(group==1){
+        char path[4096];int n=snprintf(path,sizeof(path),"%s/1994-04-08/original_textures",root);
+        if(n<0||(size_t)n>=sizeof(path)||!avp_proto_crc_read_r873(path,"window_pairs_r889.bin",&april_pairs[0][0],sizeof(april_pairs),0xa45f9604u)){
+            fprintf(stderr,"[Prototype April] Missing or invalid native window_pairs_r889.bin; refusing incorrect aperture geometry.\n");goto fail;
+        }
+    }
+    for(unsigned l=0;l<(group==1?12u:1u);l++)for(unsigned k=0;k<512;k++){
+        unsigned id=materials[l*512+k];if(id>=63)continue;used[id]=1;
+        unsigned type=(k>>3)&15u;if(k<256&&(type==3||type==4||type==6||type>=9))framed[id]=1;
+        if(k>=256||!avp_hr_static_cutout_r892(type))nonstatic[id]=1;
+    }
+    for(unsigned id=0;id<63;id++)if(used[id]){
+        if(!prototype_decode_r880(root,group,id,&base[id]))goto fail;
+        char path[4096];int n=snprintf(path,sizeof(path),"%s/%s/hi_res_textures/%02u.png",root,avp_early_directory_r880(group),id);
+        if(n<0||(size_t)n>=sizeof(path))goto fail;
+        AvpGpuRgbImage *hi=&pack->image[id];
+        if(avp_pc_hi_res_read_png(path,hi)){
+            size_t bytes=(size_t)hi->width*hi->height*(hi->alpha?4u:3u);
+            if(bytes>AVP_PC_HI_RES_MEMORY_LIMIT_R891-budget){
+                fprintf(stderr,"[Prototype textures] HD panel %02u skipped: decoded art budget exceeded.\n",id);
+                avp_gpu_free_rgb_image(hi);
+            }
+            else{budget+=bytes;pack->applied++;}
+        }
+        if(framed[id]){
+            AvpGpuRgbImage mask={0};n=snprintf(path,sizeof(path),"%s/%s/hi_res_textures/%02u_mask.png",root,avp_early_directory_r880(group),id);
+            if(hi->rgb&&n>=0&&(size_t)n<sizeof(path)&&avp_pc_hi_res_read_png(path,&mask)){
+                if((nonstatic[id]?avp_hr_explicit_profile_r870:avp_hr_explicit_static_profile_r892)(&pack->aperture_r869[id],mask.rgb,mask.alpha,mask.width,mask.height))
+                    (void)avp_pc_aperture_owns_coverage_r891(hi,&pack->aperture_r869[id]);
+                else fprintf(stderr,"[Prototype textures] HD panel %02u: unsupported mask; retaining original aperture.\n",id);
+                avp_gpu_free_rgb_image(&mask);
+            }
+            if(group>1)(void)prototype_profile_r880(root,group,id,&pack->native_aperture_r890[id]);
+            if(group>1&&!pack->native_aperture_r890[id].width)(void)avp_hr_profile_r869(&pack->native_aperture_r890[id],base[id].rgb,base[id].alpha,base[id].width,base[id].height);
+        }
+        count++;
+    }
+    invalidate_world_art_r891(v);
+    if(v->gpu.host_filter_cache)avp_filter_cache_clear(v->gpu.host_filter_cache);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    local_mp_view_release(v);
+#endif
+    map_editor_release(v);
+    avp_pc_prototype_textures_destroy(&v->prototype_textures);
+    avp_pc_hi_res_textures_destroy(&v->hi_res_texture_pack);
+    for(unsigned i=0;i<74;i++){avp_gpu_free_rgb_image(&v->gpu.panel_tex[i]);v->gpu.panel_tex[i]=base[i];}
+    v->hi_res_texture_pack=*pack;free(pack);
+    v->gpu.host_prototype_material_r874=materials;
+    v->gpu.host_prototype_group_r889=(unsigned)group;
+    memset(v->gpu.window_pair_loaded,0,sizeof(v->gpu.window_pair_loaded));
+    if(group==1){memcpy(v->gpu.window_pairs,april_pairs,sizeof(april_pairs));memset(v->gpu.window_pair_loaded,1,sizeof(v->gpu.window_pair_loaded));}
+    v->gpu.host_world_tex=v->hi_res_texture_pack.image;
+    v->gpu.host_world_apertures_r869=v->hi_res_texture_pack.aperture_r869;
+    v->gpu.host_native_apertures_r890=v->hi_res_texture_pack.native_aperture_r890;
+    v->gpu.host_notice_tex=NULL;v->gpu.textures_loaded=(int)count;
+    avp_pc_video_reset_presentation(v);return (int)count;
+fail:
+    for(unsigned i=0;i<74;i++)avp_gpu_free_rgb_image(&base[i]);
+    avp_pc_hi_res_textures_destroy(pack);free(pack);return 0;
 }
 
 static void setkey(AvpPcVideo*v,KeyCode code,KeySym sym,int down){
@@ -3626,8 +4389,7 @@ static void clear_focus_input(AvpPcVideo *v)
 int avp_pc_video_local_mp_bots_may_think(const AvpPcVideo *v)
 {
     return v && (v->local_mp.enabled || v->local_mp_walktest) &&
-        !v->frontend_input && !v->menu_open && !v->local_mp_open &&
-        !v->local_mp_paused;
+        !v->frontend_input && !v->local_mp_open && !v->local_mp_paused;
 }
 /* Host-frame look reads the same per-player controller reader as the
  * 10-Hz command sampler. Nonblocking; no independent joystick ownership,
@@ -4152,6 +4914,11 @@ static int mp_setup_adjust(AvpPcVideo *v,unsigned row,int direction)
         v->cfg.marine_start_shotgun=!v->cfg.marine_start_shotgun;
         return 1;
     }
+    if(row==AVP_LOCAL_MP_LEVEL_ROW){
+        v->local_mp.level_explicit=1u;
+        v->local_mp.dm_level=avp_select_cycle_r877(v->local_mp.dm_level,direction,v->april_available_r877,1);
+        return 1;
+    }
     return avp_local_mp_adjust(&v->local_mp,row,direction);
 }
 static void mp_setup_accept(AvpPcVideo *v)
@@ -4181,6 +4948,7 @@ static void mp_setup_accept(AvpPcVideo *v)
     if(v->local_mp_cursor==AVP_LOCAL_MP_CUSTOM_NAME_ROW)return;
     if(v->local_mp_cursor==AVP_LOCAL_MP_START_ROW){
         /* Never silently launch a retail level in place of a missing file. */
+        if(!avp_select_available_r880(v->local_mp.dm_level,v->april_available_r877))return;
         if(v->local_mp.dm_level==AVP_MP_CUSTOM_LEVEL &&
            (!map_maker_stem_valid(v->local_mp.custom_map_stem)||
             !map_maker_file_valid(&v->map_maker,v->local_mp.custom_map_stem))){
@@ -4274,6 +5042,13 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
             if(button_edge(v,v->cfg.mm_button[MM_TEX_MINUS]))AVP_MM_RECORD(m,avp_mm_adjust_target(m,-1));
         }
     }
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(v->dm_result_phase_r898){
+        const unsigned held=(button_down(v,v->cfg.menu_button_accept)||button_down(v,v->cfg.menu_button_back))?1u:0u;
+        if(v->dm_result_phase_r898==2u&&held&&!v->dm_result_pad_held_r898)v->dm_result_done_r898=1u;
+        v->dm_result_pad_held_r898=held;
+    }else
+#endif
     if(!v->capture_mode && button_edge(v,v->cfg.menu_button_open)){
 #ifdef AVP_LOCAL_MULTIPLAYER
         v->local_mp_open=0;
@@ -4283,8 +5058,15 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
         v->pad_buffered=0;v->quick_turn_pending=0;
         memset(v->key,0,sizeof(v->key));memset(v->pressed_sym,0,sizeof(v->pressed_sym));
     }
-    mouse_grab_update(v);while(XPending(v->dpy)){XEvent e;XNextEvent(v->dpy,&e);
+    /* R596: a continuously refilled input queue must not monopolize the
+     * host loop. Preserve order and leave any remaining events queued. */
+    mouse_grab_update(v);for(unsigned events=0;events<256u && XPending(v->dpy);events++){XEvent e;XNextEvent(v->dpy,&e);
 #ifdef AVP_HAVE_XSHM
+#ifndef _WIN32
+    if(e.type==Expose || e.type==ConfigureNotify || e.type==MapNotify ||
+       e.type==UnmapNotify || e.type==FocusIn || e.type==FocusOut)
+        avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
     if(v->shm_double_buffered && e.type==v->shm_completion_type){
         present_shm_event(v,&e);continue;
     }
@@ -4313,7 +5095,19 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
             e.xfocus.mode!=NotifyGrab && e.xfocus.mode!=NotifyUngrab)
         v->idle_window_focused=0;
 #endif
-    if(e.type==ClientMessage&&e.xclient.message_type==v->wm_protocols&&(Atom)e.xclient.data.l[0]==v->wm_delete)*quit=1;else if(e.type==DestroyNotify)*quit=1;else if(e.type==ConfigureNotify){if(e.xconfigure.width>0&&e.xconfigure.height>0){
+#ifdef _WIN32
+    /* The Win32 compatibility event does not carry X11 window/format fields. */
+    if((e.type==ClientMessage&&e.xclient.message_type==v->wm_protocols&&(Atom)e.xclient.data.l[0]==v->wm_delete)||e.type==DestroyNotify){
+#else
+    if((e.type==ClientMessage&&e.xclient.window==v->win&&e.xclient.format==32&&e.xclient.message_type==v->wm_protocols&&(Atom)e.xclient.data.l[0]==v->wm_delete)||(e.type==DestroyNotify&&e.xdestroywindow.window==v->win)){
+#endif
+        *quit=1;*pad=0xffffffffu;
+#ifndef _WIN32
+        avp_pc_idle_inhibit_set_active(v->idle_inhibit,0);
+#endif
+        diag_video_printf_r840("[Window close] main-window shutdown requested.\n");
+        return 1;
+    }else if(e.type==ConfigureNotify){if(e.xconfigure.width>0&&e.xconfigure.height>0){
         (void)resize_surface(v,(unsigned)e.xconfigure.width,(unsigned)e.xconfigure.height);
         /* A fullscreen/borderless resize can emit several asynchronous
          * ConfigureNotify events even after switching back to Windowed.
@@ -4586,6 +5380,21 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
     if(!d && (k==XK_Shift_L||k==XK_Shift_R) &&
        !key(v,k==XK_Shift_L?XK_Shift_R:XK_Shift_L))
         v->mm_nav_shift_latched=0;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(v->dm_result_phase_r898){
+        if(d&&!was&&v->dm_result_phase_r898==2u){
+            if(k==XK_Return||k==XK_KP_Enter||k==XK_space||k==XK_Escape)v->dm_result_done_r898=1u;
+            else if(k==XK_Right||k==XK_Down)v->dm_result_page_r898++;
+            else if((k==XK_Left||k==XK_Up)&&v->dm_result_page_r898)v->dm_result_page_r898--;
+        }
+        setkey(v,e.xkey.keycode,k,d);continue;
+    }
+#endif
+    /* Quickload is a session action, not an F2/menu binding. */
+    if(k==XK_F9){
+        if(d&&!was)v->pending_actions|=AVP_PC_ACTION_QUICKLOAD;
+        setkey(v,e.xkey.keycode,k,d);continue;
+    }
     if(v->menu_open && v->capture_mode==9){
         if(d&&!was){
             if(k!=XK_Escape&&v->capture_target>=0&&v->capture_target<AVP_MM_ACTIONS){
@@ -4800,8 +5609,7 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
     else if(!v->menu_open&&!v->frontend_input&&d&&!was&&!avp_computer_active()&&k==(KeySym)v->cfg.action_key[1])v->weapon_delta=1;
     else if(d&&!was&&!v->menu_open&&!v->frontend_input&&v->cfg.vr_sbs_preview&&
             k==XK_F10&&(e.xkey.state&ControlMask))v->vr_screenshot_requested=1;
-    else if(d&&!was&&k==XK_F5)v->pending_actions|=AVP_PC_ACTION_QUICKSAVE;
-    else if(d&&!was&&k==XK_F9)v->pending_actions|=AVP_PC_ACTION_QUICKLOAD;
+    else if(d&&!was&&k==XK_F5&&!v->frontend_input)v->pending_actions|=AVP_PC_ACTION_QUICKSAVE;
     else if(!v->menu_open&&d&&!was&&k==XK_Page_Up)v->stage_delta=1;
     else if(!v->menu_open&&d&&!was&&k==XK_Page_Down)v->stage_delta=-1;
     else if(!v->menu_open&&d&&!was&&k==XK_bracketleft)v->hz_delta=-1;
@@ -4866,7 +5674,7 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
 #endif
         else if(k==XK_Up)v->menu_cursor=(v->menu_cursor+menu_count(v)-1)%menu_count(v);
         else if(k==XK_Down)v->menu_cursor=(v->menu_cursor+1)%menu_count(v);
-        else if(k==XK_Left||k==XK_Right){if(v->menu_page==MENU_VIDEO)menu_video_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_FILTERING)menu_filtering_adjust(v,v->menu_cursor);else if(v->menu_page==MENU_VIGNETTE)menu_vignette_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_SCANLINES&&v->menu_cursor!=6)menu_scanlines_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_VR_HEADSET)menu_vr_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_AUDIO)menu_audio_adjust(v,v->menu_cursor,k==XK_Left?-1:1);
+        else if(k==XK_Left||k==XK_Right){if(v->menu_page==MENU_DIAGNOSTICS){if(v->menu_cursor>=1&&v->menu_cursor<=DIAG_COUNT)menu_diagnostics_choose_r840(v,v->menu_cursor);}else if(v->menu_page==MENU_VIDEO)menu_video_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_FILTERING)menu_filtering_adjust(v,v->menu_cursor);else if(v->menu_page==MENU_VIGNETTE)menu_vignette_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_SCANLINES&&v->menu_cursor!=6)menu_scanlines_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_VR_HEADSET)menu_vr_adjust(v,v->menu_cursor,k==XK_Left?-1:1);else if(v->menu_page==MENU_AUDIO)menu_audio_adjust(v,v->menu_cursor,k==XK_Left?-1:1);
 #ifdef AVP_LOCAL_MULTIPLAYER
             else if(v->menu_page==MENU_PLAYER_OPTIONS && v->menu_cursor==0)
                 v->local_mp_control_player=(v->local_mp_control_player+(k==XK_Left?3u:1u))%4u;
@@ -4875,7 +5683,7 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
             else if(v->menu_page==MENU_CHEATS && v->menu_cursor==2)menu_cheats_target_adjust(v,k==XK_Left?-1:1);
             else if(v->menu_page==MENU_CHEATS_FUJI||v->menu_page==MENU_CHEATS_BANANA||v->menu_page==MENU_CHEATS_GPS||v->menu_page==MENU_CHEATS_LEVEL)
                 original_cheat_adjust(v,v->menu_cursor,k==XK_Left?-1:1);
-            else {int id=menu_id(v,v->menu_cursor);if(id>=0 && !(v->menu_page==MENU_CHEATS_NEW && (id==175||id==176))){v->menu_index=id;menu_adjust(v,k==XK_Left?-1:1);mouse_grab_update(v);}}}
+            else {int id=menu_id(v,v->menu_cursor);if(id>=0 && !(v->menu_page==MENU_CHEATS_NEW && (id==175||id==176||id==212||id==213||id==215))){v->menu_index=id;menu_adjust(v,k==XK_Left?-1:1);mouse_grab_update(v);}}}
         else if(k==XK_Return||k==XK_space){menu_choose(v);mouse_grab_update(v);}
     }if(d&&!was)short_key_press(v,k);setkey(v,e.xkey.keycode,k,d);
     /* The PC-only controls must remain visibly interactive while the
@@ -5214,7 +6022,7 @@ int avp_pc_video_poll(AvpPcVideo*v,u32 *pad,int *quit){
          * press (keyboard or pad) as a NEW GAME selection. Wait for a
          * neutral frontend confirmation first; no gameplay input changes. */
         if(v->frontend_input && v->title_return_wait_release){
-            const u32 confirm=(1u<<FIRE_A)|(1u<<FIRE_B)|(1u<<FIRE_C);
+            const u32 confirm=(1u<<FIRE_A)|(1u<<FIRE_B)|(1u<<FIRE_C)|(1u<<OPTION)|(1u<<PAUSE);
             if((p&confirm)==confirm)v->title_return_wait_release=0;
             else p|=confirm;
         }
@@ -5405,6 +6213,52 @@ int avp_pc_video_take_refresh_level(AvpPcVideo *v)
     v->pending_actions&=~AVP_PC_ACTION_REFRESH_LEVEL;
     return 1;
 }
+unsigned avp_pc_video_session_actions(const AvpPcVideo *v)
+{return v?v->pending_actions&(AVP_PC_ACTION_QUICKLOAD|AVP_PC_ACTION_RESTART_TITLE):0u;}
+int avp_pc_video_take_quickload(AvpPcVideo *v)
+{
+    if(!v || !(v->pending_actions&AVP_PC_ACTION_QUICKLOAD))return 0;
+    v->pending_actions&=~AVP_PC_ACTION_QUICKLOAD;return 1;
+}
+void avp_pc_video_clear_session(AvpPcVideo *v)
+{
+    if(!v)return;
+    avp_pc_video_prepare_title_return(v);
+    avp_pc_video_original_reset(v);
+    avp_pc_video_new_health_reset(v);
+    v->infinite_health=v->infinite_ammo=v->freeze_enemies=v->tracker_cheat=0;
+    v->noclip=v->attacks_disabled=v->facehug_attach_disabled=0;
+    v->species_dirty=v->stage_delta=v->weapon_delta=v->hz_delta=0;
+    v->quick_turn_pending=0;v->capture_mode=0;v->cheat_target=0;
+    v->custom_browser_mode=0;v->cheat_level_is_new=0;
+    v->menu_repeat_direction=0;v->menu_repeat_next_ns=0;
+    v->modern_forward=v->modern_strafe=v->modern_turn=0.0f;
+    v->sim_forward=v->sim_strafe=v->sim_turn=v->mouse_delta=0.0f;
+    v->mouse_aim_active=v->use_button_held=0;
+    v->previous_poll_pad=UINT32_MAX;
+    avp_pc_analog_buffer_reset(&v->analog_buffer);
+    avp_gpu_automap_history_destroy(&v->automap_history);
+    avp_gpu_automap_reset(&v->gpu);
+    avp_gpu_hud_message_clear(&v->gpu);
+    avp_pc_video_end_gameplay_fade(v);
+    v->gpu.pause_op.active=v->gpu.pause_op.menu_visible=v->gpu.pause_op.cursor_visible=0;
+    v->gpu.computer_active=0;
+    v->presenting_world_hires=0;
+    avp_pc_video_reset_presentation(v);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    v->local_mp_open=v->local_mp_launch_pending=v->local_mp_paused=0;
+    memset(v->local_mp_cheat_actions,0,sizeof v->local_mp_cheat_actions);
+    for(unsigned p=0;p<AVP_LOCAL_MP_MAX_PLAYERS;p++){
+        AvpMpInputProfile *profile=&v->local_mp_controls.player[p];
+        profile->cheat_infinite_health=profile->cheat_infinite_ammo=0;
+        profile->cheat_tracker=profile->cheat_noclip=0;
+        profile->cheat_no_facehug=profile->cheat_no_enemy_attack=0;
+        avp_gpu_automap_history_destroy(&v->local_mp_automap_history[p]);
+    }
+    avp_pc_video_local_mp_walktest_mode(v,0);
+    local_mp_view_release(v);
+#endif
+}
 void avp_pc_video_prepare_title_return(AvpPcVideo *v)
 {
     if(!v)return;
@@ -5431,6 +6285,7 @@ int avp_pc_video_marine_pulse_los_hits(const AvpPcVideo*v){return v?v->cfg.marin
 int avp_pc_video_unlimited_shooting_range(const AvpPcVideo*v){return v?v->cfg.unlimited_shooting_range:0;}
 int avp_pc_video_persistent_enemy_health(const AvpPcVideo*v){return v?v->cfg.persistent_enemy_health:0;}
 int avp_pc_video_persistent_hazard_health(const AvpPcVideo*v){return v?v->cfg.persistent_hazard_health:0;}
+int avp_pc_video_queen_kill_score(const AvpPcVideo*v){return v?v->cfg.queen_kill_score:0;}
 int avp_pc_video_crawl_death_interrupt(const AvpPcVideo*v){return v?v->cfg.crawl_death_interrupt:0;}
 int avp_pc_video_generator_blast_radius(const AvpPcVideo*v){return v?v->cfg.generator_blast_radius:0;}
 unsigned avp_pc_video_enemy_number_multiplier(const AvpPcVideo*v){return v?v->cfg.enemy_number_multiplier:1u;}
@@ -5449,12 +6304,22 @@ int avp_pc_video_normalize_diagonal_enemy_movement_speed(const AvpPcVideo*v)
 {return v?v->cfg.normalize_diagonal_enemy_movement_speed:0;}
 unsigned avp_pc_video_enemy_activation_distance(const AvpPcVideo*v)
 {return v&&v->cfg.enemy_activation_distance>=0&&v->cfg.enemy_activation_distance<5?(unsigned)v->cfg.enemy_activation_distance:0u;}
+void avp_pc_video_level_catalog_r877(AvpPcVideo *v,int available,int active){
+    if(!v)return;
+    v->april_available_r877=available;v->april_active_r877=active;
+    v->level_choice_r877=active==1?17u:active==2?29u:active==3?30u:1u;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(!avp_select_available_r880(v->local_mp.dm_level,available))v->local_mp.dm_level=3u;
+#endif
+}
+unsigned avp_pc_video_selected_level_r877(const AvpPcVideo *v){return v?v->level_choice_r877:0u;}
 int avp_pc_video_cheat_custom_map(const AvpPcVideo *v,char *out,size_t cap)
 {
     if(!v||!out||cap<2u||!map_maker_stem_valid(v->cheat_custom_map_stem))return 0;
     return snprintf(out,cap,"%s",v->cheat_custom_map_stem)<(int)cap;
 }
 int avp_pc_video_facehug_attach_disabled(const AvpPcVideo*v){return v?v->facehug_attach_disabled:0;}
+unsigned avp_pc_video_spawn_enemy_choice_r898(const AvpPcVideo *v,unsigned p){return v&&p<4u?v->spawn_enemy_queued_r898[p]:7u;}
 int avp_pc_video_kill_selected_type(const AvpPcVideo*v){
     static const int kinds[8]={AC_ALIEN,AC_ACRAWL,AC_HUMAN,AC_PREDATOR,AC_FACEHUG,AC_EGG,AC_AQUEEN,AC_GEN};
     return kinds[v?(unsigned)v->kill_type_choice%8u:0u];
@@ -5465,6 +6330,8 @@ int avp_pc_video_original_god(const AvpPcVideo *v)
 {return avp_pc_video_original_god_player(v,0u);}
 int avp_pc_video_original_positioning_player(const AvpPcVideo *v,unsigned player)
 {return v && player<4u && v->orig_position[player];}
+int avp_pc_video_rapid_fire(const AvpPcVideo *v,unsigned player)
+{return v && player<4u && v->cheat_rapid_fire[player];}
 int avp_pc_video_original_positioning(const AvpPcVideo *v)
 {return avp_pc_video_original_positioning_player(v,0u);}
 void avp_pc_video_original_reset(AvpPcVideo *v)
@@ -5473,7 +6340,7 @@ void avp_pc_video_original_reset(AvpPcVideo *v)
     v->show_enemies_on_map=0;
     /* The speed cheat is not a saved game rule. Start every campaign with
      * Jaguar movement and no inherited P2-P4 values. */
-    for(unsigned p=0;p<4u;p++)v->cheat_double_movement[p]=0;
+    for(unsigned p=0;p<4u;p++){v->cheat_double_movement[p]=0;v->cheat_rapid_fire[p]=0;}
     memset(v->orig_fuji,0,sizeof(v->orig_fuji));
     memset(v->orig_banana,0,sizeof(v->orig_banana));
     memset(v->orig_position,0,sizeof(v->orig_position));
@@ -5633,15 +6500,15 @@ static void draw_mp_controls(AvpPcVideo *v,Drawable target)
     if(visible<3)visible=3;
     if(visible>count)visible=count;
     first=v->menu_cursor-visible/2;if(first<0)first=0;if(first>count-visible)first=count-visible;
-    XSetForeground(v->dpy,v->gc,BlackPixel(v->dpy,v->screen));
-    XFillRectangle(v->dpy,target,v->gc,12,12,boxw,(unsigned)(visible*18+52));
-    XSetForeground(v->dpy,v->gc,WhitePixel(v->dpy,v->screen));
+    menu_color_r807(v,BlackPixel(v->dpy,v->screen));
+    menu_rect_r807(v,target,12,12,boxw,(unsigned)(visible*18+52));
+    menu_color_r807(v,WhitePixel(v->dpy,v->screen));
     snprintf(line,sizeof(line),"PLAYER %u CONTROLS - %s%s",v->local_mp_control_player+1,
         v->local_mp_control_kind==0?"Keyboard":v->local_mp_control_kind==1?"Mouse":"Gamepad",
         v->capture_mode==6?" - PRESS A KEY (Esc cancels)":
         v->capture_mode==7?" - PRESS GAMEPAD BUTTON / AXIS (Esc cancels)":
         v->capture_mode==8?" - CLICK MOUSE BUTTON (Esc cancels)":"");
-    XDrawString(v->dpy,target,v->gc,36,30,line,(int)strlen(line));
+    menu_text_r807(v,target,36,30,line,(int)strlen(line));
     for(row=first;row<first+visible;row++){
         const char *label=row<AVP_MP_CONTROL_BIND_ROW?fixed[row]:
             avp_mp_input_action_name((unsigned)(row-AVP_MP_CONTROL_BIND_ROW));
@@ -5674,10 +6541,10 @@ static void draw_mp_controls(AvpPcVideo *v,Drawable target)
             else snprintf(value,sizeof(value),"Button %d",b);
         }
         snprintf(line,sizeof(line),"%c %-23s : %.170s",row==v->menu_cursor?'>':' ',label,value);
-        XDrawString(v->dpy,target,v->gc,36,52+(row-first)*18,line,(int)strlen(line));
+        menu_text_r807(v,target,36,52+(row-first)*18,line,(int)strlen(line));
     }
     {const char *hint="Arrows: Change | Enter: Bind | Delete: Unbind | Backspace: Back";
-     XDrawString(v->dpy,target,v->gc,36,52+visible*18+9,hint,(int)strlen(hint));}
+     menu_text_r807(v,target,36,52+visible*18+9,hint,(int)strlen(hint));}
 }
 #endif
 
@@ -5750,7 +6617,8 @@ static void mp_menu_navigation_step(AvpPcVideo *v,int direction)
             mp_preferences_adjust(v,v->menu_cursor);
         }else
 #endif
-        {if(v->menu_page==MENU_VIDEO)menu_video_adjust(v,v->menu_cursor,direction==3?-1:1);
+        {if(v->menu_page==MENU_DIAGNOSTICS){if(v->menu_cursor>=1&&v->menu_cursor<=DIAG_COUNT)menu_diagnostics_choose_r840(v,v->menu_cursor);}
+         else if(v->menu_page==MENU_VIDEO)menu_video_adjust(v,v->menu_cursor,direction==3?-1:1);
          else if(v->menu_page==MENU_FILTERING)menu_filtering_adjust(v,v->menu_cursor);else if(v->menu_page==MENU_VIGNETTE)menu_vignette_adjust(v,v->menu_cursor,direction==3?-1:1);else if(v->menu_page==MENU_SCANLINES&&v->menu_cursor!=6)menu_scanlines_adjust(v,v->menu_cursor,direction==3?-1:1);
          else if(v->menu_page==MENU_VR_HEADSET)menu_vr_adjust(v,v->menu_cursor,direction==3?-1:1);
          else if(v->menu_page==MENU_AUDIO)menu_audio_adjust(v,v->menu_cursor,direction==3?-1:1);
@@ -5758,7 +6626,7 @@ static void mp_menu_navigation_step(AvpPcVideo *v,int direction)
          else if(v->menu_page==MENU_CHEATS_FUJI||v->menu_page==MENU_CHEATS_BANANA||v->menu_page==MENU_CHEATS_GPS||v->menu_page==MENU_CHEATS_LEVEL)
              original_cheat_adjust(v,v->menu_cursor,direction==3?-1:1);
          else {int id=menu_id(v,v->menu_cursor);
-          if(id>=0 && !(v->menu_page==MENU_CHEATS_NEW && (id==175||id==176))){v->menu_index=id;menu_adjust(v,direction==3?-1:1);}}}
+          if(id>=0 && !(v->menu_page==MENU_CHEATS_NEW && (id==175||id==176||id==212||id==213||id==215))){v->menu_index=id;menu_adjust(v,direction==3?-1:1);}}}
         mouse_grab_update(v);
     }
 }
@@ -6698,6 +7566,20 @@ static void draw_map_maker_palette(AvpPcVideo *v,Drawable target)
     }
 }
 static void draw_menu(AvpPcVideo*v,Drawable target){
+#ifdef AVP_GL_WGL_BUILD
+    /* R858: Windows has no GL menu renderer.  Query the *existing* WGL
+     * adapter only when the Video settings page needs its renderer label,
+     * never during the retail title/logo animation or game startup.  The
+     * WGL drawable stays hidden while the original GDI menu is displayed. */
+    if(v->menu_page==MENU_VIDEO && v->cfg.renderer_requested==2 &&
+       !v->gl_present.attempted){
+        if(avp_gl_open_r702(&v->gl_present,v->dpy,v->win,v->screen))
+            diag_video_printf_r840("[OpenGL Windows] Detected %s (GL %d.%d); menu remains GDI.\n",
+                v->gl_present.device,v->gl_present.gl_major_r820,v->gl_present.gl_minor_r820);
+        else
+            diag_video_printf_r840("[OpenGL Windows] WGL initialization failed; check preceding driver/version diagnostics.\n");
+    }
+#endif
     if(v->menu_page==MENU_MM_BINDINGS||v->menu_page==MENU_MM_KEYS||
        v->menu_page==MENU_MM_MOUSE||v->menu_page==MENU_MM_PAD){draw_map_maker_bindings(v,target);return;}
     if(v->custom_browser_mode==2){
@@ -6705,20 +7587,20 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         unsigned ww=v->win_w?v->win_w:v->fb.width;
         unsigned wh=v->win_h?v->win_h:v->fb.height;
         unsigned boxw=ww>800u?760u:(ww>24u?ww-24u:0u);
-        XSetForeground(v->dpy,v->gc,BlackPixel(v->dpy,v->screen));
-        XFillRectangle(v->dpy,target,v->gc,12,12,boxw,wh>80u?wh-60u:wh);
-        XSetForeground(v->dpy,v->gc,WhitePixel(v->dpy,v->screen));
+        menu_color_r807(v,BlackPixel(v->dpy,v->screen));
+        menu_rect_r807(v,target,12,12,boxw,wh>80u?wh-60u:wh);
+        menu_color_r807(v,WhitePixel(v->dpy,v->screen));
         {const char *h="LEVEL SELECT - LOAD CUSTOM MAP";
-         XDrawString(v->dpy,target,v->gc,36,30,h,(int)strlen(h));}
+         menu_text_r807(v,target,36,30,h,(int)strlen(h));}
         if(!m->browser_count){const char *h="No .avpm maps found; Esc to return.";
-          XDrawString(v->dpy,target,v->gc,36,64,h,(int)strlen(h));}
+          menu_text_r807(v,target,36,64,h,(int)strlen(h));}
         else{unsigned begin=m->browser_cursor>10u?m->browser_cursor-10u:0u;
             for(unsigned j=begin;j<m->browser_count&&j<begin+14u;j++){
                 snprintf(entry,sizeof entry,"%c %s.avpm",j==m->browser_cursor?'>':' ',m->browser_files[j]);
-                XDrawString(v->dpy,target,v->gc,36,55+(int)(j-begin)*18,entry,(int)strlen(entry));
+                menu_text_r807(v,target,36,55+(int)(j-begin)*18,entry,(int)strlen(entry));
             }}
         {const char *h="Arrows/PgUp/PgDn: browse; Enter: select; Esc: cancel";
-         XDrawString(v->dpy,target,v->gc,36,(int)wh-30,h,(int)strlen(h));}
+         menu_text_r807(v,target,36,(int)wh-30,h,(int)strlen(h));}
         return;
     }
     if(v->menu_page==MENU_MAP_MAKER){
@@ -6777,7 +7659,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         "Menu Key: Open F12 Options", "Menu Button: Open F12 Options",
         "Enhancement: Remember Explored Automap",
         "P1 Button: Map Zoom In","P1 Button: Map Zoom Out",
-        "Restart Game (Return to Title)",
+        "Return To Main Menu",
         "Enhancement: Extend Draw Distance", "Enhancement: Extend Fog Distance",
         "Enhancement: Prototype Texture Restoration",
         "Enhancement: Unlimited Shooting Range",
@@ -6806,7 +7688,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         "High-Resolution Motion Tracker Blips",
         "High-Resolution Predator Audio Waveform Analyzer",
         "Predator AWA Waveform Detail",
-        "Cheat: Player Movement Speed","Cheat: Invincibility","Sound Effect Channels","Persistent Enemy Health","Persistent Hazard Health","Generator Blast Radius","Enemy Number Multiplier","Crawling Alien Death Interrupt"};
+        "Cheat: Player Movement Speed","Cheat: Invincibility","Sound Effect Channels","Persistent Enemy Health","Persistent Hazard Health","Generator Blast Radius","Enemy Number Multiplier","Crawling Alien Death Interrupt",[210]="Alien Queen Kill Score",[211]="High-Resolution Motion Tracker",[212]="Open All Doors In Level",[213]="Activate All Facehugger Eggs In Level",[214]="Rapid Fire",[215]="Set Security Clearance to 99",[216]="Prototype Actor Set (Next Session)",[217]="Spawn Enemy"};
 #ifdef AVP_LOCAL_MULTIPLAYER
     if(v->menu_page==MENU_MP_CONTROLS){draw_mp_controls(v,target);return;}
 #endif
@@ -6817,32 +7699,32 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
     if(visible>count)visible=count;
     int first=v->menu_cursor-visible/2;if(first<0)first=0;if(first>count-visible)first=count-visible;
     unsigned boxh=(unsigned)(visible*step+52);int y=42;
-    XSetForeground(v->dpy,v->gc,BlackPixel(v->dpy,v->screen));XFillRectangle(v->dpy,target,v->gc,12,12,boxw,boxh);XSetForeground(v->dpy,v->gc,WhitePixel(v->dpy,v->screen));
-    {const char*t=v->capture_mode?"INPUT CAPTURE: press button/axis or key (Delete clears, Backspace cancels)":menu_caption(v->menu_page);XDrawString(v->dpy,target,v->gc,x,28,t,(int)strlen(t));}
+    menu_color_r807(v,BlackPixel(v->dpy,v->screen));menu_rect_r807(v,target,12,12,boxw,boxh);menu_color_r807(v,WhitePixel(v->dpy,v->screen));
+    {const char*t=v->capture_mode?"INPUT CAPTURE: press button/axis or key (Delete clears, Backspace cancels)":menu_caption(v->menu_page);menu_text_r807(v,target,x,28,t,(int)strlen(t));}
     for(int row=first;row<first+visible;row++){const char*label;
         i=menu_id(v,row);value[0]=0;
         if(v->menu_page==MENU_MODIFIERS && i==209){
             snprintf(linebuf,sizeof(linebuf),"%c Facehugger Instant Death : %s",row==v->menu_cursor?'>':' ',v->cfg.facehugger_instant_death?"Enabled":"Disabled (original)");
-            XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+            menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
         }
         if(v->menu_page==MENU_MODIFIERS && i==208){
             snprintf(linebuf,sizeof(linebuf),"%c Marine Vent Facehuggers : %s",row==v->menu_cursor?'>':' ',v->cfg.vent_facehuggers?"Enabled (4B/4C: 3, 5B/5C: 5)":"Disabled (original)");
-            XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+            menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
         }
         if(v->menu_page==MENU_MODIFIERS && row>0){
             snprintf(linebuf,sizeof(linebuf),"%c %s >",row==v->menu_cursor?'>':' ',enemy_stat_names[row-1]);
-            XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+            menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
         }
         if(v->menu_page==MENU_ENEMY_STATS){
             unsigned field=(unsigned)(i-205),n=avp_stat_units(v->cfg.enemy_stats[v->menu_enemy_stat][field]);
             snprintf(linebuf,sizeof(linebuf),"%c %s: %s = %.2fx%s",row==v->menu_cursor?'>':' ',enemy_stat_names[v->menu_enemy_stat],enemy_stat_fields[field],n/4.0,field==AVP_STAT_HEALTH?" (spawn/reload)":"");
-            XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+            menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
         }
         if(i<0){
             if(v->menu_page==MENU_CHEATS_NEW){
                 const char *label="Level Select >";
                 snprintf(linebuf,sizeof(linebuf),"%c %s",row==v->menu_cursor?'>':' ',label);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             if(v->menu_page==MENU_CHEATS){
                 if(row==0)label="Original >";
@@ -6853,7 +7735,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                         row==v->menu_cursor?'>':' ',label,v->cheat_target+1u);
                 else
                     snprintf(linebuf,sizeof(linebuf),"%c %s",row==v->menu_cursor?'>':' ',label);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_CHEATS_ORIGINAL){
                 const unsigned p=v->cheat_target;
@@ -6861,7 +7743,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 int enabled=row==0?v->orig_fuji[p]:row==1?v->orig_banana[p]:v->orig_position[p];
                 snprintf(linebuf,sizeof(linebuf),"%c %-31s : %s (P%u)",row==v->menu_cursor?'>':' ',name,
                     enabled?"On":"Off",p+1u);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_CHEATS_FUJI||v->menu_page==MENU_CHEATS_BANANA||
                     v->menu_page==MENU_CHEATS_GPS||v->menu_page==MENU_CHEATS_LEVEL){
@@ -6876,8 +7758,9 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 const int live_valid=p==0u||v->orig_actor_valid[p];
                 if(level){
                     label=row==0?"Current Level":row==1?"Next Level":row==2?"Previous Level":
-                          row==3?"Custom Map":row==4?"Load Map":"Start Custom Map";
-                    if(row==0)snprintf(value,sizeof(value),"l(%02u)",v->orig_gps_level[p]);
+                          row==3?"Custom Map":row==4?"Load Map":row==5?"Start Custom Map":row==6?"Select Level":"Start Selected Level";
+                    if(row==0)snprintf(value,sizeof(value),"%s %02u",v->april_active_r877==1?"April Beta":v->april_active_r877==2?"August Alpha":v->april_active_r877==3?"October Beta":"Retail",v->orig_gps_level[p]);
+                    else if(row==6)avp_select_label_r877(v->level_choice_r877,value,sizeof(value));
                     else if(row==3)snprintf(value,sizeof(value),"%s.avpm",
                         v->cheat_custom_map_stem[0]?v->cheat_custom_map_stem:"<None>");
                     else if(!v->cheat_level_is_new&&!v->orig_banana[p])
@@ -6913,12 +7796,17 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                     else snprintf(value,sizeof(value),"PRESS ENTER");
                 }
                 snprintf(linebuf,sizeof(linebuf),"%c %s : %s",row==v->menu_cursor?'>':' ',label,value);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_DEBUG){
-                snprintf(linebuf,sizeof linebuf,"%c Refresh Level : PRESS ENTER",
-                    row==v->menu_cursor?'>':' ');
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                snprintf(linebuf,sizeof linebuf,"%c %s",row==v->menu_cursor?'>':' ',row==0?"Refresh Level : PRESS ENTER":"Diagnostics >");
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+            }
+            else if(v->menu_page==MENU_DIAGNOSTICS){
+                const char *name=row==0?"Recording":row==DIAG_COUNT+1?"Save snapshot":avp_diag_names_r840[row-1];
+                const char *state=row==0?(pc_diag_r840.failed?(pc_diag_r840.file?"LOG ERROR - ENTER TO STOP":"LOG ERROR - ENTER TO RETRY"):pc_diag_r840.file?"ON - ENTER TO STOP / SAVE":"OFF - ENTER TO START"):row==DIAG_COUNT+1?"PRESS ENTER":(v->cfg.diagnostic_mask_r840&(1u<<(row-1)))?"On":"Off";
+                snprintf(linebuf,sizeof linebuf,"%c %s : %s",row==v->menu_cursor?'>':' ',name,state);
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_ROOT){
                 static const char *labels[]={"Controls >","Video >","Audio >","Enhancements >","Cheats >","Debug >","Miscellaneous >","Map Maker"
@@ -6930,7 +7818,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 label=labels[row];
                 if(row==7){
                     snprintf(linebuf,sizeof linebuf,"%c %-34s : PRESS ENTER",row==v->menu_cursor?'>':' ',label);
-                    XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                    menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
                 }
             }
             else if(v->menu_page==MENU_AUDIO){
@@ -6951,11 +7839,11 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 default:label="Ambient Hissing Noises";snprintf(value,sizeof(value),"%s",v->cfg.audio_hissing_on?"On":"Off");break;
                 }
                 snprintf(linebuf,sizeof(linebuf),"%c %s : %s",row==v->menu_cursor?'>':' ',label,value);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_POST_PROCESSING){
                 snprintf(linebuf,sizeof(linebuf),"%c %s > : PRESS ENTER",row==v->menu_cursor?'>':' ',row==0?"Vignette":"Scanlines");
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_SCANLINES){
                 const AvpPcScanlines *s=&v->cfg.scanlines;
@@ -6974,7 +7862,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 default:label="Reset Scanline Settings";snprintf(value,sizeof(value),"PRESS ENTER");break;
                 }
                 snprintf(linebuf,sizeof(linebuf),"%c %s : %s",row==v->menu_cursor?'>':' ',label,value);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_VIGNETTE){
                 if(row==0){label="Vignette";
@@ -6982,7 +7870,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 else {label="Strength";
                     snprintf(value,sizeof(value),"%u%%",v->cfg.vignette_strength);}
                 snprintf(linebuf,sizeof(linebuf),"%c %s : %s",row==v->menu_cursor?'>':' ',label,value);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_VR_HEADSET){
                 if(row==0){label="Stereo Side-by-Side";
@@ -6999,13 +7887,13 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 else if(row==5){label="Center Preview Look";snprintf(value,sizeof(value),"PRESS ENTER");}
                 else {label="Save Stereo Screenshot";snprintf(value,sizeof(value),"%s",v->cfg.vr_sbs_preview?"PRESS ENTER (PPM)":"Enable Stereo first");}
                 snprintf(linebuf,sizeof(linebuf),"%c %s : %s",row==v->menu_cursor?'>':' ',label,value);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_FILTERING){
                 static const char *const categories[]={"HUD","Enemies","Player Weapons","Geometry","Props"};
                 snprintf(linebuf,sizeof(linebuf),"%c %-23s : %s",row==v->menu_cursor?'>':' ',
                          categories[row],v->cfg.filter_target[row]?"On":"Off");
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_VIDEO){
                 static const char *aspect[]={"4:3","16:9","16:10","21:9","32:9"};
@@ -7013,22 +7901,63 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 const int oldrow=row-2;
                 const int oldcount=menu_count(v)-2;
                 if(row==0){label="Renderer";
+                    if(v->cfg.renderer_requested==2){
+#ifdef AVP_GL_PRESENT_BUILD
+#if defined(AVP_GL_DIRECT_BUILD)
+                        /* The in-game direct view is intentionally disabled in F12 on
+                         * WGL, so use the last PLAY result rather than the current
+                         * (menu-time) gl_direct_last_gameplay flag.  Do not mistake
+                         * working GPU gameplay for CPU presentation. */
+#if defined(__linux__)
+                        if(!v->gl_menu_r807.capture&&v->menu_open&&v->gl_direct_last_play_result<0&&v->gl_direct_last_play_result>=-10)
+#else
+                        if(!v->cfg.show_fps&&v->menu_open&&v->gl_direct_last_play_result<0&&v->gl_direct_last_play_result>=-10)
+#endif
+                            snprintf(value,sizeof(value),"OpenGL (CPU fallback: %s)",avp_gl_direct_reasons_r820[-v->gl_direct_last_play_result-1]);
+                        else
+#endif
+                        snprintf(value,sizeof(value),"OpenGL (%s)",v->gl_present.ready&&(!v->cfg.video_vsync||v->gl_present.has_swap)?
+#ifdef AVP_GL_GAMEPLAY_BUILD
+#if defined(__linux__)
+                            (v->gl_menu_r807.capture?"direct GPU gameplay + menu":v->gl_direct_last_gameplay?(v->gl_hud_compat_last_r821?"GPU world + CPU HUD":"direct GPU gameplay"):v->menu_open&&v->gl_direct_last_play_result==1?(v->gl_hud_compat_last_r821?"CPU menu; GPU world + CPU HUD":"CPU menu; last game GPU"):v->gl_world.frames?"hybrid CPU+GPU":"CPU world + GL present"):
+#else
+                            (v->cfg.show_fps?"CPU: disable Show FPS for WGL":
+                             v->gl_direct_last_gameplay?(v->gl_hud_compat_last_r821?"GPU world + CPU HUD":"direct GPU gameplay"):
+                             v->menu_open&&v->gl_direct_last_play_result==1?
+                                 (v->gl_hud_compat_last_r821?"CPU menu; last GPU + CPU HUD":"CPU menu; last game GPU"):
+                             v->gl_world.frames?"hybrid CPU+GPU":"CPU world + GL present"):
+#endif
+#else
+                            "presentation":
+#endif
+                            "Software fallback");
+#else
+                        snprintf(value,sizeof(value),"OpenGL (Software fallback)");
+#endif
+                    }else
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
-                    if(v->cfg.renderer_requested){
+                    if(v->cfg.renderer_requested==1){
                         if(v->hybrid_frames_presented)
                             snprintf(value,sizeof(value),"Hybrid Vulkan (%u GPU frames accepted)",
                                 v->hybrid_frames_presented);
                         else
-                            snprintf(value,sizeof(value),"Hardware (0 GPU frames accepted)");
+                            snprintf(value,sizeof(value),"Vulkan (0 GPU frames accepted)");
                     }else
 #endif
                         snprintf(value,sizeof(value),"%s",
-                            v->cfg.renderer_requested?"Hardware (inactive)":"Software");
+                            v->cfg.renderer_requested==1?"Vulkan (inactive)":"Software");
                 }
                 else if(row==1){
                     int selected=avp_vk_find_selected(&v->vulkan_devices,v->cfg.vulkan_gpu_key);
                     label="Hardware GPU";
-                    if(!v->cfg.renderer_requested)snprintf(value,sizeof(value),"(select Hardware)");
+                    if(v->cfg.renderer_requested==2){
+#ifdef AVP_GL_PRESENT_BUILD
+                        snprintf(value,sizeof(value),"%.48s",v->gl_present.ready?v->gl_present.device:
+                            v->gl_present.attempted?"OpenGL initialization failed":"OpenGL not initialized");
+#else
+                        snprintf(value,sizeof(value),"OpenGL unavailable");
+#endif
+                    }else if(v->cfg.renderer_requested!=1)snprintf(value,sizeof(value),"(select Vulkan)");
                     else if(v->vulkan_devices.count==0)snprintf(value,sizeof(value),"Unavailable");
                     else if(selected>=0)snprintf(value,sizeof(value),"%.42s%s",
                         v->vulkan_devices.gpu[selected].name,
@@ -7054,6 +7983,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 else if(oldrow==8){label="Show FPS";snprintf(value,sizeof(value),"%s",v->cfg.show_fps?"On":"Off");}
                 else if(oldrow==9){label="V-Sync";snprintf(value,sizeof(value),"%s",avp_present_available(v)?(v->cfg.video_vsync?"On":"Off"):"Unavailable");}
                 else if(oldrow==10){label="Disable Fog";snprintf(value,sizeof(value),"%s",v->cfg.disable_fog?"On":"Off");}
+                else if(oldrow==oldcount-6){label="Widescreen HUD";snprintf(value,sizeof(value),"%s",v->cfg.widescreen_hud?"On":"Off");}
                 else if(oldrow==oldcount-5){static const char *m[]={"Nearest (Jaguar)","Nearest Mipmap","Bilinear"};
                     label="Texture Filtering";snprintf(value,sizeof(value),"%s",m[v->cfg.texture_filter_mode<3u?v->cfg.texture_filter_mode:0u]);}
                 else if(oldrow==oldcount-4){label="Anisotropic Filtering";
@@ -7067,6 +7997,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 else if(oldrow==6){label="Show FPS";snprintf(value,sizeof(value),"%s",v->cfg.show_fps?"On":"Off");}
                 else if(oldrow==7){label="V-Sync";snprintf(value,sizeof(value),"%s",avp_present_available(v)?(v->cfg.video_vsync?"On":"Off"):"Unavailable");}
                 else if(oldrow==8){label="Disable Fog";snprintf(value,sizeof(value),"%s",v->cfg.disable_fog?"On":"Off");}
+                else if(oldrow==oldcount-6){label="Widescreen HUD";snprintf(value,sizeof(value),"%s",v->cfg.widescreen_hud?"On":"Off");}
                 else if(oldrow==oldcount-5){static const char *m[]={"Nearest (Jaguar)","Nearest Mipmap","Bilinear"};
                     label="Texture Filtering";snprintf(value,sizeof(value),"%s",m[v->cfg.texture_filter_mode<3u?v->cfg.texture_filter_mode:0u]);}
                 else if(oldrow==oldcount-4){label="Anisotropic Filtering";
@@ -7077,7 +8008,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 else {label="VR Headset >";snprintf(value,sizeof(value),"PRESS ENTER");}
 #endif
                 snprintf(linebuf,sizeof(linebuf),"%c %s : %s",row==v->menu_cursor?'>':' ',label,value);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
 #ifdef AVP_LOCAL_MULTIPLAYER
             else if(v->menu_page==MENU_PLAYER_OPTIONS){
@@ -7088,7 +8019,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                         v->local_mp_control_player==1?"Player 2":
                         v->local_mp_control_player==2?"Player 3":"Player 4"):
                         "PRESS ENTER");
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,
+                menu_text_r807(v,target,x,y+(row-first)*step,
                     linebuf,(int)strlen(linebuf));continue;
             }
             else if(v->menu_page==MENU_MP_PREFERENCES){
@@ -7108,7 +8039,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 snprintf(linebuf,sizeof linebuf,"%c %-30s : %s",
                     row==v->menu_cursor?'>':' ',prefs[row],
                     (v->local_mp_control_player==0?p1[row]:vals[row])?"On":"Off");
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,
+                menu_text_r807(v,target,x,y+(row-first)*step,
                     linebuf,(int)strlen(linebuf));continue;
             }
 #endif
@@ -7116,7 +8047,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
             else if(v->menu_page==MENU_GAMEPAD)label=row==0?"Axes & Deadzones >":(row==2?"Frontend Buttons >":(v->cfg.controller_mode_jaguar?"Jaguar Virtual Pad Buttons >":"PC Action Buttons >"));
             else if(v->menu_page==MENU_KEYS)label=(v->cfg.controller_mode_jaguar||row==1)?"Frontend Keys >":"PC Action Keys >";
             else label=row==0?"Mouse Settings >":"Mouse Bindings >";
-            snprintf(linebuf,sizeof(linebuf),"%c %s",row==v->menu_cursor?'>':' ',label);XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;}
+            snprintf(linebuf,sizeof(linebuf),"%c %s",row==v->menu_cursor?'>':' ',label);menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;}
         label=names[i];
 #ifdef AVP_LOCAL_MULTIPLAYER
         if(v->menu_page==MENU_CHEATS_NEW && v->cheat_target>0u){
@@ -7139,7 +8070,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
                 if(i==197)snprintf(value,sizeof(value),"%dx (Player %u)",player_value+1,v->cheat_target+1u);
                 else snprintf(value,sizeof(value),"%s (Player %u)",player_value?"Enabled":"Disabled",v->cheat_target+1u);
                 snprintf(linebuf,sizeof(linebuf),"%c %s : %s",row==v->menu_cursor?'>':' ',label,value);
-                XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
+                menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));continue;
             }
         }
 #endif
@@ -7157,7 +8088,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         case 77:snprintf(value,sizeof(value),"%s",v->cfg.tracker_sounds_enabled?"On":"Off");break;
         case 110:snprintf(value,sizeof(value),"%s",v->cfg.player_pain_sounds_enabled?"On":"Off");break;
         case 123:{static const char *kinds[]={"Alien","Crawling Alien","Marine","Predator","Facehugger","Facehugger Egg","Queen","Generator"};snprintf(value,sizeof(value),"%s",kinds[(unsigned)v->kill_type_choice%8u]);break;}
-        case 124:case 125:case 175:case 176:snprintf(value,sizeof(value),"Press Enter");break;
+        case 124:case 125:case 175:case 176:case 212:case 213:case 215:snprintf(value,sizeof(value),"Press Enter");break;
         case 126:snprintf(value,sizeof(value),"%s",v->facehug_attach_disabled?"Enabled":"Disabled");break;
         case 127:snprintf(value,sizeof(value),"%s",v->attacks_disabled?"Enabled":"Disabled");break;
 #ifdef AVP_LOCAL_MULTIPLAYER
@@ -7201,6 +8132,8 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         case 109:snprintf(value,sizeof(value),"%s",v->noclip?"Enabled":"Disabled");break;
         case 198:snprintf(value,sizeof(value),"%s",v->cheat_invincibility[0]?"Enabled":"Disabled");break;
         case 197:snprintf(value,sizeof(value),"%dx",v->cheat_double_movement[0]+1);break;
+        case 217:{static const char *const names[]={"Alien","Crawling Alien","Marine","Predator","Facehugger","Facehugger Egg","Alien Queen"};snprintf(value,sizeof(value),"%s (Enter)",names[v->spawn_enemy_choice_r898%7u]);break;}
+        case 214:snprintf(value,sizeof(value),"%s",v->cheat_rapid_fire[v->cheat_target<4u?v->cheat_target:0u]?"Enabled (instant attack)":"Disabled");break;
         case 163:snprintf(value,sizeof(value),"%s",v->cfg.remember_automap?"Enabled":"Disabled");break;
         case 188:snprintf(value,sizeof(value),"%s",v->cfg.fill_automap_hatch_gaps?"Enabled":"Disabled (Jaguar)");break;
         case 167:snprintf(value,sizeof(value),"%s",avp_host_draw_distance_label(v->cfg.extend_draw_distance));break;
@@ -7221,6 +8154,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         case 157:snprintf(value,sizeof(value),"%s",v->cfg.marine_pulse_los_hits?"Enabled":"Disabled");break;
         case 200:snprintf(value,sizeof(value),"%s",v->cfg.persistent_enemy_health?"Enabled":"Disabled (original)");break;
         case 201:snprintf(value,sizeof(value),"%s",v->cfg.persistent_hazard_health?"Enabled":"Disabled (original)");break;
+        case 210:snprintf(value,sizeof(value),"%s",v->cfg.queen_kill_score?"Enabled":"Disabled (original)");break;
         case 204:snprintf(value,sizeof(value),"%s",v->cfg.crawl_death_interrupt?"Enabled":"Disabled (original)");break;
         case 202:snprintf(value,sizeof(value),"%s",v->cfg.generator_blast_radius?"Enabled":"Disabled (original)");break;
         case 203:snprintf(value,sizeof(value),"%ux (first visit)",v->cfg.enemy_number_multiplier);break;
@@ -7229,6 +8163,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         case 190:snprintf(value,sizeof(value),"%s",v->cfg.normalize_diagonal_alien_death_spray_range?"On":"Off (Jaguar)");break;
         case 191:snprintf(value,sizeof(value),"%s",v->cfg.normalize_diagonal_enemy_movement_speed?"On":"Off (Jaguar)");break;
         case 193:snprintf(value,sizeof(value),"%s",v->cfg.high_resolution_automap?"On":"Off (Jaguar)");break;
+        case 211:snprintf(value,sizeof(value),"%s",v->cfg.high_resolution_motion_tracker?"On":"Off (Jaguar)");break;
         case 194:snprintf(value,sizeof(value),"%s",v->cfg.high_resolution_tracker_blips?"On":"Off (Jaguar)");break;
         case 195:snprintf(value,sizeof(value),"%s",v->cfg.high_resolution_predator_awa?"On":"Off (Jaguar)");break;
         case 196:{static const char *const levels[]={"Off (Jaguar)","2x","4x","8x"};
@@ -7251,6 +8186,7 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
         case 177:{static const char *const modes[]={"Original (Jaguar)","2x","3x","4x","Unlimited"};
             int setting=v->cfg.enemy_activation_distance;
             snprintf(value,sizeof(value),"%s",modes[setting>=0&&setting<5?setting:0]);break;}
+        case 216:{static const char *const names[]={"Match Level","Retail","April 1994 (Partial)"};snprintf(value,sizeof(value),"%s",names[avp_prototype_actor_request_get_r884()]);break;}
         case 160:snprintf(value,sizeof(value),"%s",v->cfg.marine_start_shotgun?"Enabled":"Disabled");break;
         case 171:snprintf(value,sizeof(value),"%s",v->cfg.hud_fixed_hue?"Enabled":"Disabled (Jaguar)");break;
         case 187:snprintf(value,sizeof(value),"%s",v->cfg.alien_cocoon_infinite_ammo_assist?"Enabled":"Disabled (Jaguar)");break;
@@ -7275,10 +8211,35 @@ static void draw_menu(AvpPcVideo*v,Drawable target){
           else if(i>=60&&i<68){snprintf(value,sizeof(value),"%s",v->cfg.action_key[i-60]?key_name(v->cfg.action_key[i-60]):"Unbound");}
           else if(i>=68&&i<76){button_desc(value,sizeof(value),v->cfg.action_button[i-68]);}
           else {button_desc(value,sizeof(value),jag_binding_value(v,i));}break;}
-        snprintf(linebuf,sizeof(linebuf),"%c %-34s : %s",row==v->menu_cursor?'>':' ',label,value);XDrawString(v->dpy,target,v->gc,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));}
+        snprintf(linebuf,sizeof(linebuf),"%c %-34s : %s",row==v->menu_cursor?'>':' ',label,value);menu_text_r807(v,target,x,y+(row-first)*step,linebuf,(int)strlen(linebuf));}
     {const char *hint=v->capture_mode?"Backspace/Esc: Cancel | Delete: Unbind":"Backspace/Esc: Back | Delete: Clear binding";
-     XDrawString(v->dpy,target,v->gc,x,y+visible*step+9,hint,(int)strlen(hint));}
+     menu_text_r807(v,target,x,y+visible*step+9,hint,(int)strlen(hint));}
 }
+
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+static int avp_pc_gl_menu_eligible_r807(const AvpPcVideo *v){
+    return v->win_w>=64&&v->win_h>=64&&v->win_w<=8192&&v->win_h<=8192&&
+        v->menu_page!=MENU_MAP_MAKER&&v->menu_page!=MENU_MM_BINDINGS&&
+        v->menu_page!=MENU_MM_KEYS&&v->menu_page!=MENU_MM_MOUSE&&v->menu_page!=MENU_MM_PAD;
+}
+static int avp_pc_gl_ui_begin_r807(AvpPcVideo *v){
+    AvpGLMenuR807 *m=&v->gl_menu_r807;
+    if(!avp_gl_menu_init_r807(&v->gl_present,m,v->dpy,v->win,v->gc,v->screen))return 0;
+    m->n=0;m->failed=0;m->clip_right=(int)v->win_w;m->clip_bottom=(int)v->win_h;m->capture=1;return 1;
+}
+static int avp_pc_gl_ui_end_r807(AvpPcVideo *v){
+    AvpGLMenuR807 *m=&v->gl_menu_r807;m->capture=0;
+    if(!m->n)return !m->failed;
+    if(!avp_gl_menu_draw_r807(&v->gl_present,m,v->win_w,v->win_h))return 0;
+    if(m->draws==1)diag_video_printf_r840("[OpenGL menu] GPU glyph/rectangle rendering; no CPU world or menu raster.\n");
+    return 1;
+}
+static int avp_pc_gl_menu_present_r807(AvpPcVideo *v){
+    if(!v->menu_open)return 1;
+    if(!avp_pc_gl_menu_eligible_r807(v)||!avp_pc_gl_ui_begin_r807(v))return 0;
+    draw_menu(v,v->backbuf);return avp_pc_gl_ui_end_r807(v);
+}
+#endif
 
 
 #ifdef AVP_LOCAL_MULTIPLAYER
@@ -7299,7 +8260,7 @@ static void draw_local_mp_title(AvpPcVideo *v)
         "Player 2 Character","Player 3 Character","Player 4 Character","Split-Screen Layout",
         "Respawn at Campaign Start", "Start Game",
         "P1 AI Controlled", "P2 AI Controlled", "P3 AI Controlled", "P4 AI Controlled",
-        "Game Mode", "Score Limit", "Time Limit", "Modifier: Fast Movement",
+        "Game Mode", "Score Limit", "Time Limit", "Movement Speed",
         "Deathmatch Level", "Enemies", "Modifier: Fast Equip",
         "Number of Bots",
         "Bot 1 Character", "Bot 2 Character", "Bot 3 Character", "Bot 4 Character",
@@ -7400,12 +8361,10 @@ static void draw_local_mp_title(AvpPcVideo *v)
         else if(row==AVP_LOCAL_MP_TIME_ROW){if(v->local_mp.dm_time_limit)
                 snprintf(value,sizeof(value),"%u minutes",v->local_mp.dm_time_limit);
                 else snprintf(value,sizeof(value),"None (Unlimited)");}
-        else if(row==AVP_LOCAL_MP_FAST_ROW)snprintf(value,sizeof(value),"%s",
-                v->local_mp.dm_fast_movement?"Enabled (2x)":"Disabled");
+        else if(row==AVP_LOCAL_MP_FAST_ROW)snprintf(value,sizeof(value),"%ux%s",
+                v->local_mp.dm_fast_movement+1u,v->local_mp.dm_fast_movement?"":" (Default)");
         else if(row==AVP_LOCAL_MP_LEVEL_ROW){
-            if(v->local_mp.dm_level==AVP_MP_CUSTOM_LEVEL)
-                snprintf(value,sizeof(value),"<Custom Map>");
-            else snprintf(value,sizeof(value),"Level %02u / 15",v->local_mp.dm_level);
+            avp_select_label_r877(v->local_mp.dm_level,value,sizeof(value));
         }
         else if(row==AVP_LOCAL_MP_CUSTOM_NAME_ROW){
             if(v->local_mp.custom_map_stem[0])
@@ -7426,6 +8385,12 @@ static void draw_local_mp_title(AvpPcVideo *v)
         else if(row>=AVP_LOCAL_MP_BOT_BEHAVIOR_EXTRA_ROW && row<AVP_LOCAL_MP_TRAVEL_ROW)
             snprintf(value,sizeof(value),"%s",
             avp_local_mp_bot_behavior_name(v->local_mp.bot_behavior[row-AVP_LOCAL_MP_BOT_BEHAVIOR_EXTRA_ROW+4u]));
+        else if(row>=AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW)
+            snprintf(value,sizeof(value),"%s",avp_local_mp_bot_behavior_name(
+                v->local_mp.bot_behavior[row-AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW+32u]));
+        else if(row>=AVP_LOCAL_MP_BOT_SPECIES_33_ROW)
+            snprintf(value,sizeof(value),"%s",avp_local_mp_species_name(
+                v->local_mp.bot_species[row-AVP_LOCAL_MP_BOT_SPECIES_33_ROW+32u]));
         else if(row>=AVP_LOCAL_MP_BOT_SPECIES_17_ROW &&
                 row<AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW)
             snprintf(value,sizeof(value),"%s",avp_local_mp_species_name(
@@ -7457,7 +8422,13 @@ static void draw_local_mp_title(AvpPcVideo *v)
          const char *label=row==1 && v->local_mp.game_mode==AVP_MP_DEATHMATCH?
              "Starting Campaign Area":row<(int)(sizeof(labels)/sizeof(labels[0]))?
              labels[row]:generated_label;
-         if(row>=AVP_LOCAL_MP_BOT_SPECIES_17_ROW && row<AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW)
+         if(row>=AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW)
+             snprintf(generated_label,sizeof(generated_label),"Bot %u Behavior",
+                 row-AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW+33u);
+         else if(row>=AVP_LOCAL_MP_BOT_SPECIES_33_ROW)
+             snprintf(generated_label,sizeof(generated_label),"Bot %u Character",
+                 row-AVP_LOCAL_MP_BOT_SPECIES_33_ROW+33u);
+         else if(row>=AVP_LOCAL_MP_BOT_SPECIES_17_ROW && row<AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW)
              snprintf(generated_label,sizeof(generated_label),"Bot %u Character",
                  (unsigned)(row-AVP_LOCAL_MP_BOT_SPECIES_17_ROW+17u));
          else if(row>=AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW && row<AVP_LOCAL_MP_BOT_LAST_ROW)
@@ -7743,107 +8714,6 @@ static void avp_pc_hybrid_crosshair_hide(AvpPcVideo *v)
         v->hybrid_crosshair_visible=0;
     }
 }
-static void avp_pc_hybrid_crosshair_show(AvpPcVideo *v)
-{
-    typedef Bool (*QueryShapeVersion)(Display *,int *,int *);
-    typedef void (*CombineShapeRectangles)(Display *,Window,int,int,int,
-        XRectangle *,int,int,int);
-    const unsigned max_points=31u*31u;
-    XRectangle bounds[31u*31u];
-    XPoint light[31u*31u],dark[31u*31u];
-    unsigned nb=0u,nl=0u,nd=0u;
-    unsigned side;
-    int unit,x,y,major=0,minor=0;
-    void *lib=NULL;
-    QueryShapeVersion query=NULL;
-    CombineShapeRectangles combine=NULL;
-    if(!v||!v->dpy||!v->win)return;
-    if(!v->cfg.crosshair_enabled||map_on||v->menu_open||
-       v->presenting_frontend||v->gpu.computer_active){
-        avp_pc_hybrid_crosshair_hide(v);return;
-    }
-    unit=avp_pc_hybrid_reticle_unit(v->present_w,v->present_h);
-    side=(unsigned)(10*unit+1);
-    x=((int)v->win_w-(int)v->present_w)/2+
-        avp_pc_crosshair_x(v->present_w,v->hybrid_crosshair_swing_enabled,
-            v->hybrid_crosshair_swing_x)-5*unit;
-    y=((int)v->win_h-(int)v->present_h)/2+
-        (int)(v->present_h/2u)-5*unit;
-    if(v->hybrid_crosshair_window && v->hybrid_crosshair_unit!=unit){
-        XDestroyWindow(v->dpy,v->hybrid_crosshair_window);
-        v->hybrid_crosshair_window=0;
-        v->hybrid_crosshair_visible=0;
-    }
-    if(!v->hybrid_crosshair_window&&!v->hybrid_crosshair_unavailable){
-        Window child=XCreateSimpleWindow(v->dpy,v->win,x,y,side,side,0u,
-            BlackPixel(v->dpy,v->screen),BlackPixel(v->dpy,v->screen));
-        if(!child){
-            v->hybrid_crosshair_unavailable=1;
-        }else{
-        lib=avp_pc_x11_shape_library();
-        if(lib){
-            *(void **)(&query)=dlsym(lib,"XShapeQueryVersion");
-            *(void **)(&combine)=dlsym(lib,"XShapeCombineRectangles");
-        }
-        if(!query||!combine||!query(v->dpy,&major,&minor)||
-           (major<1||(major==1&&minor<1))){
-            XDestroyWindow(v->dpy,child);
-            v->hybrid_crosshair_unavailable=1;
-            fprintf(stderr,"[Hybrid Vulkan] X Shape reticle unavailable; direct host crosshair fallback used.\n");
-            return;
-        }
-        for(int dy=-5*unit;dy<=5*unit;dy++)
-            for(int dx=-5*unit;dx<=5*unit;dx++){
-                uint32_t rgb;
-                if(!avp_pc_hybrid_reticle_pixel(unit,dx,dy,&rgb))continue;
-                if(nb>=max_points)break;
-                bounds[nb++]=(XRectangle){(short)(dx+5*unit),
-                    (short)(dy+5*unit),1u,1u};
-            }
-        combine(v->dpy,child,ShapeBounding,0,0,bounds,(int)nb,ShapeSet,Unsorted);
-        combine(v->dpy,child,ShapeInput,0,0,NULL,0,ShapeSet,Unsorted);
-        v->hybrid_crosshair_window=child;
-        v->hybrid_crosshair_unit=unit;
-        }
-    }
-    if(v->hybrid_crosshair_window){
-        XMoveWindow(v->dpy,v->hybrid_crosshair_window,x,y);
-        if(!v->hybrid_crosshair_visible){
-            XMapRaised(v->dpy,v->hybrid_crosshair_window);
-            v->hybrid_crosshair_visible=1;
-        }
-        /* X11 does not retain painting done to UNMAPPED windows. Repaint
-         * this tiny child AFTER mapping, including after Expose. */
-        for(int dy=-5*unit;dy<=5*unit;dy++)
-            for(int dx=-5*unit;dx<=5*unit;dx++){
-                uint32_t rgb;
-                if(!avp_pc_hybrid_reticle_pixel(unit,dx,dy,&rgb))continue;
-                if(rgb==0x00101010u)
-                    dark[nd++]=(XPoint){(short)(dx+5*unit),(short)(dy+5*unit)};
-                else
-                    light[nl++]=(XPoint){(short)(dx+5*unit),(short)(dy+5*unit)};
-            }
-        XSetForeground(v->dpy,v->gc,0x00101010u);
-        if(nd)XDrawPoints(v->dpy,v->hybrid_crosshair_window,v->gc,
-                           dark,(int)nd,CoordModeOrigin);
-        XSetForeground(v->dpy,v->gc,0x00f0f0f0u);
-        if(nl)XDrawPoints(v->dpy,v->hybrid_crosshair_window,v->gc,
-                           light,(int)nl,CoordModeOrigin);
-        XFlush(v->dpy);
-    }else if(v->hybrid_crosshair_unavailable){
-        /* Legacy X servers without Shape render the small host reticle
-         * directly; no gameplay/Software setting is disabled. */
-        int cx=x+5*unit,cy=y+5*unit;
-        for(int dy=-5*unit;dy<=5*unit;dy++)
-            for(int dx=-5*unit;dx<=5*unit;dx++){
-                uint32_t rgb;
-                if(!avp_pc_hybrid_reticle_pixel(unit,dx,dy,&rgb))continue;
-                XSetForeground(v->dpy,v->gc,rgb);
-                XDrawPoint(v->dpy,v->win,v->gc,cx+dx,cy+dy);
-            }
-        XFlush(v->dpy);
-    }
-}
 #endif /* AVP_VK_GAMEPLAY_WALL_PROBE_BUILD */
 #endif /* !_WIN32 */
 
@@ -7852,33 +8722,25 @@ static void avp_pc_hybrid_crosshair_show(AvpPcVideo *v)
  * the full frame through an intermediate X11 pixmap solely to show these
  * 23 text-overlay pixels, even for a one-player/zero-bot Deathmatch session.
  * No source/game framebuffer is modified: the banner is host UI only. */
-static void draw_local_mp_spy_status(AvpPcVideo *v,Drawable target,int vx,int vy)
-{
+static void local_mp_spy_label_r806(const AvpPcVideo *v,unsigned p,char *msg,size_t cap){
+    if(v->local_mp_spy_dm[p])snprintf(msg,cap,"SPY P%u  K:%u D:%u",v->local_mp_spy_subject[p]+1u,v->local_mp_spy_kills[p],v->local_mp_spy_deaths[p]);
+    else snprintf(msg,cap,"SPYING PLAYER %u",v->local_mp_spy_subject[p]+1u);
+}
+static void local_mp_spy_paint_r806(AvpPcVideo *v,Drawable target,int x,int y,unsigned w,const char *msg){
+    menu_color_r807(v,BlackPixel(v->dpy,v->screen));
+    menu_rect_r807(v,target,x,y,w,19u);
+    menu_color_r807(v,WhitePixel(v->dpy,v->screen));
+    menu_text_r807(v,target,x+3,y+14,msg,(int)strlen(msg));
+}
+static void draw_local_mp_spy_status(AvpPcVideo *v,Drawable target,int vx,int vy){
     AvpLocalMpRect rect[AVP_LOCAL_MP_MAX_PLAYERS];
-    const AvpLocalMpSetup *setup;
-    unsigned count;
-    if(!v||!v->local_mp_walktest)return;
-    setup=v->local_mp_runtime_setup.enabled?
-        &v->local_mp_runtime_setup:&v->local_mp;
-    count=avp_local_mp_viewports(setup,v->present_w,v->present_h,rect);
-    for(unsigned p=0;p<count;p++)if(v->local_mp_spy_active[p]){
-        char msg[96];
-        int x=vx+(int)rect[p].x+5;
-        int y=vy+(int)rect[p].y+36;
-        unsigned panel_width=rect[p].width>10u?rect[p].width-10u:0u;
-        int n;
-        if(!panel_width)continue;
-        if(v->local_mp_spy_dm[p])
-            n=snprintf(msg,sizeof msg,"SPY P%u  K:%u D:%u",
-               v->local_mp_spy_subject[p]+1u,v->local_mp_spy_kills[p],
-               v->local_mp_spy_deaths[p]);
-        else n=snprintf(msg,sizeof msg,"SPYING PLAYER %u",
-                             v->local_mp_spy_subject[p]+1u);
-        if(n<0)continue;
-        XSetForeground(v->dpy,v->gc,BlackPixel(v->dpy,v->screen));
-        XFillRectangle(v->dpy,target,v->gc,x,y-14,panel_width<232u?panel_width:232u,19u);
-        XSetForeground(v->dpy,v->gc,WhitePixel(v->dpy,v->screen));
-        XDrawString(v->dpy,target,v->gc,x+3,y,msg,(int)strlen(msg));
+    if(!v||!v->local_mp_walktest||v->dm_result_phase_r898)return;
+    const AvpLocalMpSetup *setup=v->local_mp_runtime_setup.enabled?&v->local_mp_runtime_setup:&v->local_mp;
+    unsigned count=avp_local_mp_viewports(setup,v->present_w,v->present_h,rect);
+    for(unsigned p=0;p<count;p++)if(v->local_mp_spy_active[p]&&rect[p].width>10u){
+        char msg[96];unsigned w=rect[p].width-10u;if(w>232u)w=232u;
+        local_mp_spy_label_r806(v,p,msg,sizeof msg);
+        local_mp_spy_paint_r806(v,target,vx+(int)rect[p].x+5,vy+(int)rect[p].y+22,w,msg);
     }
 }
 static void draw_local_mp_dm_status(AvpPcVideo *v,Drawable target,
@@ -7887,9 +8749,52 @@ static void draw_local_mp_dm_status(AvpPcVideo *v,Drawable target,
     AvpMpDmScoreLayout layout;
     unsigned cell_width=92u;
     if(!v || !v->local_mp_walktest || !v->local_mp_dm_status[0])return;
+    if(v->dm_result_phase_r898){
+        const unsigned phase=v->dm_result_phase_r898;
+        const unsigned panel=phase==1u?(height<42u?height:42u):height;
+        menu_color_r807(v,BlackPixel(v->dpy,v->screen));
+        menu_rect_r807(v,target,0,0,width,panel);
+        menu_color_r807(v,WhitePixel(v->dpy,v->screen));
+        const char *title=v->local_mp_dm_status;
+        unsigned len=(unsigned)strlen(title);if(len>width/8u)len=width/8u;
+        if(len)menu_text_r807(v,target,(int)((width-len*8u)/2u),25,title,(int)len);
+        if(phase==1u)return;
+        unsigned count=v->local_mp_dm_score_players;
+        if(width<320u||height<160u||!count)return;
+        unsigned cols=(width-248u)/56u,rows=(height-108u)/22u;
+        if(cols<1u)cols=1u;
+        if(rows<1u)rows=1u;
+        if(cols>count)cols=count;
+        if(rows>count)rows=count;
+        unsigned cp=(count+cols-1u)/cols,rp=(count+rows-1u)/rows;
+        unsigned page=v->dm_result_page_r898%(cp*rp), firstcol=(page%cp)*cols,firstrow=(page/cp)*rows;
+        char label[100];int n;
+        n=snprintf(label,sizeof label,"DEATHMATCH TALLY   (rows: killer / columns: victim)");
+        menu_text_r807(v,target,12,47,label,n);
+        for(unsigned c=0;c<cols&&firstcol+c<count;c++){
+            n=snprintf(label,sizeof label,"P%u",firstcol+c+1u);
+            menu_text_r807(v,target,62+(int)c*56,69,label,n);
+        }
+        unsigned totals=62u+cols*56u;
+        menu_text_r807(v,target,(int)totals,69,"K / D / ENV",11);
+        for(unsigned r=0;r<rows&&firstrow+r<count;r++){
+            unsigned p=firstrow+r;int y=91+(int)r*22;
+            n=snprintf(label,sizeof label,"P%u",p+1u);menu_text_r807(v,target,12,y,label,n);
+            for(unsigned c=0;c<cols&&firstcol+c<count;c++){
+                unsigned q=firstcol+c,frags=v->dm_result_frags_r898[p][q];
+                n=snprintf(label,sizeof label,p==q?"-%u":"%u",frags);
+                menu_text_r807(v,target,62+(int)c*56,y,label,n);
+            }
+            n=snprintf(label,sizeof label,"%u / %u / %u",v->local_mp_dm_score_kills[p],v->local_mp_dm_score_deaths[p],v->dm_result_uncredited_r898[p]);
+            menu_text_r807(v,target,(int)totals,y,label,n);
+        }
+        n=snprintf(label,sizeof label,"Page %u/%u   Arrows: page   Enter: continue",page+1u,cp*rp);
+        menu_text_r807(v,target,12,(int)height-12,label,n);
+        return;
+    }
     /* X11's default fixed font is generally 6px; the GDI compatibility
      * font can be wider. Reserve eight pixels per glyph plus padding so
-     * even P36 and multi-digit scores do not overlap neighboring cells. */
+     * even P68 and multi-digit scores do not overlap neighboring cells. */
     for(unsigned p=0;p<v->local_mp_dm_score_players;p++){
         char label[64];
         int n=snprintf(label,sizeof label,"P%u %u/%u",p+1u,
@@ -7901,16 +8806,16 @@ static void draw_local_mp_dm_status(AvpPcVideo *v,Drawable target,
     }
     layout=avp_mp_dm_score_layout(width,height,cell_width,
         v->local_mp_dm_score_players,v->local_mp_dm_score_tick);
-    XSetForeground(v->dpy,v->gc,BlackPixel(v->dpy,v->screen));
-    XFillRectangle(v->dpy,target,v->gc,0,0,width,layout.panel_height);
-    XSetForeground(v->dpy,v->gc,WhitePixel(v->dpy,v->screen));
+    menu_color_r807(v,BlackPixel(v->dpy,v->screen));
+    menu_rect_r807(v,target,0,0,width,layout.panel_height);
+    menu_color_r807(v,WhitePixel(v->dpy,v->screen));
     {
         /* Avoid drawing text off the right edge on very small windows. */
         size_t n=strlen(v->local_mp_dm_status);
         size_t reserved=layout.pages>1u && width>=200u?56u:0u;
         size_t max_chars=width>16u+reserved?(width-16u-reserved)/8u:0u;
         if(n>max_chars)n=max_chars;
-        if(n)XDrawString(v->dpy,target,v->gc,8,16,v->local_mp_dm_status,(int)n);
+        if(n)menu_text_r807(v,target,8,16,v->local_mp_dm_status,(int)n);
     }
     for(unsigned i=layout.first;i<layout.last;i++){
         char label[64];
@@ -7921,7 +8826,7 @@ static void draw_local_mp_dm_status(AvpPcVideo *v,Drawable target,
         int n=snprintf(label,sizeof label,"P%u %u/%u",i+1u,
             v->local_mp_dm_score_kills[i],v->local_mp_dm_score_deaths[i]);
         if(n>0 && x<width && y<height)
-            XDrawString(v->dpy,target,v->gc,(int)x,(int)y,label,n);
+            menu_text_r807(v,target,(int)x,(int)y,label,n);
     }
     /* When the window is too small to show the complete grid, pages rotate
      * every five original game seconds rather than dropping later players. */
@@ -7932,7 +8837,7 @@ static void draw_local_mp_dm_status(AvpPcVideo *v,Drawable target,
         if(n>0){
             unsigned w=(unsigned)n*8u;
             if(width>w+8u)
-                XDrawString(v->dpy,target,v->gc,(int)(width-w-4u),16,
+                menu_text_r807(v,target,(int)(width-w-4u),16,
                             page_label,n);
         }
     }
@@ -7944,6 +8849,7 @@ static void draw_local_mp_dm_status(AvpPcVideo *v,Drawable target,
 static unsigned avp_pc_host_dm_panel_height(const AvpPcVideo *v,unsigned width,
                                              unsigned height)
 {
+    if(v->dm_result_phase_r898)return v->dm_result_phase_r898==1u?(height<42u?height:42u):height;
     unsigned cell_width=92u;
     for(unsigned p=0;p<v->local_mp_dm_score_players;p++){
         char label[64];
@@ -8011,6 +8917,41 @@ static void avp_pc_host_dm_show(AvpPcVideo *v,unsigned width,unsigned height)
     XCopyArea(v->dpy,v->host_dm_pixmap,v->host_dm_window,v->gc,
         0,0,v->host_dm_width,v->host_dm_height,0,0);
 }
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+/* R807: one batched glyph pass for scoreboard, spy labels and F12.
+ * Clip each panel to the prior pixmap extent. The original layout helpers
+ * are used for both Software and OpenGL. */
+static int avp_pc_gl_mp_panels_r806(AvpPcVideo *v){
+    int scoreboard=v->local_mp_walktest&&v->local_mp_dm_status[0];
+    int any=scoreboard||v->menu_open;
+    AvpLocalMpRect rect[AVP_LOCAL_MP_MAX_PLAYERS];
+    unsigned n=avp_local_mp_viewports(&v->local_mp_runtime_setup,v->present_w,v->present_h,rect);
+    for(unsigned p=0;p<n;p++)if(v->local_mp_spy_active[p])any=1;
+    if(!any)return 1;
+    if((v->menu_open&&!avp_pc_gl_menu_eligible_r807(v))||!avp_pc_gl_ui_begin_r807(v))return 0;
+    AvpGLMenuR807 *m=&v->gl_menu_r807;
+    int panels=0;
+    if(scoreboard){
+        if(v->local_mp_dm_score_players>AVP_LOCAL_MP_MAX_ACTORS){m->capture=0;return 0;}
+        m->clip_bottom=(int)avp_pc_host_dm_panel_height(v,v->win_w,v->win_h);
+        draw_local_mp_dm_status(v,v->backbuf,v->win_w,v->win_h);panels=1;
+    }
+    int vx=(int)(v->win_w-v->present_w)/2,vy=(int)(v->win_h-v->present_h)/2;
+    for(unsigned p=0;p<n;p++)if(v->local_mp_spy_active[p]&&rect[p].width>10u&&rect[p].height>22u){
+        char label[96];local_mp_spy_label_r806(v,p,label,sizeof label);
+        unsigned w=rect[p].width-10u,h=rect[p].height-22u;if(w>232u)w=232u;if(h>19u)h=19u;
+        int x=vx+(int)rect[p].x+5,y=vy+(int)rect[p].y+22;
+        m->clip_right=x+(int)w;m->clip_bottom=y+(int)h;
+        local_mp_spy_paint_r806(v,v->backbuf,x,y,w,label);panels=1;
+    }
+    m->clip_right=(int)v->win_w;m->clip_bottom=(int)v->win_h;
+    if(v->menu_open)draw_menu(v,v->backbuf);
+    if(!avp_pc_gl_ui_end_r807(v))return 0;
+    if(panels)v->gl_mp_panel_draws_r806++;
+    return 1;
+}
+#endif
+
 #endif /* !_WIN32 */
 #endif /* AVP_LOCAL_MULTIPLAYER */
 
@@ -8350,6 +9291,9 @@ static void present_prepared_pixels(AvpPcVideo *v,int show_status,int show_menu)
 #endif
 #endif
     map_editor_preview(v);
+#ifndef _WIN32
+    const uint64_t scan_start=v->fullscreen_trace_active?avp_pc_now_ns():0u;
+#endif
     /* The final scaled game image is fresh for each call; host menus/FPS
      * are composited below, and Map Maker remains a clean editing surface. */
     if(!(v->menu_open&&v->menu_page==MENU_MAP_MAKER)){
@@ -8372,11 +9316,20 @@ static void present_prepared_pixels(AvpPcVideo *v,int show_status,int show_menu)
         }
 #endif
         if(scan_ok){
-            if(v->cfg.game_micro_optimization)
-                avp_micro_scanline_apply(&v->cfg.scanlines,v->present_pixels,v->present_w,v->present_w,v->present_h);
-            else avp_scanline_apply(&v->cfg.scanlines,v->present_pixels,v->present_w,v->present_w,v->present_h);
+#if defined(__linux__) && defined(__SSE2__) && defined(__x86_64__)
+            if(v->cfg.game_micro_optimization && v->cfg.video_window_mode &&
+               v->cfg.renderer_requested!=1 && v->present_w>=1920u && v->present_h>=1080u)
+                avp_micro_scanline_parallel_r614(&v->cfg.scanlines,v->present_pixels,v->present_w,v->present_w,v->present_h);
+            else
+#endif
+            avp_pc_prepared_scanlines_r747(&v->cfg.scanlines,v->present_pixels,
+                v->present_w,v->present_w,v->present_h,
+                v->cfg.renderer_requested,v->cfg.game_micro_optimization);
         }
     }
+#ifndef _WIN32
+    if(v->fullscreen_trace_active)v->fullscreen_trace_scan=avp_pc_now_ns()-scan_start;
+#endif
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     avp_pc_hybrid_wsi_on_resize(v);
 #endif
@@ -8385,15 +9338,150 @@ static void present_prepared_pixels(AvpPcVideo *v,int show_status,int show_menu)
     vx=(int)(ww-v->present_w)/2;
     vy=(int)(wh-v->present_h)/2;
     XSetForeground(v->dpy,v->gc,BlackPixel(v->dpy,v->screen));
-#ifndef _WIN32
+#ifdef _WIN32
+#ifdef AVP_GL_WGL_BUILD
+    /* R721: use a separate WGL drawable, never alter the GDI window pixel
+     * format. Host-only overlays continue through the complete GDI path. */
+    AvpGLPresent *gl=&v->gl_present;
+    /* R859: do not silently imply the accelerated renderer is active when
+     * Windows' GDI FPS overlay disqualifies the WGL child presentation.
+     * Once the shared GPU FPS overlay is ported this gate can be lifted. */
+    if(v->cfg.renderer_requested==2&&v->cfg.show_fps&&!v->menu_open){
+        static int warned_fps_r859;
+        if(!warned_fps_r859++)diag_video_printf_r840(
+            "[OpenGL Windows] Show FPS uses the GDI overlay and currently forces CPU presentation; disable Show FPS when testing WGL GPU-world acceleration.\n");
+    }
+    int eligible=v->cfg.renderer_requested==2&&!v->menu_open&&!show_status&&!v->cfg.show_fps&&
+        !v->orig_position[0]&&!v->orig_position[1]&&!v->orig_position[2]&&!v->orig_position[3];
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(v->local_mp.enabled||v->local_mp_open||v->local_mp_paused||v->local_mp_walktest)eligible=0;
+#endif
+    /* A resize may precede its queued ConfigureNotify. Use GDI for this
+     * frame, without disabling WGL or destroying a healthy context. */
+    if(eligible&&!avp_gl_wgl_parent_size_matches(v->win,ww,wh))eligible=0;
+    if(eligible&&!gl->attempted){
+        if(avp_gl_open_r702(gl,v->dpy,v->win,v->screen))
+            diag_video_printf_r840("[OpenGL] WGL presentation ready: %s; GL %d.%d, swap control %s.\n",gl->device,gl->gl_major_r820,gl->gl_minor_r820,gl->has_swap?"available":"unavailable");
+        else diag_video_printf_r840("[OpenGL] WGL unavailable; using Software.\n");
+    }
+    if(eligible&&gl->ready&&(!v->cfg.video_vsync||gl->has_swap)){
+        if(avp_gl_present_r702(gl,v->present_pixels,v->present_w,v->present_h,ww,wh,vx,vy,v->cfg.video_vsync)){
+            avp_fps_count_host_frame(v);return;
+        }
+        diag_video_printf_r840("[OpenGL] WGL submission failed; using Software until renderer is reselected.\n");
+#ifdef AVP_GL_GAMEPLAY_BUILD
+        avp_gl_world_reset(&v->gl_world);avp_vk_layered_frame_dispose(&v->gl_layered);avp_vk_packed_art_cache_dispose(&v->gl_art_cache);
+        v->gl_world_pending=0;v->gl_world_active=0;
+#endif
+#ifdef AVP_GL_DIRECT_BUILD
+#if defined(__linux__)
+    avp_gl_menu_forget_r807(&v->gl_menu_r807);
+#endif
+    v->gl_last_modal_valid_r835=0;
+    avp_gl_direct_cache_forget_r792(&v->gl_direct);
+    avp_gl_direct_bank_free_r798(&v->gl_direct_bank);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    for(unsigned i=0;i<AVP_LOCAL_MP_MAX_PLAYERS-1;i++){
+        avp_gl_direct_cache_forget_r792(&v->gl_mp_direct_r806[i]);
+        avp_gl_direct_bank_free_r798(&v->gl_mp_bank_r806[i]);
+    }
+#endif
+#endif
+        avp_gl_close_r702(gl);gl->attempted=1;
+    }
+    avp_gl_native_hide(gl);
+#endif
+#else
     /* Linux/X11-only direct presentation. Keep the preexisting Windows GDI
      * compatibility route unchanged until verified separately on Windows. */
     /* XPutImage, like XShmPutImage, can target the window directly when
      * no backbuffer-only overlay is active. This matters on PCs built without
      * optional XShm headers: the R11 deathmatch banner otherwise forces an
      * extra full-window server-side copy even with just one human player. */
+    if(v->cfg.renderer_requested==2){
+#ifdef AVP_GL_GAMEPLAY_BUILD
+        v->gl_world_active=0;
+#endif
+        AvpGLPresent *gl=&v->gl_present;
+        gl->active=0;
+        if(!gl->attempted){
+            if(avp_gl_open_r702(gl,v->dpy,v->win,v->screen))
+                diag_video_printf_r840("[OpenGL] 3.3 presentation ready: %s; swap control %s.\n",gl->device,gl->has_swap?"available":"unavailable");
+            else diag_video_printf_r840("[OpenGL] 3.3 GLX unavailable; using Software.\n");
+        }
+        int eligible=gl->ready&&!v->menu_open&&!show_status&&
+            !v->orig_position[0]&&!v->orig_position[1]&&!v->orig_position[2]&&!v->orig_position[3]&&
+            (!v->cfg.show_fps||avp_pc_host_fps_prepare(v,ww));
+#ifdef AVP_LOCAL_MULTIPLAYER
+        if(v->local_mp_paused||v->local_mp_open||
+            (v->local_mp.enabled&&v->presenting_frontend&&v->gpu.frontend_mode==AVP_MJP_TITLE))eligible=0;
+        for(unsigned p=0;p<AVP_LOCAL_MP_MAX_PLAYERS;p++)if(v->local_mp_spy_active[p])eligible=0;
+        if(eligible&&!avp_pc_host_dm_prepare(v,ww,wh))eligible=0;
+#endif
+        if(eligible&&(!v->cfg.video_vsync||gl->has_swap)&&avp_gl_present_r702(gl,v->present_pixels,v->present_w,v->present_h,ww,wh,vx,vy,v->cfg.video_vsync)){
+#ifdef AVP_HAVE_XSHM
+            avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
+#ifdef AVP_LOCAL_MULTIPLAYER
+            avp_pc_host_dm_show(v,ww,wh);
+#endif
+            avp_pc_hybrid_fps_show(v);
+            if(v->hybrid_fps_window&&v->hybrid_fps_visible)XRaiseWindow(v->dpy,v->hybrid_fps_window);
+            XFlush(v->dpy);avp_fps_count_host_frame(v);return;
+        }
+        if(eligible&&(!v->cfg.video_vsync||gl->has_swap)){
+            diag_video_printf_r840("[OpenGL] Frame submission failed; using Software until renderer is reselected.\n");
+#ifdef AVP_GL_GAMEPLAY_BUILD
+            avp_gl_world_reset(&v->gl_world);avp_vk_layered_frame_dispose(&v->gl_layered);avp_vk_packed_art_cache_dispose(&v->gl_art_cache);v->gl_world_pending=0;v->gl_world_active=0;
+#endif
+#ifdef AVP_GL_DIRECT_BUILD
+#if defined(__linux__)
+    avp_gl_menu_forget_r807(&v->gl_menu_r807);
+#endif
+    v->gl_last_modal_valid_r835=0;
+    avp_gl_direct_cache_forget_r792(&v->gl_direct);
+    avp_gl_direct_bank_free_r798(&v->gl_direct_bank);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    for(unsigned i=0;i<AVP_LOCAL_MP_MAX_PLAYERS-1;i++){
+        avp_gl_direct_cache_forget_r792(&v->gl_mp_direct_r806[i]);
+        avp_gl_direct_bank_free_r798(&v->gl_mp_bank_r806[i]);
+    }
+#endif
+#endif
+            avp_gl_close_r702(gl);gl->attempted=1;
+        }
+    }
     const int baked_fps=pc_x11_micro_fps_bake(v,show_status,ww,wh);
     if(baked_fps||pc_x11_direct_window_allowed(v,show_status)){
+#ifdef AVP_HAVE_XSHM
+        /* R599: skip only exact duplicate final images in the proven black
+         * single-player route. Menus, FPS labels, multiplayer, VSync,
+         * letterboxing, and other upload paths retain ordinary presentation.
+         * Expose/resize/map/focus events invalidate the proof. A periodic
+         * refresh also repairs a missed expose; changed frames never wait. */
+        int void_eligible=v->cfg.game_micro_optimization && !v->cfg.show_fps &&
+            !v->cfg.video_vsync && v->cfg.renderer_requested==0 && !v->cfg.vr_sbs_preview &&
+            v->gameplay_crosshair && v->presenting_world_hires && !v->presenting_frontend &&
+            !v->gpu.computer_active && v->gpu.host_static_world &&
+            v->gpu.host_static_world->valid && v->gpu.host_static_world->rgb_black &&
+            v->shm_active && v->shm_double_buffered && !vx && !vy &&
+            ww==v->present_w && wh==v->present_h && ww<=2560u && wh<=1440u &&
+            v->present_img && v->present_img->bits_per_pixel==32 &&
+            v->present_img->bytes_per_line==(int)(ww*4u);
+#ifdef AVP_LOCAL_MULTIPLAYER
+        if(v->local_mp.enabled||v->local_mp_walktest||v->local_mp_open||v->local_mp_paused)
+            void_eligible=0;
+#endif
+        const uint64_t void_now=void_eligible?avp_pc_now_ns():0u;
+        if(void_eligible && avp_void_duplicate_skip_r599(&v->void_duplicate,void_now,
+                v->present_pixels,v->shm_pixels[v->shm_write_slot^1u],(size_t)ww*wh*4u)){
+            /* Current slot is still application-owned. Neither enqueue a
+             * read nor rotate the slots on a skipped upload. */
+            v->void_duplicate_skips++;
+            return;
+        }
+        avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
         if(baked_fps)avp_pc_hybrid_fps_hide(v);
         /* No host overlay: put the frame straight onto the window (one
          * server-side copy) and clear only the letterbox margins.  XSync
@@ -8432,9 +9520,12 @@ static void present_prepared_pixels(AvpPcVideo *v,int show_status,int show_menu)
 #ifdef AVP_HAVE_XSHM
         /* The X server still reads the shared segment after the request. */
         if(v->shm_active&&!v->shm_double_buffered&&shm_queued)
-            XSync(v->dpy,False);
+            present_shm_sync_r624(v);
         else XFlush(v->dpy);
-        if(shm_queued)present_shm_next_writer(v);
+        if(shm_queued){
+            present_shm_next_writer(v);
+            if(void_eligible)avp_void_duplicate_note_r599(&v->void_duplicate,void_now);
+        }
 #else
         /* Normal XPutImage copies the client-side buffer into the request. */
         XFlush(v->dpy);
@@ -8442,6 +9533,9 @@ static void present_prepared_pixels(AvpPcVideo *v,int show_status,int show_menu)
         avp_fps_count_host_frame(v);
         return;
     }
+#endif
+#if !defined(_WIN32) && defined(AVP_HAVE_XSHM)
+    avp_void_duplicate_reset_r599(&v->void_duplicate);
 #endif
     /* Menu/unsupported overlay composition is offscreen. Hide host child
      * windows so they cannot cover the completed F12/back-pixmap frame. */
@@ -8451,12 +9545,10 @@ static void present_prepared_pixels(AvpPcVideo *v,int show_status,int show_menu)
     avp_pc_host_dm_hide(v);
 #endif
 #endif
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
 #ifndef _WIN32
-    if(!avp_micro_full_cover(v->cfg.game_micro_optimization && v->present_img &&
-          v->present_pixels, vx,vy,ww,wh,v->present_w,v->present_h))
-#endif
-        XFillRectangle(v->dpy,v->backbuf,v->gc,0,0,ww,wh);
+    avp_x11_clear_before_upload_r597(v->dpy,v->backbuf,v->gc,
+        v->cfg.game_micro_optimization && v->present_img && v->present_pixels,
+        vx,vy,ww,wh,v->present_w,v->present_h);
 #else
     XFillRectangle(v->dpy,v->backbuf,v->gc,0,0,ww,wh);
 #endif
@@ -8495,15 +9587,21 @@ static void present_prepared_pixels(AvpPcVideo *v,int show_status,int show_menu)
 #else
 #ifdef AVP_HAVE_XSHM
         if(v->shm_active&&!v->shm_double_buffered&&back_shm_queued)
-            XSync(v->dpy,False);
+            present_shm_sync_r624(v);
 #endif
+#endif
+#ifndef _WIN32
+        const uint64_t vblank_start=v->fullscreen_trace_active?avp_pc_now_ns():0u;
 #endif
         avp_present_wait_vblank(v);
+#ifndef _WIN32
+        if(v->fullscreen_trace_active)v->fullscreen_trace_vblank+=avp_pc_now_ns()-vblank_start;
+#endif
     }else{
         XCopyArea(v->dpy,v->backbuf,v->win,v->gc,0,0,ww,wh,0,0);
 #ifdef AVP_HAVE_XSHM
         if(v->shm_active&&!v->shm_double_buffered&&back_shm_queued)
-            XSync(v->dpy,False);
+            present_shm_sync_r624(v);
 #endif
     }
 #ifdef AVP_HAVE_XSHM
@@ -8528,43 +9626,391 @@ static void vignette_full_gameplay(AvpPcVideo *v)
     if(!v->cfg.vignette_enabled||!v->cfg.vignette_strength||
        v->presenting_frontend||v->gpu.computer_active||
        (v->menu_open&&v->menu_page==MENU_MAP_MAKER))return;
-    avp_pc_vignette_apply(&v->vignette_masks[0],v->present_pixels,
+#if defined(__linux__) && defined(__SSE2__) && defined(__x86_64__)
+    if(v->cfg.game_micro_optimization && v->cfg.video_window_mode &&
+       v->cfg.renderer_requested!=1 && v->present_w>=1920u && v->present_h>=1080u){
+        avp_pc_vignette_apply_dispatch_r615(&v->vignette_masks[0],v->present_pixels,
+            v->present_w,v->present_w,v->present_h,0u,0u,v->present_w,v->present_h,
+            v->cfg.vignette_strength,avp_vignette_dispatch_r615);
+        return;
+    }
+#endif
+    /* R748: OpenGL complete-frame presentation also consumes the exact
+     * CPU vignette, including source-world fallback. Keep Software and
+     * Vulkan selections independent of the OpenGL dispatch. */
+    const int micro=v->cfg.game_micro_optimization||v->cfg.renderer_requested==2;
+    avp_pc_vignette_apply_micro(&v->vignette_masks[0],v->present_pixels,
         v->present_w,v->present_w,v->present_h,
-        0u,0u,v->present_w,v->present_h,v->cfg.vignette_strength);
+        0u,0u,v->present_w,v->present_h,v->cfg.vignette_strength,micro);
 }
+#ifdef AVP_GL_GAMEPLAY_BUILD
+/* Narrow live eligibility: no special host overlays or effects are omitted.
+ * The default Software selection never allocates or captures this path.
+ * AVP_OPENGL_SOURCE_WORLD=0 retains R702 presentation for A/B comparison. */
+static int avp_pc_gl_world_eligible_impl_r794(AvpPcVideo *v,int show_status,int native_map)
+{
+    const char *opt=getenv("AVP_OPENGL_SOURCE_WORLD");
+    if(!v||v->cfg.renderer_requested!=2||v->gl_world_disabled||
+#ifdef _WIN32
+       v->cfg.show_fps||
+#endif
+       (opt&&!strcmp(opt,"0"))||getenv("AVP_NATIVE_CRY_EXPERIMENT")||
+       v->menu_open||v->presenting_frontend||v->gpu.computer_active||(map_on&&!native_map)||show_status||
+       v->cfg.vr_sbs_preview||
+       v->orig_position[0]||v->orig_position[1]||v->orig_position[2]||v->orig_position[3]||
+       !v->present_w||!v->present_h||v->present_w>v->win_w||v->present_h>v->win_h)return 0;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(v->local_mp.enabled||v->local_mp_open||v->local_mp_paused||v->local_mp_walktest)return 0;
+#endif
+    return 1;
+}
+static int avp_pc_gl_world_eligible(AvpPcVideo *v,int show_status){return avp_pc_gl_world_eligible_impl_r794(v,show_status,0);}
+#ifdef AVP_GL_DIRECT_BUILD
+/* R804: The hybrid renderer's sticky failure and the availability of the
+ * multiplayer menu do not disqualify the independent single-player direct
+ * backend. Active multiplayer has its own compositor. All actual overlay
+ * and viewport restrictions remain explicit and separately counted. */
+static unsigned avp_pc_gl_direct_view_mask_r804(const AvpPcVideo *v,int rom_maze_ok,int gameplay){
+    const char *opt=getenv("AVP_OPENGL_SOURCE_WORLD");
+    unsigned m=0;
+    if(!rom_maze_ok)m|=1u<<0;
+    if(opt&&!strcmp(opt,"0"))m|=1u<<1;
+    if(getenv("AVP_NATIVE_CRY_EXPERIMENT"))m|=1u<<2;
+#if defined(__linux__)
+    if(v->menu_open&&(!gameplay||!avp_pc_gl_menu_eligible_r807(v)))m|=1u<<3;
+#else
+    /* WGL has the same GPU gameplay renderer but no GPU F12 menu yet. */
+    if(v->menu_open)m|=1u<<3;
+#endif
+    if(v->presenting_frontend)m|=1u<<4;
+    if(v->gpu.computer_active)m|=1u<<5;
+    if(map_on&&!gameplay)m|=1u<<6;
+    if(v->cfg.debug_immediate_in_game)m|=1u<<7;
+    if(v->cfg.vr_sbs_preview)m|=1u<<8;
+    if(v->orig_position[0]||v->orig_position[1]||v->orig_position[2]||v->orig_position[3])m|=1u<<9;
+    if(!v->present_w||!v->present_h||v->present_w>v->win_w||v->present_h>v->win_h)m|=1u<<10;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(v->local_mp_open||v->local_mp_paused||v->local_mp_walktest)m|=1u<<11;
+#endif
+    return m;
+}
+static void avp_pc_gl_direct_note_view_r804(AvpPcVideo *v,unsigned m){
+    if(m){
+        for(unsigned i=0;i<12u;i++)if(m&(1u<<i))v->gl_direct_view_blocks[i]++;
+        if(m!=v->gl_direct_last_view_mask){
+            diag_video_printf_r840("[OpenGL direct view gate] mask=0x%x;",m);
+            for(unsigned i=0;i<12u;i++)if(m&(1u<<i))diag_video_printf_r840(" %s;",avp_gl_direct_view_names_r804[i]);
+            diag_video_printf_r840(" viewport=%ux%u window=%ux%u.\n",v->present_w,v->present_h,v->win_w,v->win_h);
+        }
+    }
+    v->gl_direct_last_view_mask=m;
+}
+#endif
+
+static int avp_pc_gl_filtered_enabled_r787(const AvpPcVideo *v){
+    #if !defined(__linux__)
+    (void)v;return 0;
+    #else
+    const char *opt=getenv("AVP_OPENGL_BILINEAR");
+    return opt&&!strcmp(opt,"1")&&(v->gpu.host_filter_mask&(1u<<AVP_FILTER_GEOMETRY))&&
+        v->gpu.host_filter_mode==AVP_TEXFILTER_BILINEAR&&v->gpu.host_aniso<=1u;
+    #endif
+}
+static int avp_pc_gl_world_preflight(AvpPcVideo *v,unsigned w,unsigned h)
+{
+    if(!avp_pc_gl_world_eligible(v,v->cfg.debug_immediate_in_game))return 0;
+#if defined(__linux__)
+    /* Both shared layer builders reject these modes unconditionally. Do not
+     * allocate/capture an impossible source packet before the RGB path. */
+    if((v->gpu.host_filter_mask&(1u<<AVP_FILTER_GEOMETRY))&&
+       (v->gpu.host_filter_mode||v->gpu.host_aniso>1u)&&!avp_pc_gl_filtered_enabled_r787(v)){
+        if(v->gl_filtered_capture_skips++==0u)
+            diag_video_printf_r840("[OpenGL] Geometry filter mode=%u anisotropy=%u: CPU world sampling + GPU presentation (native filtered world unsupported or not opted in).\n",
+                (unsigned)v->gpu.host_filter_mode,(unsigned)v->gpu.host_aniso);
+        return 0;
+    }
+#endif
+    if(!v->gl_present.attempted&&!avp_gl_open_r702(&v->gl_present,v->dpy,v->win,v->screen))return 0;
+    if(!v->gl_present.ready||(v->cfg.video_vsync&&!v->gl_present.has_swap))return 0;
+#ifdef _WIN32
+    if(v->cfg.show_fps)return 0;
+#else
+    if(v->cfg.show_fps&&!avp_pc_host_fps_prepare(v,v->win_w))return 0;
+#endif
+    if(v->gl_scene.width!=w||v->gl_scene.height!=h){
+        avp_world_scene_destroy(&v->gl_scene);
+        if(!avp_world_scene_init(&v->gl_scene,w,h))return 0;
+    }
+    return avp_hybrid_overlay_ensure(&v->gl_overlay,w,h);
+}
+/* R736: retail, replacement or prototype art, unfiltered geometry, and the immediately
+ * preceding successful capture own the retained depth. No other viewport,
+ * Software/VR render, failed capture or art reload can lend its depth. */
+static int avp_pc_gl_raster_allowed(const AvpPcVideo *v)
+{
+#if defined(__linux__)
+    const char *mode=getenv("AVP_OPENGL_RASTER_REUSE");
+    const char *tape=getenv("AVP_OPENGL_TAPE_REUSE");
+    const char *parity=getenv("AVP_OPENGL_PARITY_REUSE");
+    const char *audit=getenv("AVP_HYBRID_FULL_VALIDATE");
+    return (!mode||strcmp(mode,"0"))&&(!tape||strcmp(tape,"0"))&&
+        (!parity||strcmp(parity,"0"))&&(!audit||strcmp(audit,"1"))&&
+        !v->gl_raster_audit_errors &&
+        (!(v->gpu.host_filter_mask&(1u<<AVP_FILTER_GEOMETRY))||
+         (!v->gpu.host_filter_mode&&v->gpu.host_aniso<=1u)||avp_pc_gl_filtered_enabled_r787(v));
+#else
+    (void)v;return 0;
+#endif
+}
+static int avp_pc_gl_raster_restore(void *opaque,AvpWorldScenePacket *scene,
+    AvpJaguarFramebuffer *fb,const AvpAvpGpuState *state)
+{
+    AvpPcVideo *v=opaque;
+    if(!avp_pc_gl_raster_allowed(v)||state!=&v->gpu||!v->gl_depth_serial||
+       state->host_world_render_serial-1u!=v->gl_depth_serial||
+       v->gl_raster_micro!=state->host_game_micro_optimization||
+       v->gl_raster_hires!=!!v->cfg.hi_res_textures||
+       v->gl_raster_prototype!=!!v->cfg.prototype_texture_restoration||
+       v->gl_raster_prototype_panels!=v->prototype_textures.applied)return 0;
+    const int restored=avp_pc_gl_filtered_enabled_r787(v)?
+        avp_gl_filtered_frame_restore_r788(&v->gl_layered,&v->gl_previous_scene,scene,state,fb->pixels,(size_t)fb->width*fb->height):
+        avp_vk_layered_frame_restore_world_exact(&v->gl_layered,&v->gl_previous_scene,scene,state,fb->pixels,(size_t)fb->width*fb->height);
+    if(!restored)return 0;
+    const char *mode=getenv("AVP_OPENGL_RASTER_REUSE");
+    return mode&&!strcmp(mode,"audit")?2:1;
+}
+/* The source tape remains independently certified on reconstruction. */
+static int avp_pc_gl_tape_prepare(AvpPcVideo *v)
+{
+    const int filtered=avp_pc_gl_filtered_enabled_r787(v);
+#ifndef _WIN32
+    const char *opt=getenv("AVP_OPENGL_TAPE_REUSE");
+    const char *audit=getenv("AVP_HYBRID_FULL_VALIDATE");
+    if((!opt||strcmp(opt,"0"))&&(!audit||strcmp(audit,"1"))&&
+       (filtered?avp_gl_filtered_frame_reuse_r788(&v->gl_layered,&v->gl_previous_scene,&v->gl_scene,&v->gpu):
+        avp_vk_layered_frame_reuse_exact(&v->gl_layered,&v->gl_previous_scene,&v->gl_scene,&v->gpu))){
+        v->gl_tape_reuses++;return 1;
+    }
+#endif
+    avp_vk_layered_frame_dispose(&v->gl_layered);
+    if(!(filtered?avp_gl_filtered_frame_build_r787(&v->gl_scene,&v->gpu,&v->gl_layered,&v->gl_art_cache):
+         avp_vk_layered_frame_build_cached(&v->gl_scene,&v->gpu,&v->gl_layered,&v->gl_art_cache)))return 0;
+    v->gl_tape_builds++;
+#ifndef _WIN32
+    /* Swap capture ownership rather than copying the ray and maze buffers.
+     * Next preflight initializes/reuses the other packet at the new size. */
+    AvpWorldScenePacket old=v->gl_previous_scene;
+    v->gl_previous_scene=v->gl_scene;v->gl_scene=old;
+#endif
+    return 1;
+}
+/* Only after tape_prepare: snapshot before damage/fade mutates overlay.world. */
+static int avp_pc_gl_world_parity(AvpPcVideo *v,unsigned w,unsigned h,uint32_t *errors)
+{
+    int reused=0,ok;
+#ifndef _WIN32
+    const char *opt=getenv("AVP_OPENGL_TAPE_REUSE");
+    const char *parity=getenv("AVP_OPENGL_PARITY_REUSE");
+    const char *audit=getenv("AVP_HYBRID_FULL_VALIDATE");
+    if((!opt||strcmp(opt,"0"))&&(!parity||strcmp(parity,"0"))&&(!audit||strcmp(audit,"1")))
+        ok=v->gl_layered.filtered_records?avp_gl_filtered_frame_cached_matches_r788(&v->gl_layered,v->gl_overlay.world,w,w,h,errors,&reused):
+           avp_vk_layered_frame_cached_world_matches(&v->gl_layered,v->gl_overlay.world,w,w,h,errors,&reused);
+    else
+#endif
+        ok=v->gl_layered.filtered_records?avp_gl_filtered_frame_matches_world_r787(&v->gl_layered,v->gl_overlay.world,w,w,h,errors):
+           avp_vk_layered_frame_validated_tape_matches_world(&v->gl_layered,v->gl_overlay.world,w,w,h,errors);
+    if(reused)v->gl_parity_reuses++;else v->gl_parity_full++;
+    return ok;
+}
+static int avp_pc_gl_world_readback(AvpPcVideo *v,int x,int y)
+{
+    AvpGLPresent *g=&v->gl_present;
+    unsigned w=v->present_w,h=v->present_h;
+    if(!v->present_pixels||!w||!h||w>8192u||h>8192u)return 0;
+    void (AVP_GL_CALL *readpix)(int,int,int,int,unsigned,unsigned,void*)=(__typeof__(readpix))g->getproc((const unsigned char*)"glReadPixels");
+    if(!readpix)return 0;
+    uint32_t *rb=malloc((size_t)w*h*4u);if(!rb)return 0;
+    readpix(x,(int)v->win_h-y-(int)h,w,h,0x80e1,0x8367,rb);
+    int ok=!g->error();
+    if(ok)ok=avp_gl_readback_scanline_equal_r743(rb,v->present_pixels,w,h,&v->cfg.scanlines);
+    free(rb);return ok;
+}
+static int avp_pc_gl_world_try_present(AvpPcVideo *v,int show_status,
+    int check,int reference_ready)
+{
+    int pending=v->gl_world_pending;v->gl_world_pending=0;v->gl_world_active=0;
+    if(!pending)return 0;
+    int ok=0;
+    if(avp_pc_gl_world_eligible(v,show_status)&&v->gameplay_crosshair
+#ifdef _WIN32
+       &&avp_gl_wgl_parent_size_matches(v->win,v->win_w,v->win_h)
+#endif
+       ){
+        int x=(int)(v->win_w-v->present_w)/2,y=(int)(v->win_h-v->present_h)/2;
+        AvpGLPresent *g=&v->gl_present;
+        v->gl_world_effects.scan=v->cfg.scanlines;
+        v->gl_world_effects.clut=v->gl_world_clut;
+        v->gl_world_effects.qconv=v->gpu.qconv;
+        v->gl_world_effects.qconv_size=v->gpu.qconv_size;
+        v->gl_world_effects.vignette=v->cfg.vignette_enabled?v->cfg.vignette_strength:0u;
+        /* gl_tape_builds changes only on a new immutable tape. Exact reuse
+         * retains it; every disposal followed by a rebuild advances it.
+         * Renderer reselection resets both the count and the GL cache. */
+        const char *pack_reuse=getenv("AVP_OPENGL_PACK_REUSE");
+        const char *full_audit=getenv("AVP_HYBRID_FULL_VALIDATE");
+        const uint64_t tape_serial=(!pack_reuse||strcmp(pack_reuse,"0"))&&
+            (!full_audit||strcmp(full_audit,"1"))?v->gl_tape_builds:0;
+        if(avp_gl_world_draw_tape_r774(g,&v->gl_world,&v->gl_layered,&v->gl_overlay,
+           v->present_w,v->present_h,v->win_w,v->win_h,x,y,v->cfg.video_vsync,&v->gl_world_effects,tape_serial)){
+            if((!check||(reference_ready&&avp_pc_gl_world_readback(v,x,y)))&&avp_gl_native_swap(g)){
+                if(check)v->gl_world_verified++;
+                if(v->gl_layered.filtered_records&&v->gl_world.filtered_frames++==0)
+                    diag_video_printf_r840("[OpenGL] First live bilinear world matched Software readback.\n");
+                if(avp_gl_world_clut_active(v->gl_world_clut))v->gl_world_clut_frames++;
+                avp_gl_native_unbind(g);g->active=1;g->frames++;
+                v->gl_world_active=1;ok=1;
+                /* Only validation/explicit reference frames own a fresh CPU
+                 * output. Menus, frontend, VR and MP build their own complete
+                 * surfaces; fade snapshots use the source framebuffer. */
+                if(reference_ready)
+                    avp_gl_scanline_snapshot_apply_r744(&v->cfg.scanlines,v->present_pixels,v->present_w,v->present_w,v->present_h);
+                if(v->gl_world.frames++==0)diag_video_printf_r840("[OpenGL] First live source-world + actor/HUD frame matched Software readback (%ux%u, %s).\n",v->present_w,v->present_h,g->device);
+#ifndef _WIN32
+#ifdef AVP_HAVE_XSHM
+                avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
+                avp_pc_hybrid_fps_show(v);
+                if(v->hybrid_fps_window&&v->hybrid_fps_visible)XRaiseWindow(v->dpy,v->hybrid_fps_window);
+                XFlush(v->dpy);
+#endif
+                avp_fps_count_host_frame(v);
+            }else avp_gl_native_unbind(g);
+        }
+        if(!ok){
+            diag_video_printf_r840("[OpenGL] Source-world submission/readback rejected; using complete Software presentation until renderer reselected.\n");
+            avp_gl_world_reset(&v->gl_world);avp_vk_layered_frame_dispose(&v->gl_layered);avp_vk_packed_art_cache_dispose(&v->gl_art_cache);
+#if defined(__linux__)
+            avp_gl_menu_forget_r807(&v->gl_menu_r807);
+    v->gl_last_modal_valid_r835=0;
+    avp_gl_direct_cache_forget_r792(&v->gl_direct);
+    avp_gl_direct_bank_free_r798(&v->gl_direct_bank);
+#ifdef AVP_LOCAL_MULTIPLAYER
+    for(unsigned i=0;i<AVP_LOCAL_MP_MAX_PLAYERS-1;i++){
+        avp_gl_direct_cache_forget_r792(&v->gl_mp_direct_r806[i]);
+        avp_gl_direct_bank_free_r798(&v->gl_mp_bank_r806[i]);
+    }
+#endif
+#endif
+            avp_gl_close_r702(g);v->gl_world_disabled=1;
+        }
+    }
+    if(!ok)avp_vk_layered_frame_dispose(&v->gl_layered);
+    avp_hybrid_overlay_invalidate(&v->gl_overlay);
+    return ok;
+}
+#endif
+/* Shared complete CPU output path, also used for GL readback and recovery. */
+static void avp_pc_prepare_cpu_output(AvpPcVideo *v,int reticle,int sway,int swing)
+{
+#ifndef _WIN32
+    const uint64_t scale_start=v->fullscreen_trace_active?avp_pc_now_ns():0u;
+#endif
+#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+    const uint64_t trace_start=v->hybrid_trace_enabled?avp_pc_now_ns():0u;
+#endif
+    scale_present(v);
+#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+    if(v->hybrid_trace_enabled)v->hybrid_trace_scale_ns=avp_pc_now_ns()-trace_start;
+#endif
+#ifndef _WIN32
+    if(v->fullscreen_trace_active)v->fullscreen_trace_scale=avp_pc_now_ns()-scale_start;
+#endif
+    if(reticle)avp_pc_crosshair_draw(v->present_pixels,v->present_w,v->present_w,v->present_h,
+        0,0,v->present_w,v->present_h,sway,swing);
+    vignette_full_gameplay(v);
+}
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+/* The live maze's complete RGB image already contains all gameplay lighting,
+ * filtering, weapons and HUD. Never reapply world CLUT or treat alpha as a
+ * sparse overlay. Only scale and display-space effects are offloaded here. */
+static int avp_pc_gl_complete_try_present_r783(AvpPcVideo *v,int show_status,
+    int reticle,int sway,int swing)
+{
+    AvpGLPresent *g=&v->gl_present;AvpGLWorld *s=&v->gl_world;
+    if(!avp_pc_gl_world_eligible(v,show_status)||!v->gameplay_crosshair||
+       s->complete_disabled||!v->present_pixels)return 0;
+    const AvpJaguarFramebuffer *src=(v->presenting_world_hires&&v->world_fb.pixels)?&v->world_fb:&v->fb;
+    if(!src->pixels||!src->width||!src->height)return 0;
+    if(!g->attempted&&!avp_gl_open_r702(g,v->dpy,v->win,v->screen))return 0;
+    if(!g->ready||(v->cfg.video_vsync&&!g->has_swap)||
+       (v->cfg.show_fps&&!avp_pc_host_fps_prepare(v,v->win_w)))return 0;
+    const AvpGLReferencePlanR782 plan=avp_gl_reference_plan_r782(1,s->complete_frames!=0,
+        getenv("AVP_OPENGL_VERIFY_EVERY_FRAME"),getenv("AVP_OPENGL_CPU_REFERENCE"),
+        getenv("AVP_HYBRID_FULL_VALIDATE"));
+    if(plan.prepare_before_draw)avp_pc_prepare_cpu_output(v,reticle,sway,swing);
+    AvpGLWorldEffects e=v->gl_world_effects;
+    e.scan=v->cfg.scanlines;
+    e.vignette=v->cfg.vignette_enabled?v->cfg.vignette_strength:0u;
+    e.clut=(AvpDamagePresentationBlend){0};e.qconv=NULL;e.qconv_size=0;
+    const int x=(int)(v->win_w-v->present_w)/2,y=(int)(v->win_h-v->present_h)/2;
+    if(avp_gl_complete_draw_r783(g,s,src->pixels,src->width,src->height,
+        v->present_w,v->present_h,v->win_w,v->win_h,x,y,v->cfg.video_vsync,&e)){
+        const int ok=(!plan.check_readback||avp_pc_gl_world_readback(v,x,y))&&avp_gl_native_swap(g);
+        avp_gl_native_unbind(g);
+        if(ok){
+            if(!s->complete_frames++)diag_video_printf_r840("[OpenGL R783] Complete RGB shader matched CPU scaling and effects (%ux%u -> %ux%u, %s).\n",src->width,src->height,v->present_w,v->present_h,g->device);
+            v->gl_complete_frames++;g->active=1;g->frames++;v->gl_world_active=0;
+            if(plan.prepare_before_draw)
+                avp_gl_scanline_snapshot_apply_r744(&v->cfg.scanlines,v->present_pixels,v->present_w,v->present_w,v->present_h);
+            else{v->gl_complete_skips++;v->gl_cpu_output_skips++;v->gl_cpu_output_bytes+=(uint64_t)v->present_w*v->present_h*4u;}
+#ifdef AVP_HAVE_XSHM
+            avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
+            avp_pc_hybrid_fps_show(v);
+            if(v->hybrid_fps_window&&v->hybrid_fps_visible)XRaiseWindow(v->dpy,v->hybrid_fps_window);
+            XFlush(v->dpy);avp_fps_count_host_frame(v);return 1;
+        }
+    }
+    /* The caller still owns the complete source; the old CPU output route
+     * reconstructs this frame, including after a failed readback. */
+    s->complete_disabled=1;
+    diag_video_printf_r840("[OpenGL R783] Complete RGB shader rejected; using CPU output until context reset.\n");
+    return 0;
+}
+#endif
 static void present_framebuffer(AvpPcVideo *v,int show_status,int show_menu)
 {
     if(!v)return;
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     uint64_t trace_start=v->hybrid_trace_enabled?avp_pc_now_ns():0u;
 #endif
-    scale_present(v);
-#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
-    if(v->hybrid_trace_enabled)v->hybrid_trace_scale_ns=avp_pc_now_ns()-trace_start;
-#endif
-    /* The new reticle is a PC-only compositing layer, not Jaguar aim logic. */
-    if(v->gameplay_crosshair && v->cfg.crosshair_enabled && !v->menu_open &&
-       !v->presenting_frontend && !v->gpu.computer_active && !map_on &&
-       !v->cfg.vr_sbs_preview && v->present_pixels){
+    /* R779: compute the original interpolated reticle once, without touching
+     * the CPU output surface. Only fallback/OpenGL readback needs that surface. */
+    const int reticle=fade_level<0x80&&v->gameplay_crosshair&&v->cfg.crosshair_enabled&&!v->menu_open&&
+        !v->presenting_frontend&&!v->gpu.computer_active&&!map_on&&
+        !v->cfg.vr_sbs_preview&&v->present_pixels;
+    int sway=0,swing=0;
+    if(reticle){
         AvpFirstPersonOverlayState overlay;
         avp_mazescrn_get_overlay_state(&overlay);
-        /* R195: weapon artwork already uses the interpolated 10-Hz overlay
-         * pose under Smooth Presentation. Move the crosshair with that exact
-         * swing rather than the raw tick value (which visibly snaps). */
-        avp_gpu_crosshair_present_state(&v->gpu,&overlay,v->cfg.smooth_presentation,
-                                        player_type,cur_wepno);
-        avp_pc_crosshair_draw(v->present_pixels,v->present_w,v->present_w,v->present_h,
-            0,0,v->present_w,v->present_h,
-            v->cfg.crosshair_weapon_sway && overlay.swing_enabled,overlay.swing_x);
-#if defined(AVP_VK_GAMEPLAY_WALL_PROBE_BUILD) && !defined(_WIN32)
-        v->hybrid_crosshair_swing_enabled=v->cfg.crosshair_weapon_sway && overlay.swing_enabled;
-        v->hybrid_crosshair_swing_x=overlay.swing_x;
-#endif
+        avp_gpu_crosshair_present_state(&v->gpu,&overlay,v->cfg.smooth_presentation,player_type,cur_wepno);
+        sway=v->cfg.crosshair_weapon_sway&&overlay.swing_enabled;
+        swing=overlay.swing_x;
     }
-    vignette_full_gameplay(v);
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+    AvpHybridPostFx effects={0};
+    if(v->cfg.vignette_enabled)effects.vignette_strength=v->cfg.vignette_strength;
+    if(reticle){
+        effects.crosshair_x=avp_pc_crosshair_x(v->present_w,sway,swing);
+        effects.crosshair_y=(int)(v->present_h/2u);
+        effects.crosshair_unit=(unsigned)avp_pc_hybrid_reticle_unit(v->present_w,v->present_h);
+    }
+    v->hybrid_trace_scale_ns=0u;
     if(v->hybrid_trace_enabled)trace_start=avp_pc_now_ns();
-    if(avp_pc_hybrid_try_present(v,show_status)){
+    if(avp_pc_hybrid_try_present(v,show_status,&effects)){
+#if !defined(_WIN32) && defined(AVP_HAVE_XSHM)
+        avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
         if(v->hybrid_trace_enabled){
             v->hybrid_trace_capture_total+=v->hybrid_trace_capture_ns;
             v->hybrid_trace_layer_total+=v->hybrid_trace_layer_ns;
@@ -8591,13 +10037,13 @@ static void present_framebuffer(AvpPcVideo *v,int show_status,int show_menu)
             if(++v->hybrid_trace_frames==8u){
                 const double f=1.0/(8.0*1000000.0);
                 const double maxms=1.0/1000000.0;
-                fprintf(stderr,"[Hybrid Vulkan timings] avg ms/frame: "
+                diag_video_printf_r840("[Hybrid Vulkan timings] avg ms/frame: "
                     "Software+capture=%.2f source_build=%.2f CPU_parity=%.2f "
                     "scale=%.2f Vulkan_present=%.2f\n",
                     v->hybrid_trace_capture_total*f,v->hybrid_trace_layer_total*f,
                     v->hybrid_trace_oracle_total*f,v->hybrid_trace_scale_total*f,
                     v->hybrid_trace_gpu_total*f);
-                fprintf(stderr,"[Hybrid Vulkan timings] max ms/frame: "
+                diag_video_printf_r840("[Hybrid Vulkan timings] max ms/frame: "
                     "Software+capture=%.2f source_build=%.2f CPU_parity=%.2f "
                     "scale=%.2f Vulkan_present=%.2f; "
                     "visible_slots avg=%.1f max=%u; source_stream avg=%.2f MiB\n",
@@ -8609,6 +10055,10 @@ static void present_framebuffer(AvpPcVideo *v,int show_status,int show_menu)
                     (double)v->hybrid_trace_slots_total/8.0,
                     v->hybrid_trace_slots_max,
                     (double)v->hybrid_trace_geometry_bytes_total/(8.0*1048576.0));
+                diag_video_printf_r840("[Vulkan reuse] cumulative tape=%llu parity=%llu raster=%llu art hits=%llu misses=%llu\n",
+                    (unsigned long long)v->hybrid_tape_reuses,(unsigned long long)v->hybrid_parity_reuses,
+                    (unsigned long long)v->hybrid_raster_reuses,(unsigned long long)v->hybrid_art_cache.hits,
+                    (unsigned long long)v->hybrid_art_cache.misses);
                 v->hybrid_trace_capture_total=0;v->hybrid_trace_layer_total=0;
                 v->hybrid_trace_oracle_total=0;v->hybrid_trace_scale_total=0;
                 v->hybrid_trace_gpu_total=0;v->hybrid_trace_frames=0;
@@ -8620,13 +10070,64 @@ static void present_framebuffer(AvpPcVideo *v,int show_status,int show_menu)
         }
 #ifndef _WIN32
         avp_pc_hybrid_fps_show(v); /* host-only, no GPU parity contamination */
-        avp_pc_hybrid_crosshair_show(v); /* original reticle, click-through */
+        avp_pc_hybrid_crosshair_hide(v); /* R779: GPU reticle, no X11 child */
 #endif
         avp_fps_count_host_frame(v);
         v->hybrid_frame_preflight=0;
         v->hybrid_world_parity_ready=0; /* consumed; never reuse old scene */
         return;
     }
+#endif
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    memset(&v->gl_world_effects,0,sizeof(v->gl_world_effects));
+    if(reticle){
+        v->gl_world_effects.crosshair_x=avp_pc_crosshair_x(v->present_w,sway,swing);
+        v->gl_world_effects.crosshair_y=(int)v->present_h/2;
+        v->gl_world_effects.crosshair_unit=avp_pc_hybrid_reticle_unit(v->present_w,v->present_h);
+    }
+#if defined(__linux__)
+    const int complete_pending=v->gl_complete_pending;v->gl_complete_pending=0;
+    if(complete_pending&&!v->gl_world_pending&&
+       avp_pc_gl_complete_try_present_r783(v,show_status,reticle,sway,swing))return;
+#endif
+    const char *cpu_reference_r860=avp_gl_cpu_reference_preference_r860(
+        getenv("AVP_OPENGL_CPU_REFERENCE"),
+#ifdef _WIN32
+        1 /* conservative WGL default; explicit 0 enables validated GPU-first output */
+#else
+        0 /* GLX retains its existing optional CPU reference semantics */
+#endif
+    );
+    const AvpGLReferencePlanR782 plan=avp_gl_reference_plan_r782(v->gl_world_pending,
+        v->gl_layered.filtered_records?v->gl_world.filtered_frames:v->gl_world.frames-v->gl_world.filtered_frames,
+        getenv("AVP_OPENGL_VERIFY_EVERY_FRAME"),cpu_reference_r860,
+        getenv("AVP_HYBRID_FULL_VALIDATE"));
+#ifdef _WIN32
+    if(v->gl_world_pending && !v->gl_world.frames && !v->gl_world.filtered_frames){
+        diag_video_printf_r840("[OpenGL Windows R860] CPU reference preference=%s; first source-world GPU frame requires CPU parity/readback.\n",
+            cpu_reference_r860?cpu_reference_r860:"0");
+    }
+#endif
+    if(plan.prepare_before_draw)avp_pc_prepare_cpu_output(v,reticle,sway,swing);
+    if(avp_pc_gl_world_try_present(v,show_status,plan.check_readback,plan.prepare_before_draw)){
+        if(!plan.prepare_before_draw){
+#ifdef _WIN32
+            if(!v->gl_cpu_output_skips)diag_video_printf_r840(
+                "[OpenGL Windows R860] Verified WGL source-world is presenting without redundant final CPU output; scene capture still uses CPU.\n");
+#endif
+            v->gl_cpu_output_skips++;
+            v->gl_cpu_output_bytes+=(uint64_t)v->present_w*v->present_h*4u;
+        }
+        return;
+    }
+    /* Ineligible or failed GL draw/swap: reconstruct the current complete
+     * Software frame, never present stale pixels from a prior reference. */
+    if(!plan.prepare_before_draw){
+        v->gl_cpu_output_recoveries++;
+        avp_pc_prepare_cpu_output(v,reticle,sway,swing);
+    }
+#else
+    avp_pc_prepare_cpu_output(v,reticle,sway,swing);
 #endif
     present_prepared_pixels(v,show_status,show_menu);
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
@@ -8659,6 +10160,20 @@ void avp_pc_video_local_mp_deathmatch_status(AvpPcVideo *v,const char *status)
     snprintf(v->local_mp_dm_status,sizeof(v->local_mp_dm_status),"%s",
              status?status:"");
 }
+void avp_pc_video_local_mp_dm_result_r898(AvpPcVideo *v,unsigned phase,const unsigned *frags,const unsigned *uncredited)
+{
+    if(!v||phase<1u||phase>2u)return;
+    if(v->dm_result_phase_r898!=phase){
+        v->dm_result_phase_r898=phase;v->dm_result_done_r898=0;v->dm_result_page_r898=0;
+        v->dm_result_pad_held_r898=button_down(v,v->cfg.menu_button_accept)||button_down(v,v->cfg.menu_button_back);
+        v->menu_open=0;v->local_mp_open=0;v->local_mp_paused=0;
+        memset(v->local_mp_spy_active,0,sizeof(v->local_mp_spy_active));
+        if(frags)memcpy(v->dm_result_frags_r898,frags,sizeof v->dm_result_frags_r898);
+        if(uncredited)memcpy(v->dm_result_uncredited_r898,uncredited,sizeof v->dm_result_uncredited_r898);
+        mouse_grab_update(v);
+    }
+}
+int avp_pc_video_local_mp_dm_result_done_r898(const AvpPcVideo *v){return v&&v->dm_result_done_r898;}
 void avp_pc_video_local_mp_deathmatch_scores(AvpPcVideo *v,unsigned players,
     const unsigned *kills,const unsigned *deaths,uint64_t elapsed_ticks)
 {
@@ -8693,6 +10208,27 @@ unsigned avp_pc_video_present_local_mp(AvpPcVideo *v,AvpMpSession *session)
      * respawn an actor or overwrite the campaign/species setup. */
     session->setup.layout=v->local_mp.layout;
     session->setup.three_layout=v->local_mp.three_layout;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    const char *mp_gl=getenv("AVP_OPENGL_DIRECT_MULTIPLAYER");
+    if((!mp_gl||strcmp(mp_gl,"0"))&&v->cfg.renderer_requested==2&&(!v->menu_open||avp_pc_gl_menu_eligible_r807(v))&&
+       !v->local_mp_paused&&!v->local_mp_terminal_visible&&!v->cfg.vr_sbs_preview){
+        v->local_mp_runtime_setup=session->setup;
+        v->gl_mp_attempt_r805=1;v->gl_mp_drawn_r805=0;memset(v->gl_mp_fade_r806,0,sizeof v->gl_mp_fade_r806);
+        count=avp_mp_session_render_gpu_r805(session);
+        v->gl_mp_attempt_r805=0;
+        AvpGLPresent *g=&v->gl_present;
+        if(count&&v->gl_mp_drawn_r805==count&&avp_pc_gl_mp_panels_r806(v)&&avp_gl_native_swap(g)){
+            avp_pc_host_dm_hide(v);
+            avp_gl_native_unbind(g);g->active=1;g->frames++;
+            if(v->gl_mp_frames_r805++==0)diag_video_printf_r840("[OpenGL direct multiplayer] %u GPU views, one swap; no CPU world raster or composition.\n",count);
+            v->gl_direct_last_gameplay=1;v->gl_direct_last_play_result=1;
+            avp_pc_hybrid_fps_show(v);avp_fps_count_host_frame(v);XFlush(v->dpy);return count;
+        }
+        if(g->ready)avp_gl_native_unbind(g);
+        if(v->gl_mp_fallbacks_r805++==0)diag_video_printf_r840("[OpenGL direct multiplayer] incomplete GPU frame; using complete CPU fallback.\n");
+        v->gl_direct_last_gameplay=0;v->gl_direct_last_play_result=-1;
+    }
+#endif
     count=avp_mp_session_compose(session,&out,0);
     if(!count)return 0; /* Preserve the previous window on failure. */
     if(!v->menu_open){
@@ -8712,9 +10248,9 @@ unsigned avp_pc_video_present_local_mp(AvpPcVideo *v,AvpMpSession *session)
         AvpLocalMpRect rect[AVP_LOCAL_MP_MAX_PLAYERS];
         unsigned n=avp_local_mp_viewports(&session->setup,v->present_w,v->present_h,rect);
         for(unsigned p=0;p<n;p++)
-            avp_pc_vignette_apply(&v->vignette_masks[p],v->present_pixels,
+            avp_pc_vignette_apply_micro(&v->vignette_masks[p],v->present_pixels,
                 v->present_w,v->present_w,v->present_h,
-                rect[p].x,rect[p].y,rect[p].width,rect[p].height,v->cfg.vignette_strength);
+                rect[p].x,rect[p].y,rect[p].width,rect[p].height,v->cfg.vignette_strength,v->cfg.game_micro_optimization);
     }
     present_prepared_pixels(v,0,1);
     XFlush(v->dpy);
@@ -8732,6 +10268,9 @@ void avp_pc_video_present_boot_black(AvpPcVideo *v)
     v->presenting_world_hires=0;
     present_framebuffer(v,0,0);
     XFlush(v->dpy);
+    /* R858: The black boot/title sequence must never trigger GPU gameplay
+     * compositor compilation. Lazy initialization occurs on the existing
+     * gameplay render path only. No second renderer or front-end changes. */
 }
 
 /* HUD_MSG.S owns per-actor message *timing*. These callbacks own the
@@ -8792,6 +10331,7 @@ void avp_pc_video_hud_message_line(AvpPcVideo *v,unsigned line,const char *text,
     avp_gpu_hud_message_line(&v->gpu,line,text,x_pixels);
 }
 
+#include "../../../new/pc_video/gl_modal_present_r835.inc"
 #include "../../../new/pc_video/pause_present.inc"
 
 void avp_pc_video_object_event(AvpPcVideo *v,unsigned event,u32 a,u32 b,u32 c)
@@ -8843,6 +10383,13 @@ int avp_pc_video_begin_gameplay_fade(AvpPcVideo *v)
     u32 *snapshot;
     size_t n;
     if(!v || v->gameplay_fade_snapshot)return 0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    v->gl_world.modal_valid_r835=0;
+    if(v->gl_last_modal_valid_r835){
+        AvpJaguarFramebuffer *target=v->presenting_world_hires&&v->world_fb.pixels?&v->world_fb:&v->fb;
+        avp_pc_gl_modal_source_r835(v,target,1);
+    }
+#endif
     src=v->presenting_world_hires&&v->world_fb.pixels?&v->world_fb:&v->fb;
     if(!src->pixels||!src->width||!src->height||
        src->height>SIZE_MAX/sizeof(u32)/src->width)return 0;
@@ -8861,6 +10408,9 @@ void avp_pc_video_end_gameplay_fade(AvpPcVideo *v)
     free(v->gameplay_fade_snapshot);v->gameplay_fade_snapshot=NULL;
     v->gameplay_fade_width=v->gameplay_fade_height=0u;
     v->gameplay_fade_hires=0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    v->gl_world.modal_valid_r835=0;v->gl_last_modal_valid_r835=0;
+#endif
 }
 void avp_pc_video_present_gameplay(AvpPcVideo *v)
 {
@@ -8871,13 +10421,22 @@ void avp_pc_video_present_gameplay(AvpPcVideo *v)
         if(dst->pixels && dst->width==v->gameplay_fade_width &&
            dst->height==v->gameplay_fade_height){
             const u16 mod=avp_jaguar_game_clut(fade_c,xtra_c,fade_level);
-            memcpy(dst->pixels,v->gameplay_fade_snapshot,n*sizeof(u32));
-            if(fade_level>=0x80){
-                memset(dst->pixels,0,n*sizeof(u32));
-            }else if(mod && v->gpu.qconv && v->gpu.qconv_size>=131072u){
-                for(size_t i=0;i<n;i++)
-                    dst->pixels[i]=avp_jaguar_rmw_xrgb8888(
-                        v->gameplay_fade_snapshot[i],mod,v->gpu.qconv,v->gpu.qconv_size);
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+            if(avp_pc_gl_modal_fade_r835(v,mod,fade_level>=0x80))return;
+#endif
+#if defined(__linux__)
+            const int parallel_fade=v->cfg.game_micro_optimization && v->cfg.video_window_mode &&
+                v->cfg.renderer_requested!=1 && v->gameplay_fade_hires &&
+                dst->width>=1920u && dst->height>=1080u &&
+                dst->width<=3840u && dst->height<=2160u;
+            if(parallel_fade)
+                avp_gameplay_fade_parallel_r623(v->gameplay_fade_snapshot,dst->pixels,
+                    dst->width,dst->height,mod,v->gpu.qconv,v->gpu.qconv_size,fade_level>=0x80);
+            else
+#endif
+            {
+                avp_gameplay_fade_serial_r750(v->gameplay_fade_snapshot,dst->pixels,n,
+                    mod,v->gpu.qconv,v->gpu.qconv_size,fade_level>=0x80);
             }
             v->presenting_world_hires=v->gameplay_fade_hires;
             present_framebuffer(v,0,1);
@@ -8903,7 +10462,7 @@ void avp_pc_video_present_gameplay(AvpPcVideo *v)
             v->present_pixels,v->present_w,v->present_h);
         if(v->gpu.computer_active){
             avp_gpu_computer_present(&v->gpu,&v->fb);
-            src=(AvpLocalMpSourceFrame){v->fb.pixels,v->fb.width,v->fb.height,v->fb.width};
+            src=(AvpLocalMpSourceFrame){v->fb.pixels,v->fb.width,v->fb.height,v->fb.width,0};
             out=(AvpLocalMpOutputFrame){v->present_pixels,v->present_w,v->present_h,v->present_w};
             /* The F2 layout may change between sessions; actual displayed
              * dimensions and current layout must drive this viewport. */
@@ -8917,7 +10476,35 @@ void avp_pc_video_present_gameplay(AvpPcVideo *v)
         return;
     }
 #endif
-    if(v->gpu.computer_active){v->presenting_world_hires=0;avp_gpu_computer_present(&v->gpu,&v->fb);}
+    if(v->gpu.computer_active){
+        v->presenting_world_hires=0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+        v->gl_last_modal_valid_r835=0;
+        if(avp_pc_gl_terminal_r837(v))return;
+#endif
+        avp_gpu_computer_present(&v->gpu,&v->fb);
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+        if(avp_pc_gl_modal_rgb_r835(v,v->fb.pixels,v->fb.width,v->fb.height)){
+            if(!v->gl_modal_terminals_r835++)diag_video_printf_r840("[OpenGL modal R835] native terminal surface scaled on GPU.\n");
+            return;
+        }
+#endif
+    }
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    /* A VBlank-only fade completion must not leave the last direct
+     * gameplay frame displayed. This also covers missing snapshots. */
+    if(v->cfg.renderer_requested==2&&!v->gpu.computer_active&&
+       (v->gl_terminal_closed_r835||fade_level>=0x80)){
+        static const u32 black=0;
+        if(avp_pc_gl_modal_rgb_r835(v,&black,1u,1u))return;
+        v->presenting_world_hires=0;
+        memset(v->fb.pixels,0,(size_t)v->fb.width*v->fb.height*sizeof(u32));
+        present_framebuffer(v,0,1);return;
+    }
+    /* VBlank callbacks can arrive between direct world draws. The CPU
+     * surface is not a valid substitute for the most recent GPU scene. */
+    if(v->cfg.renderer_requested==2&&v->gl_last_modal_valid_r835&&!v->menu_open&&!v->gpu.computer_active)return;
+#endif
     v->gameplay_crosshair=1;
     present_framebuffer(v,v->cfg.debug_immediate_in_game,1);
     v->gameplay_crosshair=0;
@@ -8960,6 +10547,9 @@ void avp_pc_video_reset_presentation(AvpPcVideo *v)
 {
     if(!v)return;
     v->gpu.have_prev_sim=0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    v->gl_last_modal_valid_r835=0;
+#endif
     v->gpu.prev_overlay_snapshot_valid=0;
     v->gpu.render_alpha=1.0;
 }
@@ -8995,6 +10585,89 @@ static int vr_save_stereo_snapshot(const AvpPcVideo *v)
     return avp_pc_vr_preview_write_ppm(right,v->present_pixels,v->present_w,v->present_h,
            leftw,0,rightw,v->present_h);
 }
+
+/* CPU composition is still the reference, screenshot and recovery path. */
+static void avp_pc_vr_vignette_r784(AvpPcVideo *v,const AvpPcVrRect eyes[2])
+{
+    if(v->cfg.vignette_enabled && v->cfg.vignette_strength){
+        for(unsigned eye=0;eye<2u;eye++)
+            avp_pc_vignette_apply_micro(&v->vignette_masks[eye],v->present_pixels,
+                v->present_w,v->present_w,v->present_h,
+                eyes[eye].x,eyes[eye].y,eyes[eye].w,eyes[eye].h,v->cfg.vignette_strength,v->cfg.game_micro_optimization);
+    }
+}
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+static int avp_pc_gl_stereo_preflight_r784(AvpPcVideo *v,unsigned w,unsigned h)
+{
+    const char *opt=getenv("AVP_OPENGL_STEREO");
+    const char *source=getenv("AVP_OPENGL_SOURCE_WORLD");
+    if(v->cfg.renderer_requested!=2||v->gl_world.stereo_disabled||v->vr_screenshot_requested||
+       (opt&&!strcmp(opt,"0"))||(source&&!strcmp(source,"0"))||
+       getenv("AVP_NATIVE_CRY_EXPERIMENT")||v->menu_open||v->presenting_frontend||
+       v->cfg.debug_immediate_in_game||map_on||v->orig_position[0]||v->orig_position[1]||
+       v->orig_position[2]||v->orig_position[3]||v->present_w>8192u||v->present_h>8192u||
+       v->present_w>v->win_w||v->present_h>v->win_h)return 0;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(v->local_mp.enabled||v->local_mp_open||v->local_mp_paused||v->local_mp_walktest)return 0;
+#endif
+    AvpGLPresent *g=&v->gl_present;
+    if(!g->attempted&&!avp_gl_open_r702(g,v->dpy,v->win,v->screen))return 0;
+    if(!g->ready||(v->cfg.video_vsync&&!g->has_swap)||
+       (v->cfg.show_fps&&!avp_pc_host_fps_prepare(v,v->win_w)))return 0;
+    if(v->vr_left_fb.width!=w||v->vr_left_fb.height!=h||!v->vr_left_fb.pixels){
+        avp_jaguar_framebuffer_destroy(&v->vr_left_fb);
+        if(!avp_jaguar_framebuffer_init(&v->vr_left_fb,w,h))return 0;
+    }
+    return 1;
+}
+static void avp_pc_vr_compose_r784(AvpPcVideo *v,const AvpPcVrRect eyes[2],unsigned w,unsigned h)
+{
+    memset(v->present_pixels,0,(size_t)v->present_w*v->present_h*4u);
+    avp_pc_vr_preview_blit_fit(v->vr_left_fb.pixels,w,h,v->present_pixels,
+        v->present_w,v->present_h,0u,v->cfg.vr_eye_aspect);
+    avp_pc_vr_preview_blit_fit(v->vr_eye_fb.pixels,w,h,v->present_pixels,
+        v->present_w,v->present_h,1u,v->cfg.vr_eye_aspect);
+    avp_pc_vr_vignette_r784(v,eyes);
+}
+static int avp_pc_gl_stereo_present_r784(AvpPcVideo *v,const AvpPcVrRect eyes[2],unsigned w,unsigned h)
+{
+    AvpGLPresent *g=&v->gl_present;AvpGLWorld *s=&v->gl_world;
+    const AvpGLReferencePlanR782 plan=avp_gl_reference_plan_r782(1,s->stereo_frames!=0,
+        getenv("AVP_OPENGL_VERIFY_EVERY_FRAME"),getenv("AVP_OPENGL_CPU_REFERENCE"),getenv("AVP_HYBRID_FULL_VALIDATE"));
+    if(plan.prepare_before_draw)avp_pc_vr_compose_r784(v,eyes,w,h);
+    AvpGLWorldEffects e={0};e.scan=v->cfg.scanlines;
+    e.vignette=v->cfg.vignette_enabled?v->cfg.vignette_strength:0u;
+    const int x=(int)(v->win_w-v->present_w)/2,y=(int)(v->win_h-v->present_h)/2;
+    if(avp_gl_stereo_draw_r784(g,s,v->vr_left_fb.pixels,v->vr_eye_fb.pixels,w,h,
+         v->present_w,v->present_h,v->win_w,v->win_h,x,y,v->cfg.video_vsync,eyes,&e)){
+        int ok=(!plan.check_readback||avp_pc_gl_world_readback(v,x,y))&&avp_gl_native_swap(g);
+        avp_gl_native_unbind(g);
+        if(ok){
+            if(!s->stereo_frames++)diag_video_printf_r840("[OpenGL R784] Stereo compositor matched CPU readback (%s).\n",g->device);
+            if(plan.prepare_before_draw)
+                avp_gl_scanline_snapshot_apply_r744(&v->cfg.scanlines,v->present_pixels,v->present_w,v->present_w,v->present_h);
+            else s->stereo_cpu_skips++;
+            g->active=1;g->frames++;v->gl_world_active=0;
+#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+            v->hybrid_present_active=0;avp_pc_hybrid_crosshair_hide(v);
+#endif
+#ifdef AVP_HAVE_XSHM
+            avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
+#ifdef AVP_LOCAL_MULTIPLAYER
+            avp_pc_host_dm_hide(v);
+#endif
+            avp_pc_hybrid_fps_show(v);
+            if(v->hybrid_fps_window&&v->hybrid_fps_visible)XRaiseWindow(v->dpy,v->hybrid_fps_window);
+            XFlush(v->dpy);avp_fps_count_host_frame(v);return 1;
+        }
+    }
+    if(!plan.prepare_before_draw)avp_pc_vr_compose_r784(v,eyes,w,h);
+    s->stereo_disabled=1;
+    diag_video_printf_r840("[OpenGL R784] Stereo shader rejected; retaining CPU stereo composition until context reset.\n");
+    return 0;
+}
+#endif
 
 /* Basic software stereo for compatible SBS displays / passive VR viewers:
  * two independent eyes presented side-by-side. External display connection,
@@ -9034,7 +10707,12 @@ static int vr_present_stereo_preview(AvpPcVideo *v,const u8 *maze,u16 mw,u16 mh,
     v->gpu.host_vr_hud_anchor_x=xpos;
     v->gpu.host_vr_hud_anchor_y=ypos;
     v->gpu.host_vr_hud_anchor_angle=angle;
-    memset(v->present_pixels,0,(size_t)v->present_w*v->present_h*sizeof(uint32_t));
+    const AvpPcVrRect eyes[2]={l,r};
+    int gl_stereo=0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    gl_stereo=avp_pc_gl_stereo_preflight_r784(v,w,h);
+#endif
+    if(!gl_stereo)memset(v->present_pixels,0,(size_t)v->present_w*v->present_h*sizeof(uint32_t));
     for(unsigned eye=0;eye<2u;eye++){
         u32 xx,yy;
         u32 view_angle=avp_pc_vr_preview_look_angle(angle,v->vr_preview_yaw_deg);
@@ -9042,25 +10720,24 @@ static int vr_present_stereo_preview(AvpPcVideo *v,const u8 *maze,u16 mw,u16 mh,
                               v->cfg.vr_eye_separation,eye,&xx,&yy);
         v->gpu.host_stereo_projection_shift=avp_pc_vr_preview_projection_shift(
             v->cfg.vr_eye_separation,v->cfg.vr_convergence,eye);
-        avp_gpu_render_maze(&v->gpu,&v->vr_eye_fb,maze,mw,mh,xx,yy,view_angle,
+        AvpJaguarFramebuffer *eye_fb=gl_stereo&&!eye?&v->vr_left_fb:&v->vr_eye_fb;
+        avp_gpu_render_maze(&v->gpu,eye_fb,maze,mw,mh,xx,yy,view_angle,
             rom_ok,logical_level,vbl,v->cfg.smooth_presentation,v->cfg.debug_immediate_in_game);
-        avp_pc_vr_preview_blit_fit(v->vr_eye_fb.pixels,w,h,
+        if(!gl_stereo)avp_pc_vr_preview_blit_fit(eye_fb->pixels,w,h,
             v->present_pixels,v->present_w,v->present_h,eye,v->cfg.vr_eye_aspect);
     }
     /* The shared renderer also handles retail, frontend and Map Maker views.
      * Do not leak VR camera/projection state into any of those paths. */
     v->gpu.host_stereo_projection_shift=0.0;
     v->gpu.host_vr_hud_anchor_enabled=0;
-    if(v->cfg.vignette_enabled && v->cfg.vignette_strength){
-        const AvpPcVrRect eyes[2]={l,r};
-        for(unsigned eye=0;eye<2u;eye++)
-            avp_pc_vignette_apply(&v->vignette_masks[eye],v->present_pixels,
-                v->present_w,v->present_w,v->present_h,
-                eyes[eye].x,eyes[eye].y,eyes[eye].w,eyes[eye].h,v->cfg.vignette_strength);
-    }
+    v->presenting_world_hires=0;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(gl_stereo&&avp_pc_gl_stereo_present_r784(v,eyes,w,h))return 1;
+#endif
+    if(!gl_stereo)avp_pc_vr_vignette_r784(v,eyes);
     if(v->vr_screenshot_requested){
         int ok=vr_save_stereo_snapshot(v);
-        fprintf(stderr,"VR stereo snapshot: %s\n",ok?"saved to vr_screenshots/":"write failed");
+        diag_video_printf_r840("VR stereo snapshot: %s\n",ok?"saved to vr_screenshots/":"write failed");
         v->vr_screenshot_requested=0;
     }
     v->presenting_world_hires=0;
@@ -9096,7 +10773,7 @@ static void avp_pc_try_gameplay_wall_probe(AvpPcVideo *v,
     if(enabled<0){
         const char *env=getenv("AVP_VULKAN_GAMEPLAY_WALL_PROBE");
         enabled=env && !strcmp(env,"1");
-        if(enabled)fprintf(stderr,"[Vulkan game probe] Enabled: one real opaque-wall frame; Software stays active.\n");
+        if(enabled)diag_video_printf_r840("[Vulkan game probe] Enabled: one real opaque-wall frame; Software stays active.\n");
     }
     if(!enabled || completed || !rom_ok || !maze || !mw || !mh ||
        logical_level<1u || logical_level>15u || v->gpu.computer_active)return;
@@ -9116,13 +10793,13 @@ static void avp_pc_try_gameplay_wall_probe(AvpPcVideo *v,
         layered_ready=1;
         if(!layered_reported &&
            (layers.doorway_columns||layers.window_columns||layers.portal_columns)){
-            fprintf(stderr,"[Vulkan game probe] Live layered source: %u spans, %u exact source rows, %u door hits, %u window hits, %u portal hits. Optional R358 layered GPU source draw available.\n",
+            diag_video_printf_r840("[Vulkan game probe] Live layered source: %u spans, %u exact source rows, %u door hits, %u window hits, %u portal hits. Optional R358 layered GPU source draw available.\n",
                 layers.span_count,layers.row_count,layers.doorway_columns,
                 layers.window_columns,layers.portal_columns);
             layered_reported=1;
         }
     }else if(!layered_reported){
-        fprintf(stderr,"[Vulkan game probe] Live layered source unavailable; Software remains authoritative.\n");
+        diag_video_printf_r840("[Vulkan game probe] Live layered source unavailable; Software remains authoritative.\n");
         layered_reported=1;
     }
     /* One-hit walls retain the R356 independently verified draw path.
@@ -9143,10 +10820,10 @@ static void avp_pc_try_gameplay_wall_probe(AvpPcVideo *v,
     {
         AvpVkFlatProjection flats={0};
         if(avp_vk_flat_projection_build(&scene,&flats)){
-            fprintf(stderr,"[Vulkan game probe] Flat stream: %u/%u ceiling/floor texels, %u original/hi-res source slots, %zu bytes; Vulkan flat draw NOT enabled.\n",
+            diag_video_printf_r840("[Vulkan game probe] Flat stream: %u/%u ceiling/floor texels, %u original/hi-res source slots, %zu bytes; Vulkan flat draw NOT enabled.\n",
                 flats.source_pixels,flats.pixels,flats.source_slots,flats.bytes);
         }else{
-            fprintf(stderr,"[Vulkan game probe] Flat stream unavailable (filtered/unsupported source or projection).\n");
+            diag_video_printf_r840("[Vulkan game probe] Flat stream unavailable (filtered/unsupported source or projection).\n");
         }
         avp_vk_flat_projection_dispose(&flats);
     }
@@ -9155,12 +10832,12 @@ static void avp_pc_try_gameplay_wall_probe(AvpPcVideo *v,
     if(snprintf(vert,sizeof(vert),"%s/avp_diag_opaque.vert.spv",dir)>=(int)sizeof(vert) ||
        snprintf(frag,sizeof(frag),"%s/avp_diag_two_slot_wall.frag.spv",dir)>=(int)sizeof(frag) ||
        snprintf(flat_spv,sizeof(flat_spv),"%s/avp_diag_flat.frag.spv",dir)>=(int)sizeof(flat_spv)){
-        fprintf(stderr,"[Vulkan game probe] SPIR-V directory path too long.\n");
+        diag_video_printf_r840("[Vulkan game probe] SPIR-V directory path too long.\n");
         completed=1;goto done;
     }
     probe_display=XOpenDisplay(NULL);
     if(!probe_display){
-        fprintf(stderr,"[Vulkan game probe] Could not open private X11 display.\n");
+        diag_video_printf_r840("[Vulkan game probe] Could not open private X11 display.\n");
         completed=1;goto done;
     }
     probe_window=XCreateSimpleWindow(probe_display,
@@ -9184,7 +10861,7 @@ static void avp_pc_try_gameplay_wall_probe(AvpPcVideo *v,
         avp_vk_wsi_run_owned_xlib_live_wall_flat(probe_display,
             (uintptr_t)probe_window,&scene,&v->gpu,desired_gpu,
             vert,frag,flat_spv,&report);
-    fprintf(stderr,"[Vulkan game probe] %s; GPU=%s; submitted=%u; presented=%u; textures=%u (%u bytes); geometry=%u bytes; result=%s\n",
+    diag_video_printf_r840("[Vulkan game probe] %s; GPU=%s; submitted=%u; presented=%u; textures=%u (%u bytes); geometry=%u bytes; result=%s\n",
         report.detail,report.device_name[0]?report.device_name:"none",
         report.frames_submitted,report.frames_presented,
         report.textures_uploaded,report.texture_bytes_uploaded,
@@ -9195,24 +10872,396 @@ done:
     avp_vk_wall_projection_destroy(&geometry);
     avp_world_scene_destroy(&scene);
     if(attempts==60u && !completed){
-        fprintf(stderr,"[Vulkan game probe] No eligible one-hit opaque wall scene in 60 samples; no GPU frame submitted.\n");
+        diag_video_printf_r840("[Vulkan game probe] No eligible one-hit opaque wall scene in 60 samples; no GPU frame submitted.\n");
         completed=1;
     }
 }
+#endif
+
+#ifdef AVP_GL_DIRECT_BUILD
+/* R802 uses one direct GPU gameplay path with GLX or experimental WGL. Explicit
+ * AVP_OPENGL_DIRECT_GAMEPLAY=0 retains compatibility mode; the scenery-only
+ * benchmark is still opt-in. No CPU world raster or parity on accepted
+ * direct frames. Unsupported settings/vision still fall back explicitly. */
+/* Read only the centered HUD crop, never a Software-rendered world.
+ * GL's bottom-up BGRA bytes are converted to host top-down XRGB words. */
+static int avp_pc_gl_hud_crop_r821(AvpPcVideo *v,AvpGLPresent *g,AvpGLDirectCacheR792 *direct,
+    unsigned left,unsigned cw,unsigned h){
+    AvpJaguarFramebuffer *crop=&v->gl_hud_compat_r821;
+    if(!cw||!h||cw>direct->w||left>direct->w-cw||h!=direct->h||!direct->fb)return 0;
+    if(crop->width!=cw||crop->height!=h){avp_jaguar_framebuffer_destroy(crop);if(!avp_jaguar_framebuffer_init(crop,cw,h))return 0;}
+    void (*bindfb)(unsigned,unsigned)=NULL;
+    void (*readpx)(int,int,int,int,unsigned,unsigned,void*)=NULL;
+    void (*pixelstore)(unsigned,int)=NULL;
+    void (*getint)(unsigned,int*)=NULL;
+    *(void **)(&bindfb)=g->getproc((const unsigned char*)"glBindFramebuffer");
+    *(void **)(&readpx)=g->getproc((const unsigned char*)"glReadPixels");
+    *(void **)(&pixelstore)=g->getproc((const unsigned char*)"glPixelStorei");
+    *(void **)(&getint)=g->getproc((const unsigned char*)"glGetIntegerv");
+    if(!bindfb||!readpx||!pixelstore||!getint)return 0;
+    int pack_alignment=4,pack_row=0,pack_rows=0,pack_pixels=0,pack_buffer=0;
+    getint(0x0d05,&pack_alignment);getint(0x0d02,&pack_row);getint(0x0d03,&pack_rows);getint(0x0d04,&pack_pixels);getint(0x88ed,&pack_buffer);
+    if(pack_buffer)return 0;
+    pixelstore(0x0d05,4);pixelstore(0x0d02,0);pixelstore(0x0d03,0);pixelstore(0x0d04,0);
+    bindfb(0x8ca8,direct->fb);readpx((int)left,0,(int)cw,(int)h,0x80e1,0x8367,crop->pixels);bindfb(0x8ca8,0);
+    pixelstore(0x0d05,pack_alignment);pixelstore(0x0d02,pack_row);pixelstore(0x0d03,pack_rows);pixelstore(0x0d04,pack_pixels);
+    if(g->error())return 0;
+    for(unsigned y=0;y<h/2u;y++)for(unsigned x=0;x<cw;x++){
+        size_t a=(size_t)y*cw+x,b=(size_t)(h-1u-y)*cw+x;u32 t=crop->pixels[a];crop->pixels[a]=crop->pixels[b];crop->pixels[b]=t;
+    }
+    return 1;
+}
+/* R862: submit the SAME direct-world backbuffer on GLX and WGL.
+ * A Linux gameplay F12 overlay is composed before swap; on Windows the
+ * direct-view eligibility gate excludes menus, so WGL swaps directly.
+ * Split-screen views defer the swap to the existing shared MP presenter.
+ * In particular, do not reference the Linux-only GPU menu function from
+ * a Windows translation unit (R861 could not cross-compile that call). */
+static int avp_pc_gl_direct_submit_r862(AvpPcVideo *v,AvpGLPresent *g,int mp_view){
+    if(mp_view>=0)return 1;
+#if defined(__linux__)
+    if(!avp_pc_gl_menu_present_r807(v))return 0;
+#else
+    if(v->menu_open)return 0; /* WGL F12 uses the existing CPU menu fallback. */
+#endif
+    return avp_gl_native_swap(g);
+}
+static int avp_pc_gl_direct_view_r805(AvpPcVideo *v,AvpAvpGpuState *state,const u8 *maze,u16 mw,u16 mh,
+    u32 xpos,u32 ypos,u32 angle,unsigned level,unsigned w,unsigned h,int rom_ok,u64 vbl,int mp_view){
+    const char *opt=getenv("AVP_OPENGL_DIRECT_SCENERY"),*play=getenv("AVP_OPENGL_DIRECT_GAMEPLAY");
+    const int gameplay=mp_view>=0?1:play?!strcmp(play,"1"):!(opt&&!strcmp(opt,"1"));
+    v->gl_direct_last_gameplay=0;v->gl_last_modal_valid_r835=0;
+    if((!gameplay&&(!opt||strcmp(opt,"1")))||v->cfg.renderer_requested!=2)return 0;
+    static const char *const reasons[]={"view/settings (menu, computer, VR, multiplayer or unsupported viewport)","unsupported geometry filter/AF settings", "OpenGL context/viewport/V-Sync", "shared scene ray capture", "world artwork/alpha/spans", "actor artwork or filtering", "HUD artwork/filter/effect or resolution", "weapon artwork/filter/viewport", "GPU world/foreground draw", "GPU final effects/swap"};
+    unsigned view_mask=avp_pc_gl_direct_view_mask_r804(v,rom_ok&&maze&&mw&&mh,gameplay);
+    unsigned dw=v->present_w,dh=v->present_h,scan_x=0,scan_y=0;
+    int x=(int)(v->win_w-v->present_w)/2,y=(int)(v->win_h-v->present_h)/2;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(mp_view>=0){
+        AvpLocalMpRect rect[AVP_LOCAL_MP_MAX_PLAYERS];
+        unsigned n=avp_local_mp_viewports(&v->local_mp_runtime_setup,dw,dh,rect);
+        if((unsigned)mp_view>=n)return 0;
+        view_mask&=~((1u<<11)|(1u<<5));
+        if(state->computer_active)view_mask|=1u<<5;
+        scan_x=rect[mp_view].x;scan_y=rect[mp_view].y;
+        x+=(int)scan_x;y+=(int)scan_y;dw=rect[mp_view].width;dh=rect[mp_view].height;
+    }
+#endif
+    avp_pc_gl_direct_note_view_r804(v,view_mask);
+    const int view_ok=view_mask==0;
+    const int geom_ok=!(state->host_filter_mask&(1u<<AVP_FILTER_GEOMETRY))||
+        (state->host_aniso<=16u&&state->host_filter_mode<=AVP_TEXFILTER_BILINEAR);
+    if(!view_ok||!geom_ok){unsigned why=view_ok?1u:0u;v->gl_direct_skips++;
+        v->gl_direct_blocks[why]++;
+        if(v->gl_direct_last_reason!=(int)why+1)diag_video_printf_r840("[OpenGL direct fallback] %s; regular hybrid/Software renderer used.\n",reasons[why]);
+        v->gl_direct_last_reason=(int)why+1;if(!v->menu_open)v->gl_direct_last_play_result=-(int)why-1;
+        return 0;
+    }
+    unsigned why=2u;
+    AvpGLPresent *g=&v->gl_present;AvpWorldScenePacket *scene=&v->gl_direct_scene;
+    AvpGLDirectCacheR792 *direct=&v->gl_direct;
+    AvpGLDirectBankR798 *bank=&v->gl_direct_bank;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    const char *shared=getenv("AVP_OPENGL_SHARED_VIEW_CACHE");
+    if(mp_view>0&&(unsigned)mp_view<AVP_LOCAL_MP_MAX_PLAYERS&&(!shared||strcmp(shared,"1"))){
+        direct=&v->gl_mp_direct_r806[mp_view-1];bank=&v->gl_mp_bank_r806[mp_view-1];
+    }
+#endif
+    bank->retain_r823=1;bank->max_words_r823=direct->max_art_words_r823;
+    const char *actors_opt=getenv("AVP_OPENGL_DIRECT_ACTORS");const int actors=gameplay||(actors_opt&&!strcmp(actors_opt,"1"));
+    AvpGLActorCommandsR793 actor_cmd={.scene=scene};
+    AvpGLFpCommandsR794 fp_cmd={.width=w,.height=h,.cw=w};unsigned hud_left=0,hud_width=0;int hud_compat=0,rgba_weapon=0,tracker_gpu=0,wide_hud_r850=0;
+    AvpVkLayeredFrame art={0};AvpGLDirectWireR792 wire={0};uint8_t used[AVP_WORLD_SCENE_IMAGE_SLOTS]={0};int ok=0;
+    const uint64_t start=avp_pc_now_ns();
+    uint64_t ray_start=0,ray_end=0,prep_end=0,hud_elapsed=0,art_before=direct->art_bytes;
+    if(pc_diag_r840.file&&(pc_diag_r840.mask&DIAG_TIMING)){
+        const char *all=getenv("AVP_GL_TRACE_ALL");
+        avp_gl_stage_begin_r866(&pc_gl_stage_r866,&pc_diag_r840,
+            !direct->prog||!v->gl_world.ready||(all&&!strcmp(all,"1")),start,"context and view setup");
+    }
+    const int vision=gameplay?avp_gpu_direct_vision_r829(state):0;
+    unsigned vision_bg=0,vision_heat=0;
+    if(vision==6)avp_gpu_direct_vision_styles_r833(state,&vision_bg,&vision_heat);
+    const int enhanced_vision=vision_bg||vision_heat;
+    /* Do not build/extend a resident bank for a known unsupported view. */
+    if(vision<0){why=6u;if(v->gl_direct_last_reason!=7)diag_video_printf_r840("[OpenGL vision gate] native CRY-word or unsupported VMODE requires compatibility.\n");goto done;}
+    if(!g->attempted&&!avp_gl_open_r702(g,v->dpy,v->win,v->screen))goto done;
+    if(!g->ready||(v->cfg.video_vsync&&!g->has_swap))goto done;
+    if(g->gl_major_r820<4){if(v->gl_direct_last_reason!=3)diag_video_printf_r840("[OpenGL direct] GL %d.%d context lacks required GLSL 4.00; skipping ray capture.\n",g->gl_major_r820,g->gl_minor_r820);goto done;}
+#if defined(__linux__)
+    if(v->cfg.show_fps&&!avp_pc_host_fps_prepare(v,v->win_w))goto done;
+#else
+    if(v->cfg.show_fps)goto done; /* GDI FPS overlay still needs CPU presentation. */
+#endif
+    AVP_GL_STAGE_R866("shared ray capture");
+    why=3u;ray_start=avp_pc_now_ns();
+    if(scene->width!=w||scene->height!=h){avp_world_scene_destroy(scene);if(!avp_world_scene_init(scene,w,h))goto done;}
+    if(!avp_gpu_trace_world_rays(state,maze,mw,mh,xpos,ypos,angle,level,v->cfg.smooth_presentation,w,h,scene))goto done;
+    /* Shared ray capture deliberately has no CPU depth plane. Use GL depth. */
+    scene->occlusion_enabled=1;
+    ray_end=avp_pc_now_ns();why=4u;
+    AVP_GL_STAGE_R866("CPU world artwork and packing");
+    for(size_t i=0;i<(size_t)scene->map_width*scene->map_height;i++)for(unsigned j=4;j<=5;j++){
+        unsigned k=scene->flat_image[scene->maze[i*8+j]];if(k<AVP_WORLD_SCENE_PANELS&&scene->image[k].encoding)used[k]=1;
+    }
+    for(unsigned x=0;x<w;x++)for(unsigned j=0;j<scene->columns[x].count;j++){
+        unsigned code=scene->hits[(size_t)x*scene->hit_capacity_per_column+j].wall;
+        if(code>255)goto done;
+        unsigned k=scene->wall_image[code];
+        if(k>=AVP_WORLD_SCENE_IMAGE_SLOTS)goto done;
+        used[k]=1;
+    }
+    if(!avp_gl_direct_art_r792(scene,state,used,&art,&v->gl_direct_art_cache_r820)){
+        if(v->gl_direct_last_reason!=5){size_t packed=0;unsigned slots=0;for(unsigned k=0;k<AVP_WORLD_SCENE_IMAGE_SLOTS;k++)if(used[k]){packed+=(size_t)scene->image[k].width*scene->image[k].height*4u;slots++;}
+            diag_video_printf_r840("[OpenGL direct art reject] %u selected slots, %zu packed bytes (limit 128 MiB); source validation, allocation or budget failed.\n",slots,packed);}
+        goto done;
+    }
+    if(!avp_gl_direct_wire_cached_r798(scene,&art,&wire,bank)){
+        if(v->gl_direct_last_reason!=5)diag_video_printf_r840("[OpenGL direct wire reject] span, coverage/alpha, geometry or combined bank budget failed.\n");
+        goto done;
+    }
+    prep_end=avp_pc_now_ns();why=5u;
+    AVP_GL_STAGE_R866("CPU actor capture");
+    if(actors&&(!avp_gpu_capture_actors_heat_r833(state,scene,v->cfg.smooth_presentation,avp_gl_actor_emit_r793,&actor_cmd,avp_gl_actor_image_r797,
+        vision_heat,vision_heat?avp_gl_actor_heat_r833:NULL)||
+        !avp_gl_direct_attach_actors_r793(&wire,&actor_cmd)))goto done;
+    if(gameplay){
+        AVP_GL_STAGE_R866("CPU HUD capture");
+        why=6u;
+        if(!v->gl_direct_hud)v->gl_direct_hud=malloc(AVP_DIRECT_HUD_WORDS_R794*sizeof(uint32_t));
+        const char *hud_reason="native HUD command allocation";
+        const uint64_t hud_prep_start_r840=pc_diag_r840.file&&(pc_diag_r840.mask&DIAG_HUD)?avp_pc_now_ns():0;
+        const int wide_requested_r852=avp_gpu_wide_hud_active_r850(state,scene->width,scene->height);
+        /* Both layouts use the same enhanced capture chain, with just a
+         * different static-art and final presentation coordinate mapping. */
+        tracker_gpu=v->gl_direct_hud&&avp_gpu_capture_tracker_r824(state,scene,v->cfg.smooth_presentation,
+            v->gl_direct_hud,AVP_DIRECT_HUD_WORDS_R794,&hud_left,&hud_width,&v->gl_tracker_r824);
+        if(!tracker_gpu&&v->gl_direct_hud&&avp_gpu_capture_automap_r826(state,scene,v->cfg.smooth_presentation,
+            v->gl_direct_hud,AVP_DIRECT_HUD_WORDS_R794,&hud_left,&hud_width,&v->gl_tracker_r824))tracker_gpu=2;
+        if(!tracker_gpu&&v->gl_direct_hud&&avp_gpu_capture_scope_r827(state,scene,v->cfg.smooth_presentation,
+            v->gl_direct_hud,AVP_DIRECT_HUD_WORDS_R794,&hud_left,&hud_width,&v->gl_tracker_r824))tracker_gpu=3;
+        wide_hud_r850=wide_requested_r852&&!!tracker_gpu;
+        if(!tracker_gpu){
+            if(wide_requested_r852){
+                wide_hud_r850=v->gl_direct_hud&&avp_gpu_capture_wide_hud_r850(state,scene,
+                    v->cfg.smooth_presentation,v->gl_direct_hud,AVP_DIRECT_HUD_WORDS_R794,&hud_left,&hud_width);
+                if(!wide_hud_r850){
+                    static int warned_r852=0;
+                    if(!warned_r852++)diag_video_printf_r840(
+                        "[Shared HUD R852] widescreen command capture rejected; complete renderer fallback.\n");
+                    goto done;
+                }
+            }else if(!v->gl_direct_hud||!avp_gpu_capture_hud_reason_r821(state,scene,v->cfg.smooth_presentation,
+                v->gl_direct_hud,AVP_DIRECT_HUD_WORDS_R794,&hud_left,&hud_width,&hud_reason)){
+                if(hud_reason!=v->gl_hud_compat_reason_r821)diag_video_printf_r840("[OpenGL HUD gate] %s.\n",hud_reason?hud_reason:"unknown");
+                v->gl_hud_compat_reason_r821=hud_reason;
+                if(enhanced_vision||!avp_gpu_hud_layout_r821(state,scene,&hud_left,&hud_width)){
+                    if(hud_prep_start_r840)avp_diag_hud_sample_r840(&pc_diag_r840,4,avp_pc_now_ns()-hud_prep_start_r840);
+                    goto done;
+                }
+                hud_compat=1;
+            }
+        }
+        if(tracker_gpu||wide_hud_r850||!hud_compat)v->gl_hud_compat_reason_r821=NULL;
+        if(hud_prep_start_r840)avp_diag_hud_sample_r840(&pc_diag_r840,hud_compat?4u:(unsigned)tracker_gpu,avp_pc_now_ns()-hud_prep_start_r840);
+        AVP_GL_STAGE_R866("CPU weapon capture");
+        why=7u;
+        fp_cmd.cw=hud_width;fp_cmd.left=hud_left;
+        const int replacement=avp_gpu_fp_has_active_replacement_r822(state);
+        if(replacement){fp_cmd.cw=avp_host_wide_center_width(h);if(!fp_cmd.cw||fp_cmd.cw>w)goto done;fp_cmd.left=(w-fp_cmd.cw)/2u;}
+        /* Wide OPs filter separately; non-wide OPs filter the combined
+         * native object list. Both execute directly against GPU scenery. */
+        if(state->host_filter_mode==AVP_TEXFILTER_BILINEAR&&
+           (state->host_filter_mask&(1u<<AVP_FILTER_WEAPONS))) {
+            const int wide=state->host_widescreen_fov&&avp_host_has_extra_columns(w,h);
+            fp_cmd.bilinear=(wide||replacement)?1:2;
+        }
+        if(!avp_gpu_capture_fp_objects_r822(state,vbl,v->cfg.smooth_presentation,fp_cmd.bilinear,avp_gl_fp_emit_r794,avp_gl_fp_image_r822,&fp_cmd)||
+           !avp_gl_direct_attach_fp_r794(&wire,&fp_cmd)){
+            if(v->gl_direct_last_reason!=8)diag_video_printf_r840("[OpenGL weapon gate] capture/packing failed (replacement=%d, viewport=%ux%u, words=%zu).\n",replacement,w,h,fp_cmd.words);
+            goto done;
+        }
+    }
+    for(size_t i=0;i<wire.fp_count;i++)if(wire.words[wire.fp_start+i*12+11]&8u)rgba_weapon=1;
+    v->gl_direct_art_move_bytes+=(wire.actor_words+wire.fp_words)*4u;
+    why=8u;
+    AVP_GL_STAGE_R866("direct world validation and binding");
+    direct->vision_capture_r832=enhanced_vision;
+    const int world_draw_ok=avp_gl_direct_draw_impl_r793(g,direct,scene,&wire,x,y,dw,dh,1);
+    direct->vision_capture_r832=0;
+    if(!world_draw_ok){
+        /* Never retain a failing expanded bank across frames. The next
+         * attempt starts from the compact visible set, not the failed union. */
+        if(bank->resident_r823){avp_gl_direct_wire_free_r792(&wire);avp_gl_direct_bank_free_r798(bank);}
+        goto done;
+    }
+    AVP_GL_STAGE_R866("CPU final effects setup");
+    AvpGLWorldEffects effects={0};effects.scan=v->cfg.scanlines;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    AvpGLKillNoticeR842 notice_r842;
+    if(mp_view>=0&&v->gl_mp_notice_r842[mp_view][0]){
+        unsigned *n=v->gl_mp_notice_r842[mp_view];int type=(int)n[2];
+        unsigned ink=type==PT_HUMAN?0x00ff00u:type==PT_PREDATOR?0xffff00u:type==PT_ALIEN?0xb860ffu:0xffffffu;
+        if(!avp_gl_kill_notice_r842(&notice_r842,state->hmsg_font,state->hmsg_font_size,n[0],n[1],type==PT_HUMAN,ink)){avp_gl_native_unbind(g);goto done;}
+        effects.kill_notice_r842=&notice_r842;
+    }
+#endif
+    effects.vision_mode_r829=(unsigned)vision;
+    if(enhanced_vision){
+        if(!direct->vision_valid_r832){avp_gl_native_unbind(g);goto done;}
+        effects.vision_sidecar_r831=direct->vision_tex_r832;
+        effects.vision_bg_r831=vision_bg;effects.vision_heat_r831=vision_heat;
+        effects.vision_distance_r831=state->host_extend_draw_distance;
+    }
+    /* R856: on a widened OpenGL HUD, retain the GPU's existing full-pixel
+     * Predator VMODE path; legacy 160/320-column sampling is 4:3-only. */
+    effects.vision_full_r829=w>320u&&(!!state->host_hud_full_resolution||wide_hud_r850);
+    effects.vignette=v->cfg.vignette_enabled?v->cfg.vignette_strength:0u;
+    /* Direct gameplay returns before present_framebuffer scopes gameplay_crosshair.
+     * Use the direct call's actual gameplay intent, not the fallback flag. */
+    int crosshair=gameplay&&fade_level<0x80&&v->cfg.crosshair_enabled,sway=v->cfg.crosshair_weapon_sway;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(mp_view>=0){crosshair=mp_view==0?v->cfg.crosshair_enabled:v->local_mp_controls.player[mp_view].crosshair_enabled;
+        sway=mp_view==0?v->cfg.crosshair_weapon_sway:v->local_mp_controls.player[mp_view].crosshair_weapon_sway;
+        if(v->local_mp_spy_active[mp_view])crosshair=0;
+        effects.life_fade=v->gl_mp_fade_r806[mp_view][0];effects.vent_fade=v->gl_mp_fade_r806[mp_view][1];}
+#endif
+    if(crosshair&&!v->menu_open&&!map_on&&!state->computer_active&&!v->presenting_frontend){
+        AvpFirstPersonOverlayState overlay;avp_mazescrn_get_overlay_state(&overlay);
+        avp_gpu_crosshair_present_state(state,&overlay,v->cfg.smooth_presentation,player_type,cur_wepno);
+        effects.crosshair_x=avp_pc_crosshair_x(dw,sway&&overlay.swing_enabled,overlay.swing_x);
+        effects.crosshair_y=(int)dh/2;effects.crosshair_unit=avp_pc_hybrid_reticle_unit(dw,dh);
+    }
+    const AvpDamagePresentationSample current=avp_damage_sample(fade_c,xtra_c,player_type,cur_level,fade_level==0&&!destruct_flag&&!player_dead&&player_energy>0);
+    effects.clut=avp_damage_blend(state->prev_damage,current,fade_level,v->cfg.smooth_presentation&&state->have_prev_sim,state->render_alpha);
+    effects.qconv=state->qconv;effects.qconv_size=state->qconv_size;
+    if(!effects.qconv||effects.qconv_size<131072u)effects.clut=(AvpDamagePresentationBlend){0};
+    if(gameplay&&hud_compat){
+        why=6u;const uint64_t hud_start=avp_pc_now_ns();
+        if(!avp_pc_gl_hud_crop_r821(v,g,direct,hud_left,hud_width,h)||
+           !avp_gpu_compose_hud_compat_r821(state,scene,v->cfg.smooth_presentation,&v->gl_hud_compat_r821)){
+            avp_gl_native_unbind(g);goto done;
+        }
+        effects.hud_compat_rgb=v->gl_hud_compat_r821.pixels;effects.hud_left=hud_left;effects.hud_width=hud_width;
+        hud_elapsed=avp_pc_now_ns()-hud_start;v->gl_hud_compat_ns_r821+=hud_elapsed;
+    }else if(gameplay){effects.hud_ops=v->gl_direct_hud;effects.hud_word_count=AVP_DIRECT_HUD_WORDS_R794;
+        if(wide_hud_r850){unsigned sp=(unsigned)player_type>>2;if(sp>2u)sp=0u;
+            effects.wide_art_r850=state->host_external_sprites->wide_hud_rgba[sp];
+            effects.wide_species_r850=sp;effects.wide_automap_r852=(unsigned)(tracker_gpu==2&&map_on&&state->host_hires_automap);
+            effects.wide_bright_r854=(int)hud_bright;
+            for(unsigned i=0;i<32u;i++)effects.wide_pal_r855[i]=(int)state->hud_active_pal[sp][i];}
+        effects.hud_left=hud_left;effects.hud_width=hud_width;effects.hud_fixed=!!state->hud_fixed_hue;
+        effects.hud_filter=(!wide_hud_r850||tracker_gpu)&&state->host_filter_mode==AVP_TEXFILTER_BILINEAR&&(state->host_filter_mask&(1u<<AVP_FILTER_HUD));}
+    if(tracker_gpu){const AvpTrackerTapeR824 *t=&v->gl_tracker_r824;
+        effects.tracker_ops=t->words;effects.tracker_x=t->x;effects.tracker_y=t->y;effects.tracker_w=t->w;effects.tracker_h=t->h;effects.tracker_ink=t->ink;effects.map_words_r834=t->map_words_r834;}
+    why=9u;
+    AVP_GL_STAGE_R866("final compositor validation and binding");
+    if(avp_gl_world_draw_r783(g,&v->gl_world,NULL,NULL,NULL,w,h,dw,dh,v->win_w,v->win_h,x,y,v->cfg.video_vsync,&effects,0,scan_x,scan_y,mp_view>0,direct->tex[2],art.cry_lut)){
+        AVP_GL_STAGE_R866("menu overlay and buffer swap");
+        if(avp_pc_gl_direct_submit_r862(v,g,mp_view))ok=1;
+    }
+    if(ok&&gameplay&&mp_view<0){
+        v->gl_last_modal_effects_r835=effects;
+        v->gl_last_modal_w_r835=w;v->gl_last_modal_h_r835=h;
+        v->gl_last_modal_valid_r835=1;
+    }
+    AVP_GL_STAGE_R866("context unbind");
+    if(mp_view<0||!ok)avp_gl_native_unbind(g);
+done:
+    AVP_GL_STAGE_R866(ok?"successful cleanup":"rejected cleanup");
+    avp_gl_fp_free_r794(&fp_cmd);avp_gl_actor_commands_free_r793(&actor_cmd);avp_gl_direct_wire_free_r792(&wire);avp_vk_layered_frame_dispose(&art);
+    AVP_GL_STAGE_R866(NULL);
+    if(!ok){const uint64_t elapsed=avp_pc_now_ns()-start;
+        v->gl_reject_ns_r826+=elapsed;if(elapsed>v->gl_reject_max_r826)v->gl_reject_max_r826=elapsed;
+        if(elapsed>=16000000u){v->gl_reject_slow_r826++;if(v->gl_reject_slow_r826<=24u)diag_video_printf_r840("[OpenGL slow rejected attempt] %.3f ms; %s (excludes subsequent fallback draw).\n",elapsed/1e6,reasons[why]);else avp_diag_record_r840(&pc_diag_r840,DIAG_TIMING,avp_pc_now_ns(),"[OpenGL slow rejected attempt] %.3f ms; %s (excludes subsequent fallback draw).\n",elapsed/1e6,reasons[why]);}
+        v->gl_direct_rejected++;v->gl_direct_blocks[why]++;if(v->gl_direct_last_reason!=(int)why+1)diag_video_printf_r840("[OpenGL direct fallback] %s; regular hybrid/Software frame used.\n",reasons[why]);v->gl_direct_last_reason=(int)why+1;if(!v->menu_open)v->gl_direct_last_play_result=-(int)why-1;return 0;}
+    {static _Thread_local unsigned last_bg_r833,last_heat_r833;
+        if(enhanced_vision&&(last_bg_r833!=vision_bg||last_heat_r833!=vision_heat))
+            diag_video_printf_r840("[OpenGL enhanced Predator vision R833] native GPU compositor active (background=%u heat=%u X_FADE=%04x); no world readback.\n",vision_bg,vision_heat,(unsigned)xtra_c);
+        last_bg_r833=vision_bg;last_heat_r833=vision_heat;}
+    {static _Thread_local int last_vision_r829;static _Thread_local u16 last_extra_r829;
+        if(vision&&(last_vision_r829!=vision||last_extra_r829!=xtra_c))diag_video_printf_r840("[OpenGL Predator VMODE R829] RGB%d GPU video conversion active (X_FADE=%04x, %s).\n",vision==6?16:24,(unsigned)xtra_c,effects.vision_full_r829?"full resolution":"native sampling");
+        last_vision_r829=vision;last_extra_r829=xtra_c;}
+    if(rgba_weapon){if(!v->gl_fp_rgba_frames_r822)diag_video_printf_r840("[OpenGL RGBA weapons] GPU replacement weapon draw active; no CPU weapon raster or backdrop readback.\n");v->gl_fp_rgba_frames_r822++;}
+    if(hud_compat){
+        if(!v->gl_hud_compat_frames_r821)diag_video_printf_r840("[OpenGL HUD compatibility] GPU world + CPU HUD crop active (%ux%u); native HUD remains preferred.\n",hud_width,h);
+        v->gl_hud_compat_frames_r821++;v->gl_hud_compat_bytes_r821+=(uint64_t)hud_width*h*8u;
+    }
+    if(tracker_gpu){if(tracker_gpu==3){if(!v->gl_scope_frames_r827)diag_video_printf_r840("[OpenGL enhanced Predator AWA] native GPU ink composition active; no world readback.\n");v->gl_scope_frames_r827++;}
+        else if(tracker_gpu==2&&v->gl_tracker_r824.words[8]==0x846u){
+            if(v->gl_tracker_r824.words[15]){
+                static _Thread_local int popup_reported_r864;
+                if(!popup_reported_r864++)diag_video_printf_r840(
+                    "[OpenGL HUD R864] popup message retained on shared direct-GPU HUD packet (Widescreen=%s); no CPU world fallback.\n",
+                    wide_hud_r850?"on":"off");
+            }else if(!v->gl_tracker_frames_r824)diag_video_printf_r840(
+                "[OpenGL high-resolution motion tracker R849] compass lines/arrows only; native sweep and HUD filtering; no world readback.\n");
+            v->gl_tracker_frames_r824++;
+        }
+        else if(tracker_gpu==2){if(!v->gl_map_frames_r826)diag_video_printf_r840("[OpenGL enhanced automap] GPU bitmap sampling + ink composition active; no world readback.\n");v->gl_map_frames_r826++;if(v->gl_tracker_r824.map_words_r834&&v->gl_tracker_r824.words[10]){if(!v->gl_combined_map_frames_r841)diag_video_printf_r840("[OpenGL HUD R841] combined automap and motion tracker, native ordered GPU composition.\n");v->gl_combined_map_frames_r841++;}}
+        else{if(!v->gl_tracker_frames_r824)diag_video_printf_r840("[OpenGL enhanced tracker] native GPU ink composition active; no world readback.\n");v->gl_tracker_frames_r824++;}v->gl_tracker_bytes_r824+=(uint64_t)v->gl_tracker_r824.w*v->gl_tracker_r824.h*4u;}
+    v->gl_hud_compat_last_r821=hud_compat;
+    v->gl_level_profile_views++;v->gl_level_ray_ns+=ray_end-ray_start;v->gl_level_prepare_ns+=prep_end-ray_end;
+#ifdef AVP_LOCAL_MULTIPLAYER
+    if(mp_view>=0){v->gl_mp_drawn_r805++;if(effects.life_fade||effects.vent_fade)v->gl_mp_fade_draws_r806++;if(effects.kill_notice_r842)v->gl_mp_notice_draws_r842++;return 1;}
+#endif
+    if(gameplay&&v->gl_direct_last_reason)diag_video_printf_r840("[OpenGL direct gameplay] Recovered from fallback; GPU world active.\n");
+    v->gl_direct_last_reason=0;v->gl_direct_last_gameplay=gameplay;if(gameplay)v->gl_direct_last_play_result=1;
+    if(gameplay&&v->gl_direct_gameplay_ok++==0)diag_video_printf_r840("[OpenGL direct gameplay] GPU world + native actors/weapons + %s HUD + effects, %ux%u, %s. CPU world raster and parity bypassed.\n",hud_compat?"compatibility CPU":"native GPU",w,h,g->device);
+#ifdef _WIN32
+    if(gameplay&&v->gl_direct_gameplay_ok==1)
+        diag_video_printf_r840("[OpenGL Windows R861] WGL DIRECT gameplay active via the shared GLX/WGL GPU renderer; CPU-world raster bypassed.\n");
+#endif
+    if(v->gl_direct_ok++==0&&!gameplay)diag_video_printf_r840("[OpenGL direct scenery benchmark] GPU-only world + final effects (%s; no HUD/weapons/vision), %ux%u, %s. CPU world raster and parity bypassed.\n",actors?"native actors enabled":"no actors",w,h,g->device);
+    const uint64_t elapsed=avp_pc_now_ns()-start;
+    v->gl_direct_cpu_ns+=elapsed;
+    if(elapsed>v->gl_spike_max_r823)v->gl_spike_max_r823=elapsed;
+    const uint64_t upload=direct->art_bytes>=art_before?direct->art_bytes-art_before:0;
+    if(upload&&pc_diag_r840.file&&(pc_diag_r840.mask&DIAG_ART))avp_diag_record_r840(&pc_diag_r840,DIAG_ART,avp_pc_now_ns(),"[Artwork upload event] %llu bytes, submit %.3f ms, CPU world preparation %.3f ms.\n",(unsigned long long)upload,elapsed/1e6,(prep_end-ray_end)/1e6);
+    if(elapsed>=16000000u){
+        v->gl_spike_count_r823++;
+        if(upload)v->gl_spike_upload_r823++;
+        if(hud_elapsed>=8000000u)v->gl_spike_hud_r823++;
+        if(v->gl_spike_count_r823<=24)diag_video_printf_r840("[OpenGL slow submit] %.3f ms, prep %.3f ms, HUD %.3f ms, world upload %llu bytes.\n",elapsed/1e6,(prep_end-ray_end)/1e6,hud_elapsed/1e6,(unsigned long long)upload);else avp_diag_record_r840(&pc_diag_r840,DIAG_TIMING,avp_pc_now_ns(),"[OpenGL slow submit] %.3f ms, prep %.3f ms, HUD %.3f ms, world upload %llu bytes.\n",elapsed/1e6,(prep_end-ray_end)/1e6,hud_elapsed/1e6,(unsigned long long)upload);
+    }
+    v->gl_world_pending=v->gl_world_active=v->gl_complete_pending=0;v->gl_depth_serial=0;
+    state->host_static_world_allowed=0;avp_vk_layered_frame_dispose(&v->gl_layered);avp_hybrid_overlay_invalidate(&v->gl_overlay);
+#ifdef AVP_HAVE_XSHM
+    avp_void_duplicate_reset_r599(&v->void_duplicate);
+#endif
+    g->active=1;g->frames++;
+#if defined(__linux__)
+    avp_pc_hybrid_fps_show(v);
+    if(v->hybrid_fps_window&&v->hybrid_fps_visible)
+        XRaiseWindow(v->dpy,v->hybrid_fps_window);
+#endif
+    avp_fps_count_host_frame(v);return 1;
+}
+static int avp_pc_gl_direct_scenery_r792(AvpPcVideo *v,const u8 *maze,u16 mw,u16 mh,
+    u32 xpos,u32 ypos,u32 angle,unsigned level,unsigned w,unsigned h,int rom_ok,u64 vbl){
+    return avp_pc_gl_direct_view_r805(v,&v->gpu,maze,mw,mh,xpos,ypos,angle,level,w,h,rom_ok,vbl,-1);
+}
+
 #endif
 
 void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,u32 ypos,u32 angle,int rom_ok,unsigned logical_level,u64 ticks,unsigned simulation_hz)
 {
     char title[280];
     if(!v)return;
+    if(v->cfg.widescreen_hud && v->cfg.video_aspect!=0u)avp_pc_wide_hud_ensure_r858(v);
+#ifdef AVP_GL_DIRECT_BUILD
+    v->gl_terminal_closed_r835=0;
+    v->gl_last_modal_valid_r835=0;
+#endif
+#ifndef _WIN32
+    const int fullscreen_trace=v->fullscreen_trace_enabled&&v->cfg.renderer_requested!=1&&!v->cfg.vr_sbs_preview;
+    const uint64_t fullscreen_render_start=fullscreen_trace?avp_pc_now_ns():0u;
+#endif
     {u64 now=avp_pc_now_ns();u64 vbl=(now>=v->vblank_epoch_ns)?((now-v->vblank_epoch_ns)*60ull/1000000000ull):0ull;
     if(vr_present_stereo_preview(v,maze,mw,mh,xpos,ypos,angle,rom_ok,logical_level,vbl)){
         snprintf(title,sizeof(title),"AVP Jaguar PC port | VR Headset (Stereo SBS, no tracking) | Level %u | F12",logical_level);
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
         avp_pc_store_main_title(v,title);XFlush(v->dpy);return;
-#else
-        XStoreName(v->dpy,v->win,title);XFlush(v->dpy);return;
-#endif
+
     }
     v->gpu.host_stereo_projection_shift=0.0;
     v->gpu.host_vr_hud_anchor_enabled=0;
@@ -9242,11 +11291,27 @@ void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,
     v->gpu.host_filter_mask=0u;
     for(unsigned fi=0;fi<AVP_FILTER_TARGET_COUNT;fi++)if(v->cfg.filter_target[fi])v->gpu.host_filter_mask|=(unsigned char)(1u<<fi);
     v->gpu.host_hires_automap=(unsigned char)!!v->cfg.high_resolution_automap;
+    v->gpu.host_hires_motion_tracker=(unsigned char)!!v->cfg.high_resolution_motion_tracker;
     v->gpu.host_hires_tracker_blips=(unsigned char)!!v->cfg.high_resolution_tracker_blips;
     v->gpu.host_hires_predator_awa=(unsigned char)!!v->cfg.high_resolution_predator_awa;
     v->gpu.host_predator_awa_detail=(unsigned char)v->cfg.predator_awa_detail;
     v->gpu.host_widescreen_fov=v->cfg.video_aspect!=0u &&
         avp_host_has_extra_columns(target->width,target->height);
+    v->gpu.host_widescreen_hud=v->cfg.widescreen_hud&&v->gpu.host_widescreen_fov;
+    /* Record the actual in-game eligibility, not just the F12 toggle. */
+    {
+        static int last_wide_status_r851=-1;
+        unsigned sp=(unsigned)player_type>>2u;if(sp>2u)sp=0u;
+        const int wide_ready=avp_gpu_wide_hud_active_r850(&v->gpu,target->width,target->height);
+        const int status=(v->cfg.widescreen_hud?1:0)|(v->gpu.host_widescreen_fov?2:0)|
+            (wide_ready?4:0)|((int)sp<<3);
+        if(last_wide_status_r851!=status){
+            if(v->cfg.widescreen_hud)
+                diag_video_printf_r840("[Widescreen HUD R851] requested=1 active=%d species=%u viewport=%ux%u aspect=%u (external/bundled images are separate from hi_res_hud).\n",
+                    wide_ready,sp,target->width,target->height,v->cfg.video_aspect);
+            last_wide_status_r851=status;
+        }
+    }
     v->gpu.host_extend_draw_distance=v->cfg.extend_draw_distance;
     v->gpu.host_extend_fog_distance=v->cfg.extend_fog_distance;
     v->gpu.host_disable_fog=v->cfg.disable_fog;
@@ -9261,6 +11326,85 @@ void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,
     v->gpu.host_show_enemies_on_map=(unsigned char)!!v->show_enemies_on_map;
     /* Full 32-bit fractional heading belongs to Smooth Presentation only. */
     v->gpu.host_continuous_heading=v->cfg.smooth_presentation&&avp_pc_video_enhanced_analog_enabled(v);
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    v->gl_world_pending=0;v->gl_world_active=0;
+#if defined(__linux__)
+    /* Completed retail fade blacks out HUD and world; avoid building a scene. */
+    if(fade_level>=0x80&&!v->menu_open&&!v->gpu.computer_active){
+        static const u32 black=0;
+        if(avp_pc_gl_modal_rgb_r835(v,&black,1u,1u)){v->gl_terminal_closed_r835=1;return;}
+    }
+#endif /* Linux-only modal black optimization */
+#ifdef AVP_GL_DIRECT_BUILD
+    if(avp_pc_gl_direct_scenery_r792(v,maze,mw,mh,xpos,ypos,angle,logical_level,target->width,target->height,rom_ok,vbl)){
+        if(v->gl_direct_last_gameplay)snprintf(title,sizeof(title),"AVP | OpenGL DIRECT GAMEPLAY (experimental native foreground) | L%u | F12",logical_level);
+        else snprintf(title,sizeof(title),"AVP | OpenGL DIRECT BENCHMARK (%s; NO HUD/WEAPONS/VISION) | L%u | F12",getenv("AVP_OPENGL_DIRECT_ACTORS")&&!strcmp(getenv("AVP_OPENGL_DIRECT_ACTORS"),"1")?"ACTORS":"SCENERY ONLY",logical_level);
+        avp_pc_store_main_title(v,title);XFlush(v->dpy);return;
+    }
+#endif
+    if(rom_ok&&maze&&mw&&mh&&avp_pc_gl_world_preflight(v,target->width,target->height)){
+        /* Capture source geometry and the exact world/foreground boundary in
+         * one normal render. No simulation advances or second ray pass. */
+        v->gpu.host_static_world_allowed=0;
+        int raster_result=0;
+        const uint64_t tape_reuses_before=v->gl_tape_reuses;
+        int captured=avp_gpu_render_maze_capture_hybrid_reuse(&v->gpu,target,
+            maze,mw,mh,xpos,ypos,angle,rom_ok,logical_level,vbl,
+            v->cfg.smooth_presentation,v->cfg.debug_immediate_in_game,
+            &v->gl_scene,v->gl_overlay.world,(size_t)target->width*target->height,
+            avp_pc_gl_raster_restore,v,&raster_result);
+        v->gl_depth_serial=0u;
+        if(raster_result==1)v->gl_raster_reuses++;
+        uint32_t mismatches=UINT32_MAX;
+        int reason=-1;
+        const AvpDamagePresentationSample current=avp_damage_sample(fade_c,xtra_c,
+            player_type,cur_level,fade_level==0 && !destruct_flag && !player_dead && player_energy>0);
+        v->gl_world_clut=avp_damage_blend(v->gpu.prev_damage,current,fade_level,
+            v->cfg.smooth_presentation && v->gpu.have_prev_sim,v->gpu.render_alpha);
+        if(!v->gpu.qconv||v->gpu.qconv_size<131072u)v->gl_world_clut=(AvpDamagePresentationBlend){0};
+        const int clut_active=avp_gl_world_clut_active(v->gl_world_clut);
+        if(!captured)reason=0;
+        else if(!clut_active&&!avp_hybrid_overlay_finish(&v->gl_overlay,target->pixels,target->width,75u))reason=1;
+        else if(!avp_pc_gl_tape_prepare(v))reason=2;
+        else if(!avp_pc_gl_world_parity(v,target->width,target->height,&mismatches))reason=3;
+        else if(clut_active){
+            avp_gl_world_clut_reference(v->gl_overlay.world,(size_t)target->width*target->height,
+                v->gl_world_clut,v->gpu.qconv,v->gpu.qconv_size,v->gl_layered.cry_lut);
+            if(!avp_hybrid_overlay_finish(&v->gl_overlay,target->pixels,target->width,75u))reason=1;
+        }
+        if(raster_result==2 && reason<0 && v->gl_tape_reuses==tape_reuses_before)
+            raster_result=-1; /* fresh ray capture must also equal the old tape */
+        if(raster_result==2)v->gl_raster_audits++;
+        else if(raster_result<0){
+            v->gl_raster_audit_errors++;
+            diag_video_printf_r840("[OpenGL] Cached CPU world/depth audit mismatch; raster reuse disabled.\n");
+        }
+        if(reason<0){
+            v->gl_world_pending=1;
+            if(avp_pc_gl_raster_allowed(v)){
+                v->gl_depth_serial=v->gpu.host_world_render_serial;
+                v->gl_raster_micro=v->gpu.host_game_micro_optimization;
+                v->gl_raster_hires=!!v->cfg.hi_res_textures;
+                v->gl_raster_prototype=!!v->cfg.prototype_texture_restoration;
+                v->gl_raster_prototype_panels=v->prototype_textures.applied;
+            }
+        }else{
+            static const char *const why[]={"incomplete scene","foreground cap","layered source","world parity"};
+            v->gl_world_rejected++;
+            if(v->gl_world_reasons[reason]++==0u){
+                diag_video_printf_r840("[OpenGL] %s rejected; complete Software frame preserved.\n",why[reason]);
+                if(reason==3&&mismatches!=UINT32_MAX)diag_video_printf_r840("[OpenGL] World parity mismatches: %u.\n",mismatches);
+            }
+            avp_vk_layered_frame_dispose(&v->gl_layered);
+            avp_hybrid_overlay_invalidate(&v->gl_overlay);
+        }
+    }else
+#endif
+    {
+#ifdef AVP_GL_GAMEPLAY_BUILD
+    avp_vk_layered_frame_dispose(&v->gl_layered);
+    v->gl_depth_serial=0u;
+#endif
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     v->hybrid_world_parity_ready=0;
     v->hybrid_frame_preflight=0;
@@ -9273,11 +11417,16 @@ void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,
          * render a second time, and never reuse an incomplete source packet. */
         v->hybrid_overlay_ready=0;
         uint64_t trace_start=v->hybrid_trace_enabled?avp_pc_now_ns():0u;
-        v->hybrid_scene_ready=avp_gpu_render_maze_capture_hybrid(&v->gpu,target,
+        int raster_result=0;
+        v->gpu.host_static_world_allowed=0;
+        v->hybrid_scene_ready=avp_gpu_render_maze_capture_hybrid_reuse(&v->gpu,target,
             maze,mw,mh,xpos,ypos,angle,rom_ok,logical_level,vbl,
             v->cfg.smooth_presentation,v->cfg.debug_immediate_in_game,
             &v->hybrid_scene,v->hybrid_overlay.world,
-            (size_t)target->width*target->height);
+            (size_t)target->width*target->height,
+            avp_pc_hybrid_raster_restore,v,&raster_result);
+        v->hybrid_depth_serial=0;
+        if(raster_result==1)v->hybrid_raster_reuses++;
         if(v->hybrid_trace_enabled)v->hybrid_trace_capture_ns=avp_pc_now_ns()-trace_start;
         /* The Software output is still the visible picture. The foreground
          * represents changed actor/weapon/HUD pixels, NEVER the CPU world
@@ -9292,7 +11441,6 @@ void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,
          * original floor/ceiling/wall/door/window texel references, without
          * uploading the completed Software framebuffer. Until the GPU
          * overlay/presentation path is ready, nothing is submitted. */
-        avp_vk_layered_frame_dispose(&v->hybrid_layered);
         if(v->hybrid_trace_enabled)trace_start=avp_pc_now_ns();
         /* R382: first GPU-first WORLD source seam. Opt-in diagnostic only:
          * derive an independent ray packet WITHOUT a Software framebuffer.
@@ -9318,32 +11466,53 @@ void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,
             if(direct_ok){
                 gpu_scene=&v->hybrid_direct_scene;
                 if(++v->hybrid_direct_rays_ok==1u)
-                    fprintf(stderr,"[Vulkan direct rays] First independent ray-only scene matched original capture; GPU source now independent of Software ray capture (foreground still Software).\n");
+                    diag_video_printf_r840("[Vulkan direct rays] First independent ray-only scene matched original capture; GPU source now independent of Software ray capture (foreground still Software).\n");
             }else{
                 /* Fail closed to the previously verified Software-captured
                  * source packet on differences, allocation or invalid state. */
                 ++v->hybrid_direct_rays_rejected;
                 if(v->hybrid_direct_rays_rejected<=4u)
-                    fprintf(stderr,"[Vulkan direct rays] Source/capture mismatch; "
+                    diag_video_printf_r840("[Vulkan direct rays] Source/capture mismatch; "
                         "original Software-captured ray packet retained.\n");
             }
         }
         if(v->hybrid_scene_ready &&
-           !avp_vk_layered_frame_build(gpu_scene,&v->gpu,
-                                       &v->hybrid_layered))
+           !avp_pc_hybrid_tape_prepare(v,gpu_scene))
             v->hybrid_scene_ready=0;
         if(v->hybrid_trace_enabled)v->hybrid_trace_layer_ns=avp_pc_now_ns()-trace_start;
         if(!v->hybrid_scene_ready)v->hybrid_overlay_ready=0;
         if(v->hybrid_trace_enabled)trace_start=avp_pc_now_ns();
         v->hybrid_world_parity_ready=avp_pc_hybrid_verify_source_world(v);
         if(v->hybrid_trace_enabled)v->hybrid_trace_oracle_ns=avp_pc_now_ns()-trace_start;
+        if(v->hybrid_world_parity_ready&&avp_pc_hybrid_raster_allowed(v)){
+            v->hybrid_depth_serial=v->gpu.host_world_render_serial;
+            v->hybrid_raster_micro=v->gpu.host_game_micro_optimization;
+            v->hybrid_raster_hires=!!v->cfg.hi_res_textures;
+            v->hybrid_raster_prototype=!!v->cfg.prototype_texture_restoration;
+            v->hybrid_raster_prototype_panels=v->prototype_textures.applied;
+        }else if(!v->hybrid_world_parity_ready){
+            avp_vk_layered_frame_dispose(&v->hybrid_layered);
+            avp_world_scene_invalidate(&v->hybrid_previous_scene);
+        }
     }else
 #endif
     {
+#ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
+        v->hybrid_depth_serial=0;
+#endif
+        /* Only the ordinary owned single-player Software view opts in. */
+        v->gpu.host_static_world_allowed=rom_ok && v->cfg.renderer_requested!=1;
+        if(!v->prototype_textures.applied && v->cfg.renderer_requested!=1)
+            avp_gpu_render_maze_native_experiment(&v->gpu,target,maze,mw,mh,xpos,ypos,angle,
+                rom_ok,logical_level,vbl,v->cfg.smooth_presentation,
+                v->cfg.debug_immediate_in_game);
+        else
         avp_gpu_render_maze(&v->gpu,target,maze,mw,mh,xpos,ypos,angle,
             rom_ok,logical_level,vbl,v->cfg.smooth_presentation,
             v->cfg.debug_immediate_in_game);
+        v->gpu.host_static_world_allowed=0;
     }
+    } /* non-OpenGL source capture path */
     }
 #ifdef AVP_VK_GAMEPLAY_WALL_PROBE_BUILD
     avp_pc_try_gameplay_wall_probe(v,maze,mw,mh,xpos,ypos,angle,
@@ -9355,14 +11524,95 @@ void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,
      * compositor. Keep the flag scoped to this presentation: frontend,
      * terminal, pause and menus must not inherit it. */
     v->gameplay_crosshair=1;
+#ifndef _WIN32
+    const char *void_timing=getenv("AVP_VOID_TRACE");
+    const int trace_void=void_timing && !strcmp(void_timing,"1");
+    const uint64_t present_start=trace_void?avp_pc_now_ns():0u;
+#endif
+#ifndef _WIN32
+    const uint64_t fullscreen_present_start=fullscreen_trace?avp_pc_now_ns():0u;
+    v->fullscreen_trace_active=fullscreen_trace;
+    if(fullscreen_trace){
+        v->fullscreen_trace_scale=v->fullscreen_trace_scan=0u;
+        v->fullscreen_trace_shm=v->fullscreen_trace_vblank=0u;
+        v->fullscreen_trace_shm_barriers=0u;
+    }
+#endif
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    v->gl_complete_pending=v->cfg.renderer_requested==2&&rom_ok&&maze&&mw&&mh;
+#endif
     present_framebuffer(v,v->cfg.debug_immediate_in_game,1);
+#ifndef _WIN32
+    if(fullscreen_trace){
+        const uint64_t total=avp_pc_now_ns()-fullscreen_present_start;
+        const uint64_t sub=v->fullscreen_trace_scale+v->fullscreen_trace_scan;
+        const uint64_t times[4]={fullscreen_present_start-fullscreen_render_start,
+            v->fullscreen_trace_scale,v->fullscreen_trace_scan,total>sub?total-sub:0u};
+        const unsigned rw=v->presenting_world_hires?v->world_fb.width:v->fb.width;
+        const unsigned rh=v->presenting_world_hires?v->world_fb.height:v->fb.height;
+        if(v->fullscreen_trace_mode!=v->cfg.video_window_mode || v->fullscreen_trace_vsync!=(unsigned)v->cfg.video_vsync ||
+           v->fullscreen_trace_w!=v->present_w || v->fullscreen_trace_h!=v->present_h ||
+           v->fullscreen_trace_rw!=rw || v->fullscreen_trace_rh!=rh){
+            v->fullscreen_trace_frames=0;
+            memset(v->fullscreen_trace_sum,0,sizeof v->fullscreen_trace_sum);
+            memset(v->fullscreen_trace_max,0,sizeof v->fullscreen_trace_max);
+            memset(v->fullscreen_trace_wait_sum,0,sizeof v->fullscreen_trace_wait_sum);
+            memset(v->fullscreen_trace_wait_max,0,sizeof v->fullscreen_trace_wait_max);
+            v->fullscreen_trace_batch_barriers=0u;
+            v->fullscreen_trace_mode=v->cfg.video_window_mode;v->fullscreen_trace_vsync=(unsigned)v->cfg.video_vsync;
+            v->fullscreen_trace_w=v->present_w;v->fullscreen_trace_h=v->present_h;
+            v->fullscreen_trace_rw=rw;v->fullscreen_trace_rh=rh;
+        }
+        for(unsigned k=0;k<4u;k++){
+            v->fullscreen_trace_sum[k]+=times[k];
+            if(times[k]>v->fullscreen_trace_max[k])v->fullscreen_trace_max[k]=times[k];
+        }
+        const uint64_t waits[2]={v->fullscreen_trace_shm,v->fullscreen_trace_vblank};
+        for(unsigned k=0;k<2u;k++){
+            v->fullscreen_trace_wait_sum[k]+=waits[k];
+            if(waits[k]>v->fullscreen_trace_wait_max[k])v->fullscreen_trace_wait_max[k]=waits[k];
+        }
+        v->fullscreen_trace_batch_barriers+=v->fullscreen_trace_shm_barriers;
+        if(++v->fullscreen_trace_frames==120u){
+            const double f=1.0/120000000.0,m=1.0/1000000.0;
+            diag_video_printf_r840("[Fullscreen trace] mode=%u vsync=%u output=%ux%u world=%ux%u frames=120 mean_ms world=%.3f scale=%.3f scanlines=%.3f other_present=%.3f max_ms world=%.3f scale=%.3f scanlines=%.3f other_present=%.3f\n",
+                v->fullscreen_trace_mode,v->fullscreen_trace_vsync,v->fullscreen_trace_w,v->fullscreen_trace_h,rw,rh,
+                v->fullscreen_trace_sum[0]*f,v->fullscreen_trace_sum[1]*f,v->fullscreen_trace_sum[2]*f,v->fullscreen_trace_sum[3]*f,
+                v->fullscreen_trace_max[0]*m,v->fullscreen_trace_max[1]*m,v->fullscreen_trace_max[2]*m,v->fullscreen_trace_max[3]*m);
+            diag_video_printf_r840("[Fullscreen waits] frames=120 present_extension=%d mean_ms shm_ownership=%.3f vblank=%.3f max_ms shm_ownership=%.3f vblank=%.3f shm_fallback_barriers=%u\n",
+                avp_present_available(v),v->fullscreen_trace_wait_sum[0]*f,v->fullscreen_trace_wait_sum[1]*f,
+                v->fullscreen_trace_wait_max[0]*m,v->fullscreen_trace_wait_max[1]*m,v->fullscreen_trace_batch_barriers);
+            v->fullscreen_trace_frames=0;
+            memset(v->fullscreen_trace_sum,0,sizeof v->fullscreen_trace_sum);
+            memset(v->fullscreen_trace_max,0,sizeof v->fullscreen_trace_max);
+            memset(v->fullscreen_trace_wait_sum,0,sizeof v->fullscreen_trace_wait_sum);
+            memset(v->fullscreen_trace_wait_max,0,sizeof v->fullscreen_trace_wait_max);
+            v->fullscreen_trace_batch_barriers=0u;
+        }
+    }
+    v->fullscreen_trace_active=0;
+    if(trace_void){
+        static uint64_t last_report,sum,max,previous;
+        static unsigned frames,over50;
+        const uint64_t now=avp_pc_now_ns(),elapsed=now-present_start;
+        sum+=elapsed;if(elapsed>max)max=elapsed;
+        if(previous && now-previous>50000000ull)over50++;
+        previous=now;frames++;
+        if(now-last_report>=1000000000ull){
+            diag_video_printf_r840("[Void host] frames=%u mean_present_ms=%.3f max_present_ms=%.3f gaps_over50ms=%u\n",
+                frames,(double)sum/(1000000.0*frames),(double)max/1000000.0,over50);
+#ifdef AVP_HAVE_XSHM
+            diag_video_printf_r840("[Void uploads] exact_duplicate_skips=%u\n",v->void_duplicate_skips);
+            v->void_duplicate_skips=0u;
+#endif
+            last_report=now;sum=max=0;frames=over50=0;
+        }
+    }
+#endif
     v->gameplay_crosshair=0;
     snprintf(title,sizeof(title),"AVP Jaguar PC port M4.4 | L%u | %u Hz | tick %llu | ROM %s | textures %d | NOCLIP %s | Smooth %s | CPU %s | [/] Hz | PgUp/PgDn stages | F12",logical_level,simulation_hz,(unsigned long long)ticks,rom_ok?"verified":"diagnostic",v->gpu.textures_loaded,v->noclip?"ON":"OFF",v->cfg.smooth_presentation?"ON":"OFF",v->cfg.full_cpu_systems?"FULL":"MOVE");
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
     avp_pc_store_main_title(v,title);
-#else
-    XStoreName(v->dpy,v->win,title);
-#endif
+
     XFlush(v->dpy);
 }
 
@@ -9372,13 +11622,22 @@ void avp_pc_video_render_maze(AvpPcVideo*v,const u8*maze,u16 mw,u16 mh,u32 xpos,
  * timing, menu selection, transitions and species choice. */
 int avp_pc_video_frontend_load(AvpPcVideo *v,const AvpRomImage *rom,unsigned mode,unsigned file_index,unsigned role)
 {
-    return v?avp_gpu_assets_frontend_load(&v->gpu,rom,mode,file_index,role):0;
+    if(!v)return 0;
+    const int ok=avp_gpu_assets_frontend_load(&v->gpu,rom,mode,file_index,role);
+    if(mode<10u&&role<9u)v->hi_res_menu_r872.file[mode][role]=ok?file_index:0u;
+    return ok;
 }
 void avp_pc_video_frontend_event(AvpPcVideo *v,unsigned event,s32 arg0,s32 arg1)
 {
     if(!v)return;
     if(event==AVP_PC_TITLE_SKIP_EVENT)avp_pc_title_native_stop(v->title_native);
     avp_gpu_frontend_event(&v->gpu,event,arg0,arg1);
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    if(event==0x4350414cu){
+        v->gl_terminal_closed_r835=!arg0&&v->gpu.computer_active;
+        v->gl_last_modal_valid_r835=0;
+    }
+#endif
     avp_gpu_computer_event(&v->gpu,event,arg0,arg1);
 }
 int avp_pc_video_computer_active(const AvpPcVideo *v){return v&&v->gpu.computer_active;}
@@ -9424,6 +11683,9 @@ void avp_pc_video_frontend_tick(AvpPcVideo *v,unsigned mode,s32 choice)
     if(mode!=AVP_MJP_TITLE)v->local_mp_open=0;
 #endif
     v->gpu.frontend_mode=mode;
+#if defined(AVP_GL_GAMEPLAY_BUILD) && defined(__linux__)
+    v->gl_last_modal_valid_r835=0;v->gl_terminal_closed_r835=0;
+#endif
     /* The retail MJP frontend draws into the native Jaguar framebuffer.
      * High-resolution world rendering may have left world_fb selected after
      * gameplay; do not present that stale image over Game Over/end screens.
@@ -9431,7 +11693,20 @@ void avp_pc_video_frontend_tick(AvpPcVideo *v,unsigned mode,s32 choice)
      * and restoring temporarily made SIMULATION TERMINATED visible. */
     v->presenting_world_hires=0;
     if(!v->frontend_fb.pixels && !avp_jaguar_framebuffer_init(&v->frontend_fb,320u,254u))return;
-    avp_gpu_frontend_present(&v->gpu,&v->frontend_fb,mode,choice);
+    if(!v->hi_res_menu_r872.attempted){
+        char exe[4096]={0};
+#ifdef _WIN32
+        DWORD len=GetModuleFileNameA(NULL,exe,(DWORD)sizeof exe);
+        if(!len||len>=sizeof exe)exe[0]=0;
+#else
+        ssize_t len=readlink("/proc/self/exe",exe,sizeof exe-1u);
+        if(len<=0||(size_t)len>=sizeof exe)exe[0]=0;else exe[len]=0;
+#endif
+        avp_pc_menu_load_r872(&v->hi_res_menu_r872,exe);
+    }
+    if(v->hi_res_menu_r872.loaded)
+        avp_gpu_frontend_present_menu_r872(&v->gpu,&v->frontend_fb,mode,choice,&v->hi_res_menu_r872.capture);
+    else avp_gpu_frontend_present(&v->gpu,&v->frontend_fb,mode,choice);
     if(mode==AVP_MJP_TITLE && v->gpu.frontend_title_splash){
         if(v->title_native)v->title_native_started=1;
         (void)avp_pc_title_native_present(v->title_native,&v->frontend_fb,
@@ -9445,11 +11720,8 @@ void avp_pc_video_frontend_tick(AvpPcVideo *v,unsigned mode,s32 choice)
     v->presenting_frontend=1;
     present_framebuffer(v,0,1);
     v->presenting_frontend=0;
-#if defined(__clang__) && !defined(_WIN32) /* R422: measured Clang-only fast path */
     avp_pc_store_main_title(v,"Alien vs Predator - Atari Jaguar retail frontend");
-#else
-    XStoreName(v->dpy,v->win,"Alien vs Predator - Atari Jaguar retail frontend");
-#endif
+
     XFlush(v->dpy);
 }
 

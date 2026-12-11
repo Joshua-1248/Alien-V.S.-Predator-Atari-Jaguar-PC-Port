@@ -1,0 +1,65 @@
+name: Experimental Windows WGL direct GPU compile
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'new/**'
+      - 'include/**'
+      - 'cmake/**'
+      - 'tools/**'
+      - '.github/workflows/windows-wgl-direct-experimental.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-wgl-direct:
+    name: Windows x64 shared direct renderer (compile + CLI smoke)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-winpthreads
+            mingw-w64-ucrt-x86_64-python
+      - name: Configure opt-in WGL direct GPU mode, with strict warnings
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build-wgl-direct -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DAVP_STRICT=ON \
+            -DAVP_BUILD_JAG_REFERENCE=ON \
+            -DAVP_BUILD_WGL=ON -DAVP_BUILD_WGL_WORLD=ON
+      - name: Compile the actual Windows executable
+        shell: msys2 {0}
+        run: cmake --build build-wgl-direct --parallel 4 --target avp_pc
+      - name: Compile the existing WGL platform, world and reference tests
+        shell: msys2 {0}
+        run: |
+          cmake -S new/pc_host/tests/opengl_native_r721 -B build-wgl-tests -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-wgl-tests --parallel 4 --target \
+            avp_gl_native_smoke avp_gl_native_world avp_win32_dpi_host avp_gl_reference_policy_r782
+      - name: Exercise Windows presentation and fallback tests
+        shell: msys2 {0}
+        run: |
+          ctest --test-dir build-wgl-tests --output-on-failure \
+            --tests-regex 'avp_gl_native_smoke|avp_gl_native_world|avp_win32_dpi_host|avp_gl_reference_policy_r782'
+      - name: Startup argument smoke test (no ROM or OpenGL context)
+        shell: msys2 {0}
+        run: ./build-wgl-direct/AVP_Jaguar_PC.exe --help
+      - name: Upload experimental build for manual Windows GPU testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: avp-windows-wgl-direct-EXPERIMENTAL
+          path: build-wgl-direct/AVP_Jaguar_PC.exe
+          if-no-files-found: error
+          retention-days: 14

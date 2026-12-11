@@ -200,31 +200,32 @@ int avp_mp_session_move_group(AvpMpSession *s,AvpMpActorMask mask,unsigned new_l
     return 1;
 }
 
-unsigned avp_mp_session_compose(AvpMpSession *s, const AvpLocalMpOutputFrame *output,
-                                uint32_t clear_color)
+/* Shared scoped world/actor visits; GPU results cannot be confused with CPU pixels. */
+static unsigned render_views_r805(AvpMpSession *s,AvpLocalMpSourceFrame *frames,int gpu)
 {
-    AvpLocalMpSourceFrame frames[AVP_LOCAL_MP_MAX_PLAYERS] = {{0}};
-    unsigned p;
-    if (!s || !s->running || s->faulted) return 0;
-    for (p = 0; p < s->setup.players; ++p) {
+    if(!s||!s->running||s->faulted||s->setup.players>AVP_LOCAL_MP_MAX_PLAYERS)return 0;
+    for(unsigned p=0;p<s->setup.players;p++){
         unsigned subject=s->spy_target[p];
-        AvpMpActiveWorld *w;
-        unsigned q;
-        if(subject>=avp_local_mp_total_actors(&s->setup) || !s->player[subject])
-            subject=p;
-        w=player_world(s,subject);
-        if (!w || !(subject==p ?
-              s->backend.render_player(s->user,w->context,p,s->player[p],&frames[p]) :
-              (s->backend.render_spy_player &&
-               s->backend.render_spy_player(s->user,w->context,subject,
-                                            s->player[subject],p,&frames[p]))) ||
-            !frames[p].pixels) return 0;
-        /* A reused frame buffer is not an independently rendered view;
-         * reject it before ever touching the presentation destination. */
-        for (q = 0; q < p; ++q)
-            if (frames[q].pixels == frames[p].pixels) return 0;
+        if(subject>=avp_local_mp_total_actors(&s->setup)||!s->player[subject])subject=p;
+        AvpMpActiveWorld *w=player_world(s,subject);
+        if(!w||!(subject==p?s->backend.render_player(s->user,w->context,p,s->player[p],&frames[p]):
+            (s->backend.render_spy_player&&s->backend.render_spy_player(s->user,w->context,subject,s->player[subject],p,&frames[p]))))return 0;
+        if(gpu){if(!frames[p].gpu_drawn||frames[p].pixels)return 0;}
+        else{
+            if(!frames[p].pixels||frames[p].gpu_drawn)return 0;
+            for(unsigned q=0;q<p;q++)if(frames[q].pixels==frames[p].pixels)return 0;
+        }
     }
-    return avp_local_mp_compose(&s->setup, frames, output, clear_color);
+    return s->setup.players;
+}
+unsigned avp_mp_session_render_gpu_r805(AvpMpSession *s){
+    AvpLocalMpSourceFrame frames[AVP_LOCAL_MP_MAX_PLAYERS]={{0}};
+    return render_views_r805(s,frames,1);
+}
+unsigned avp_mp_session_compose(AvpMpSession *s,const AvpLocalMpOutputFrame *output,uint32_t clear_color){
+    AvpLocalMpSourceFrame frames[AVP_LOCAL_MP_MAX_PLAYERS]={{0}};
+    if(!render_views_r805(s,frames,0))return 0;
+    return avp_local_mp_compose(&s->setup,frames,output,clear_color);
 }
 
 unsigned avp_mp_session_world_count(const AvpMpSession *s)

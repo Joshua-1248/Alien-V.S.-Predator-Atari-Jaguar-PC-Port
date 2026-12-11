@@ -255,8 +255,8 @@ int main(void)
     assert(s.bot_enabled[0u]==0u && s.bot_enabled[1u]==0u);
     /* R119: sixteen independent headless bots, while P1-P4 remain the
      * only display/input seats. Settings rows 0..52 stay stable. */
-    assert(AVP_LOCAL_MP_MAX_PLAYERS==4u && AVP_LOCAL_MP_MAX_BOTS==32u);
-    assert(AVP_LOCAL_MP_MAX_ACTORS==36u);
+    assert(AVP_LOCAL_MP_MAX_PLAYERS==4u && AVP_LOCAL_MP_MAX_BOTS==64u);
+    assert(AVP_LOCAL_MP_MAX_ACTORS==68u);
     memset(s.bot_species,0,sizeof(s.bot_species));
     memset(s.bot_behavior,0,sizeof(s.bot_behavior));
     s.players=4u;s.bot_count=16u;
@@ -302,7 +302,10 @@ int main(void)
     avp_local_mp_validate(&s);
     assert(s.bot_count==32u && avp_local_mp_total_actors(&s)==36u);
     assert(AVP_MP_ACTOR_BIT(35u)==UINT64_C(0x800000000));
-    assert(AVP_MP_ACTOR_VALID_MASK==(UINT64_C(1)<<36u)-1u);
+    assert(avp_mp_actor_mask_count(AVP_MP_ACTOR_VALID_MASK)==68u);
+    assert(avp_mp_actor_mask_count(AVP_MP_ACTOR_BIT(0u)|AVP_MP_ACTOR_BIT(32u)|AVP_MP_ACTOR_BIT(64u)|AVP_MP_ACTOR_BIT(67u))==4u);
+    assert(AVP_MP_ACTOR_VALID_MASK==(AVP_MP_ACTOR_BIT(68u)-1u));
+    assert((AVP_MP_ACTOR_VALID_MASK>>64u)==15u);
     {unsigned rows[AVP_LOCAL_MP_MENU_ROWS];
      const unsigned n=avp_local_mp_menu_rows(&s,AVP_LOCAL_MP_MENU_BOTS,rows);
      assert(n==68u);
@@ -341,7 +344,7 @@ int main(void)
     }
     /* The same grouping must remain intact when only some bots are
      * enabled; inactive rows are filtered, never renumbered. */
-    for(unsigned selected=0u;selected<=32u;selected++){
+    for(unsigned selected=0u;selected<=64u;selected++){
         unsigned rows[AVP_LOCAL_MP_MENU_ROWS];
         s.bot_count=selected;
         const unsigned n=avp_local_mp_menu_rows(&s,AVP_LOCAL_MP_MENU_BOTS,rows);
@@ -351,19 +354,37 @@ int main(void)
                 AVP_LOCAL_MP_BOT_SPECIES_ROW+bot:
                 bot<12u?AVP_LOCAL_MP_BOT_SPECIES_EXTRA_ROW+bot-4u:
                 bot<16u?AVP_LOCAL_MP_BOT_SPECIES_LAST_ROW+bot-12u:
-                AVP_LOCAL_MP_BOT_SPECIES_17_ROW+bot-16u;
+                bot<32u?AVP_LOCAL_MP_BOT_SPECIES_17_ROW+bot-16u:
+                AVP_LOCAL_MP_BOT_SPECIES_33_ROW+bot-32u;
             const unsigned behavior_row=bot<4u?
                 AVP_LOCAL_MP_BOT_BEHAVIOR_ROW+bot:
                 bot<12u?AVP_LOCAL_MP_BOT_BEHAVIOR_EXTRA_ROW+bot-4u:
                 bot<16u?AVP_LOCAL_MP_BOT_BEHAVIOR_LAST_ROW+bot-12u:
-                AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW+bot-16u;
+                bot<32u?AVP_LOCAL_MP_BOT_BEHAVIOR_17_ROW+bot-16u:
+                AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW+bot-32u;
             assert(rows[4u+bot]==char_row);
             assert(rows[4u+selected+bot]==behavior_row);
         }
     }
-    s.bot_count=33u;
+    s.bot_count=65u;
     avp_local_mp_validate(&s);
-    assert(s.bot_count==32u);
+    assert(s.bot_count==64u);
+    for(unsigned bot=32u;bot<64u;bot++){
+        unsigned sr=AVP_LOCAL_MP_BOT_SPECIES_33_ROW+bot-32u;
+        unsigned br=AVP_LOCAL_MP_BOT_BEHAVIOR_33_ROW+bot-32u;
+        assert(avp_local_mp_adjust(&s,sr,+1));
+        assert(avp_local_mp_adjust(&s,br,+1));
+        assert(s.bot_species[bot]==AVP_MP_ALIEN);
+        assert(s.bot_behavior[bot]==AVP_MP_BOT_BERSERKER);
+    }
+    avp_local_mp_validate(&s);
+    assert(s.species[67u]==AVP_MP_ALIEN && s.bot_enabled[67u]);
+    assert(avp_local_mp_total_actors(&s)==68u);
+    {AvpLocalMpSetup copy;avp_local_mp_defaults(&copy);
+     avp_local_mp_copy_session_options(&copy,&s);
+     assert(copy.bot_count==64u && copy.bot_species[63u]==AVP_MP_ALIEN &&
+            copy.bot_behavior[63u]==AVP_MP_BOT_BERSERKER);}
+
     assert(avp_local_mp_adjust(&s,AVP_LOCAL_MP_BOT_COUNT_ROW,+1));
     assert(s.bot_count==0u);
     avp_local_mp_validate(&s);

@@ -1,3 +1,4 @@
+#include "../../prototype_levels/prototype_access_r878.h"
 /* Original Collectables() executed against intentionally stale preceding world.
  * No fabricated loot logic: collectables.c is compiled into this executable. */
 #include "collectables.h"
@@ -532,6 +533,13 @@ int main(void)
         Collectables();
         CHECK(ammo_info[1].cur==200);
     }
+    avp_april_access_mode_r878(1);
+    reset_actor();prepare(3,0x22,0x11,39);Collectables();
+    CHECK(acs_level==0&&last_notice!=AVP_CNOTICE_CARD);
+    avp_april_access_mode_r878(0);
+    reset_actor();prepare(3,0x22,0x11,39);Collectables();
+    CHECK(acs_level==1&&last_notice==AVP_CNOTICE_CARD);
+    puts("PASS: retail corpse rewards isolated from prototype maps");
     puts("PASS: level-switch loot and four-player independent keycards, weapons, ammo, health, respawn claims");
     return 0;
 }

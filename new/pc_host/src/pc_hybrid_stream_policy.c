@@ -43,3 +43,10 @@ int avp_hybrid_stream_foreground_upload_needed(const uint32_t *staging,
     if(!staging||staging_bytes!=bytes)return -1;
     return memcmp(staging,pixels,bytes)!=0;
 }
+
+int avp_hybrid_stream_geometry_identity(uint64_t resident,uint64_t incoming,
+    size_t resident_bytes,size_t incoming_bytes)
+{
+    return resident && resident==incoming && resident_bytes &&
+        resident_bytes==incoming_bytes && incoming_bytes<=AVP_HYBRID_GEOMETRY_MAX_BYTES;
+}

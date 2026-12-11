@@ -30,6 +30,11 @@ typedef struct AvpVkFlatTexel {
  * closed and leaves the output empty. The input packet remains borrowed. */
 int avp_vk_flat_projection_build(const AvpWorldScenePacket *scene,
                                   AvpVkFlatProjection *out);
+/* Optional caller-owned mask of AVP_WORLD_SCENE_IMAGE_SLOTS bytes.
+ * On success sets referenced slots to 1; other entries are untouched.
+ * On failure the mask is unchanged. */
+int avp_vk_flat_projection_build_with_slots(const AvpWorldScenePacket *scene,
+                                  AvpVkFlatProjection *out, uint8_t *used_slots);
 int avp_vk_flat_projection_validate(const uint8_t *wire,size_t bytes,
                                      const AvpWorldScenePacket *scene);
 int avp_vk_flat_projection_get(const uint8_t *wire,size_t bytes,

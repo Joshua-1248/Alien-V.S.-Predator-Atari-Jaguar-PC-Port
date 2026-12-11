@@ -22,10 +22,19 @@ if [[ ! -s "$static_zlib" ]]; then
   exit 1
 fi
 printf 'Using static MinGW zlib: %s\n' "$static_zlib"
+# Experimental GPU source-world is opt-in until verified on native Windows.
+# Example: AVP_WINDOWS_GL_WORLD_EXPERIMENTAL=1 bash tools/build_windows_cross.sh
+case "${AVP_WINDOWS_GL_WORLD_EXPERIMENTAL:-0}" in
+  0) gl_world=OFF ;;
+  1) gl_world=ON ;;
+  *) echo 'ERROR: AVP_WINDOWS_GL_WORLD_EXPERIMENTAL must be 0 or 1' >&2; exit 1 ;;
+esac
+printf 'Windows shared OpenGL source-world experiment: %s\n' "$gl_world"
 
 cmake -S "$root" -B "$build" \
   -DCMAKE_TOOLCHAIN_FILE="$root/cmake/mingw-w64-x86_64.cmake" \
   -DCMAKE_BUILD_TYPE=Release -DAVP_STRICT=ON \
+  -DAVP_BUILD_WGL_WORLD="$gl_world" \
   -DZLIB_LIBRARY_RELEASE:FILEPATH="$static_zlib" \
   -DZLIB_LIBRARY_DEBUG:FILEPATH="$static_zlib" \
   -DZLIB_LIBRARY:FILEPATH="$static_zlib"
@@ -66,7 +75,7 @@ if command -v wine >/dev/null 2>&1; then
   qs="$build/test_quickstate_pe_r284.exe"
   "$triple-gcc" -O2 -I"$root/include" "$root/tests/test_quickstate_pe_r284.c" \
     "$root/new/pc_host/src/pc_quickstate.c" "$root/new/pc_host/src/pc_time.c" \
-    -Wl,--start-group "$build/libavp_pc_core.a" "$build/libavp_jaguar_compat.a" -Wl,--end-group \
+    -Wl,--start-group "$build/libavp_pc_core.a" "$build/libavp_jaguar_compat.a" "$build/libavp_prototype_access_r878.a" -Wl,--end-group \
     -Wl,-T,"$root/cmake/avp_game_state_pe.ld" -static -o "$qs"
   wine "$qs"
 else

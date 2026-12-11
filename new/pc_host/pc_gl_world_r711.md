@@ -1,0 +1,3 @@
+# R711 OpenGL geometry packing
+
+SSE2 processes two validated AVFL wire records at once, using exact signed bounds and signed 16-bit packing (all valid values fit), and preserves exact per-record dirty bounds. Scalar row tails and fallback remain. The tests compare with R710 scalar packing across 9,282 cases per compiler and benchmark 40 calls per configuration. GCC and Clang incremental Release builds and 22 focused tests passed. Retail logs show 426 GCC and 432 Clang readbacks, zero rejected captures, normal game shutdown; outer collection timed out, so process exit codes not captured. Mesa llvmpipe only. No overall FPS claim. No native code or licensing changes. Full GPU sprites, CPU rasterization bypass and full regression suite remain open.

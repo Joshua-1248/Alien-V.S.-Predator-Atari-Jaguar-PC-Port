@@ -166,6 +166,36 @@ int main(void)
         avp_mp_peer_grace_update(&grace,AVP_MP_ACTOR_BIT(32)|AVP_MP_ACTOR_BIT(35),
                                  world,x,y,0u);
         assert(!avp_mp_peer_grace_exempt(&grace,32u,35u));
+        /* R582: Bot 61 and Bot 64 (P65 and P68) must have independent
+         * collision masks above the 64-bit boundary, including spawning
+         * overlap exemption, solid separation, and cross-world isolation. */
+        world[64]=world[67]=3u;
+        x[64]=x[67]=8u<<16;
+        y[64]=y[67]=4u<<16;
+        avp_mp_peer_grace_update(&grace,AVP_MP_ACTOR_BIT(64)|AVP_MP_ACTOR_BIT(67),
+                                 world,x,y,AVP_MP_ACTOR_BIT(64)|AVP_MP_ACTOR_BIT(67));
+        assert(avp_mp_peer_grace_exempt(&grace,64u,67u));
+        assert(!avp_mp_peer_grace_exempt(&grace,19u,67u));
+        {AvpMpPeerCollisionView peers={0};
+         peers.count=AVP_MP_PEER_COUNT;
+         peers.active[67]=1u;
+         peers.x[67]=x[67];peers.y[67]=y[67];
+         peers.from_x=(int32_t)(x[67]+0x7000u);
+         peers.from_y=(int32_t)y[67];
+         assert(!avp_mp_move_guard_peers(&peers,(int32_t)x[67],(int32_t)y[67]));
+        }
+        x[67]+=AVP_MP_PEER_CLEARANCE;
+        avp_mp_peer_grace_update(&grace,AVP_MP_ACTOR_BIT(64)|AVP_MP_ACTOR_BIT(67),
+                                 world,x,y,0u);
+        assert(!avp_mp_peer_grace_exempt(&grace,64u,67u));
+        x[67]=x[64];
+        avp_mp_peer_grace_update(&grace,AVP_MP_ACTOR_BIT(64)|AVP_MP_ACTOR_BIT(67),
+                                 world,x,y,AVP_MP_ACTOR_BIT(67));
+        assert(avp_mp_peer_grace_exempt(&grace,64u,67u));
+        world[67]=4u;
+        avp_mp_peer_grace_update(&grace,AVP_MP_ACTOR_BIT(64)|AVP_MP_ACTOR_BIT(67),
+                                 world,x,y,0u);
+        assert(!avp_mp_peer_grace_exempt(&grace,64u,67u));
     }
     puts("PASS: player footprint, void cell, outside bounds, fast swept wall/void, safe diagonal");
     return 0;

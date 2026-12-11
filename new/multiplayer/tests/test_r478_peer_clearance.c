@@ -13,6 +13,7 @@ int main(void){
  CHECK(!bot_peer_precision_clear(&v,-1,0,0.68));
  v.prop_count=0;CHECK(!bot_peer_precision_clear(&v,1,0,0.68));
  v.prop_count=AVP_MP_BOT_MAX_NEAR_PROPS;CHECK(!bot_peer_precision_clear(&v,1,0,0.68));
+ v.prop_count=1;v.prop_saturated=1;CHECK(!bot_peer_precision_clear(&v,1,0,0.68));v.prop_saturated=0;
  v.prop_count=2;v.props[1]=(AvpMpBotProp){.x=v.x+40000,.y=v.y,.halfwidth=AVP_MP_PEER_CLEARANCE};
  CHECK(!bot_peer_precision_clear(&v,1,0,0.68));
  v.prop_count=1;v.nearby_peer_x=v.x-60000;v.props[0].x=v.nearby_peer_x;

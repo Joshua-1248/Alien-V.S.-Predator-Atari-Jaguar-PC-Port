@@ -53,10 +53,10 @@ static void run_case(unsigned case_id,unsigned players,unsigned layout,
         uint32_t *pixels=malloc(sn*sizeof(*pixels));
         require(pixels!=NULL,case_id,"frame allocation");
         for(size_t j=0;j<sn;j++)pixels[j]=random32()^(p<<24);
-        frames[p]=(AvpLocalMpSourceFrame){pixels,sw,sh,spitch};
+        frames[p]=(AvpLocalMpSourceFrame){pixels,sw,sh,spitch,0};
     }
     for(size_t j=0;j<sn;j++)extra[j]=0x00df1200u^(uint32_t)j^(case_id<<6);
-    overlay=(AvpLocalMpSourceFrame){extra,sw,sh,spitch};
+    overlay=(AvpLocalMpSourceFrame){extra,sw,sh,spitch,0};
     for(size_t j=0;j<on;j++)dest[j]=expected[j]=0xccbcadadu;
     count=avp_local_mp_viewports(&setup,ow,oh,rect);
     require(count==players,case_id,"viewport layout");

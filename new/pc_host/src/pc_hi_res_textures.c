@@ -17,7 +17,7 @@
  * for the 18 separately composed hi-res notice walls. Keep an explicit
  * finite allocation ceiling, but size it for a complete 74-slot pack plus
  * its sign composites. 1024 MiB is a safety limit, not a pre-allocation. */
-#define HR_MAX_MEMORY ((size_t)1024u * 1024u * 1024u)
+#define HR_MAX_MEMORY AVP_PC_HI_RES_MEMORY_LIMIT_R891
 #define HR_PNG_HEADER 8u
 static const unsigned char png_signature[8]={137u,80u,78u,71u,13u,10u,26u,10u};
 
@@ -136,6 +136,8 @@ void avp_pc_hi_res_textures_destroy(AvpPcHiResTextures *pack)
     for(i=0u;i<AVP_PC_HI_RES_SLOTS;i++){
         free(pack->image[i].rgb);free(pack->image[i].cry16);
         free(pack->image[i].alpha);
+        free(pack->aperture_r869[i].edges);
+        free(pack->native_aperture_r890[i].edges);
     }
     for(i=0u;i<18u;i++){
         free(pack->notice[i].rgb);free(pack->notice[i].cry16);
@@ -195,6 +197,25 @@ unsigned avp_pc_hi_res_textures_load(AvpPcHiResTextures *pack,
                     "(CRY conversion or memory allocation failed)\n",i);
             free(candidate.rgb);free(candidate.cry16);free(candidate.alpha);
             continue;
+        }
+        /* A separate mask describes the moving region of a closed-door
+         * composite. Only known frame-only RGB panels may infer black key.
+         * Real PNG alpha has priority for frame art. */
+        AvpGpuRgbImage mask={0};int explicit_mask=0;
+        if(snprintf(path,sizeof(path),"%s/%02u_mask.png",directory,i)<(int)sizeof(path)&&
+           avp_pc_hi_res_read_png(path,&mask)){
+            explicit_mask=1;
+            /* FILES 41 (respan4) is used only in static WIN_SPRITES. */
+            if(!(i==41u?avp_hr_explicit_static_profile_r892:avp_hr_explicit_profile_r870)(&pack->aperture_r869[i],mask.rgb,mask.alpha,(unsigned)mask.width,(unsigned)mask.height))
+                fprintf(stderr,"Hi-res aperture %02u: unsupported mask geometry; retaining retail opening\n",i);
+            free(mask.rgb);free(mask.alpha);free(mask.cry16);
+        }
+        if(!explicit_mask && !pack->aperture_r869[i].width && (i==10u||i==11u||i==51u||i==43u||i==44u||i==41u||i==28u||i==35u||i==17u||i==0u||i==1u||i==29u||i==19u) && (candidate.alpha||i==10u||i==11u))
+            (void)avp_hr_profile_r869(&pack->aperture_r869[i],candidate.rgb,candidate.alpha,(unsigned)candidate.width,(unsigned)candidate.height);
+        /* Coverage is emitted as geometry, not mixed-alpha GPU texture
+         * fragments. Never strip alpha from unrelated or unrecognized art. */
+        if(avp_pc_aperture_owns_coverage_r891(&candidate,&pack->aperture_r869[i])){
+            fprintf(stderr,"Hi-res aperture %02u: %u source columns\n",i,pack->aperture_r869[i].width);
         }
         pack->image[i]=candidate;
         used+=bytes;

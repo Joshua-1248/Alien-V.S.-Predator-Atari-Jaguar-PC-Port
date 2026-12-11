@@ -11,7 +11,9 @@ typedef struct AvpMpDeathmatch {
     uint64_t elapsed_ticks;
     unsigned kills[AVP_LOCAL_MP_MAX_ACTORS];
     unsigned deaths[AVP_LOCAL_MP_MAX_ACTORS];
-    unsigned finished,winner; /* winner 0..3; 4 means tie */
+    unsigned finished,winner; /* actor index; MAX_ACTORS means tie */
+    unsigned frags[AVP_LOCAL_MP_MAX_ACTORS][AVP_LOCAL_MP_MAX_ACTORS];
+    unsigned uncredited[AVP_LOCAL_MP_MAX_ACTORS];
 } AvpMpDeathmatch;
 void avp_mp_dm_init(AvpMpDeathmatch *m,const AvpLocalMpSetup *setup);
 void avp_mp_dm_tick(AvpMpDeathmatch *m);

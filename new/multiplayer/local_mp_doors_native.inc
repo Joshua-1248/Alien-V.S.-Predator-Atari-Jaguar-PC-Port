@@ -79,8 +79,9 @@ int avp_mp_doors_native_capture(AvpMpDoorEngineState *out)
     memcpy(temp.save_arena,l2l_area,sizeof(temp.save_arena));
     memcpy(temp.saved_offsets,l2l_off,sizeof(temp.saved_offsets));
     temp.saved_used=l2l_used;
-    temp.access_level=acs_level;temp.lift_key=lift_key;
+    temp.access_level=acs_level;temp.april_access=avp_april_access_get_r878();temp.lift_key=lift_key;
     temp.computer_panel=comp_panel;temp.computer_offset=comp_offset;
+    temp.october_open_r881=october_open_r881;temp.october_value_r881=october_value_r881;
     temp.double_door=dbl_door;temp.lift_direction=lift_dir;
     temp.lift_active=(u8)(lift_ptr!=NULL);
     temp.lift_x=lift_x;temp.lift_y=lift_y;
@@ -96,6 +97,8 @@ int avp_mp_doors_native_restore(const AvpMpDoorEngineState *s)
 {
     unsigned i;
     if(!s || s->valid!=AVP_MP_DOOR_SNAPSHOT_MAGIC ||
+       !avp_april_access_valid_r878(s->april_access) ||
+       s->october_open_r881>1u||s->october_value_r881>52u||s->october_value_r881%4u||
        s->width>64 || s->height>64 ||
        ((s->width||s->height) && (!s->width||!s->height||!s->maze)) ||
        (s->level<-1 || s->level>AVP_MAX_LEVEL) ||
@@ -117,10 +120,11 @@ int avp_mp_doors_native_restore(const AvpMpDoorEngineState *s)
     memcpy(l2l_area,s->save_arena,sizeof(s->save_arena));
     memcpy(l2l_off,s->saved_offsets,sizeof(s->saved_offsets));
     l2l_used=s->saved_used;
-    acs_level=s->access_level;lift_key=s->lift_key;
+    acs_level=s->access_level;(void)avp_april_access_set_r878(s->april_access);lift_key=s->lift_key;
     comp_panel=s->computer_panel;comp_offset=s->computer_offset;
     mp_slot_restore(&door1,&s->door[0],maze_data);
     mp_slot_restore(&door2,&s->door[1],maze_data);
+    october_open_r881=s->october_open_r881;october_value_r881=s->october_value_r881;
     dbl_door=s->double_door;lift_dir=s->lift_direction;
     lift_ptr=s->lift_active?maze_data+s->lift_offset:NULL;
     lift_x=s->lift_x;lift_y=s->lift_y;

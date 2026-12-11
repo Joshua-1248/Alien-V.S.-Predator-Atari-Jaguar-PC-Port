@@ -2,6 +2,9 @@
  * in software_renderer.c::draw_hit_column/draw_wall_seg_shift. No Software
  * frame is created or copied. This is NOT yet a GPU execution backend. */
 #include "pc/pc_vulkan_wall_layers.h"
+#include "pc_gl_bilinear_r785.h"
+#include "pc_gl_span_commands_r792.h"
+#include "../../jaguar/avp_gpu/wall_filter_uv_r786.h"
 #include "jaguar/avp_gpu/bridge.h"
 #include "jaguar/avp_gpu/maze2_column.h"
 #include "jaguar/avp_gpu/hires_wall_sample.h"
@@ -13,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <float.h>
 
 void avp_vk_wall_layers_dispose(AvpVkWallLayers *s)
 {
@@ -44,6 +48,14 @@ static int grow_rows(AvpVkWallLayers *s,uint32_t need)
     s->rows=p;s->row_capacity=n;
     return 1;
 }
+typedef struct BilinearWorldR786 {
+    AvpGLFlatBilinearR785 *world;
+    AvpGLSpanCommandsR792 *commands;
+    int gpu_wall_x; /* R819: exact bilinear binary64 U on the wire */
+    int command_filter; /* R814: 0 point, 1 exact bilinear, 2 native GPU */
+    float *depth; /* one column, optional original near-first depth test */
+    const AvpGpuRgbImage *sources[AVP_WORLD_SCENE_IMAGE_SLOTS];
+} BilinearWorldR786;
 typedef struct LayerBuilder {
     const AvpWorldScenePacket *scene;
     AvpVkWallLayers *dst;
@@ -54,6 +66,8 @@ typedef struct LayerBuilder {
     uint32_t source_width,source_height;
     uint32_t encoding;
     int base_y0,wall_height,shade;
+    BilinearWorldR786 *filtered;
+    uint32_t depth_rank; /* R813: precomputed once per column */
 } LayerBuilder;
 
 /* Segment endpoints are in original unclipped destination pixels. Clipping
@@ -75,8 +89,57 @@ static int layer_emit(LayerBuilder *b,int first,int last,int raw_x,int shift)
         tx=avp_gpu_hires_wall_x(raw_x,hit->texture_fraction,
             (hit->wall&0x80u)!=0,b->wall_type==13u,b->source_width);
     }else tx=raw_x*(int)b->source_width/128;
-    if(tx<0||tx>=(int)b->source_width ||
-       (uint32_t)(hi-lo)>AVP_VK_WALL_LAYER_MAX_ROWS-dst->row_count)return 0;
+    if(tx<0||tx>=(int)b->source_width)return 0;
+    if(b->filtered && b->filtered->commands){
+        AvpGLSpanCommandsR792 *cmd=b->filtered->commands;
+        uint32_t pair;unsigned weight;
+        const double u=avp_wall_filter_u_r891(hit->texture_fraction,raw_x,tx,b->source_width,(hit->wall&0x80u)!=0,b->wall_type);
+        /* Native mip/AF shaders only consume normalized U and derivatives.
+         * Preserve the fixed wire layout without quantizing unused pairs. */
+        if(b->filtered->command_filter==2){pair=0;weight=0;}
+        else if(b->filtered->command_filter==0){pair=(uint32_t)tx|((uint32_t)tx<<16);weight=0;}
+        else if(b->filtered->gpu_wall_x){
+            if(!isfinite(u)||u<0.0||u>1.0||b->source_width>8192u)return 0;
+            uint64_t bits;memcpy(&bits,&u,sizeof(bits));pair=(uint32_t)bits;weight=(uint32_t)(bits>>32u);
+        }else if(!avp_gl_bilinear_axis_r785(u,b->source_width,0,&pair,&weight))return 0;
+        if(cmd->count==cmd->capacity){
+            if(cmd->count>=AVP_VK_WALL_LAYER_MAX_SPANS)return 0;
+            size_t n=cmd->capacity?cmd->capacity*2u:256u;
+            if(n>AVP_VK_WALL_LAYER_MAX_SPANS)n=AVP_VK_WALL_LAYER_MAX_SPANS;
+            void *data=realloc(cmd->spans,n*sizeof(*cmd->spans));if(!data)return 0;
+            cmd->spans=data;cmd->capacity=n;
+        }
+        /* The original float-depth ordering is computed once per column. */
+        const AvpWorldRayHit *hits=&p->hits[(size_t)b->x*p->hit_capacity_per_column];
+        float fu=(float)u,du=(float)((hit->distance<0.001?0.001:hit->distance)*2.0/p->width);uint32_t ub,db,depth_bits;float depth=(float)(hit->distance<0.001?0.001:hit->distance);memcpy(&ub,&fu,4);memcpy(&db,&du,4);memcpy(&depth_bits,&depth,4);
+        cmd->spans[cmd->count++]=(AvpGLSpanR792){b->x,b->slot,(uint32_t)lo,(uint32_t)hi,
+            (uint32_t)b->base_y0,(uint32_t)b->wall_height,(uint32_t)shift,(uint32_t)b->shade,pair,weight,b->depth_rank,ub,db,(uint32_t)(hit-hits),depth_bits};
+        cmd->used[b->slot]=1;return 1;
+    }
+    if(b->filtered){
+        const AvpGpuRgbImage *im=b->filtered->sources[b->slot];
+        if(!im)return 0;
+        b->filtered->world->sampled[b->slot]=1u;
+        const double u=avp_wall_filter_u_r891(hit->texture_fraction,raw_x,tx,b->source_width,(hit->wall&0x80u)!=0,b->wall_type);
+        AvpGLBilinearR785 r;unsigned wx,wy;
+        if(!avp_gl_bilinear_axis_r785(u,b->source_width,0,&r.x,&wx))return 0;
+        r.material=(b->slot<<9u)|(unsigned)(b->shade+255);
+        const float depth=(float)(hit->distance<0.001?0.001:hit->distance);
+        for(int y=lo;y<hi;y++){
+            if(b->filtered->depth&&b->filtered->depth[y]<=depth)continue;
+            double v=avp_wall_filter_v_r786(y,b->base_y0,b->wall_height,shift);
+            if(!avp_gl_bilinear_axis_r785(v,b->source_height,0,&r.y,&wy))return 0;
+            r.weights=wx|(wy<<11u);
+            const int coverage=bilinear_coverage_r786(im,&r);
+            if(coverage<0)return 0;
+            if(coverage){
+                b->filtered->world->records[(size_t)y*p->width+b->x]=r;
+                if(b->filtered->depth)b->filtered->depth[y]=depth;
+            }
+        }
+        return 1;
+    }
+    if((uint32_t)(hi-lo)>AVP_VK_WALL_LAYER_MAX_ROWS-dst->row_count)return 0;
     if(dst->span_count==dst->span_capacity && !grow_spans(dst))return 0;
     if(dst->row_count+(uint32_t)(hi-lo)>dst->row_capacity &&
        !grow_rows(dst,dst->row_count+(uint32_t)(hi-lo)))return 0;
@@ -133,13 +196,7 @@ static int layer_pair(const LayerBuilder *b,int col,int *top,int *bottom,
 }
 static double layer_subcolumn(double fraction,int reflect,int unreflect)
 {
-    double f=fraction*128.0;
-    f-=floor(f);
-    if(reflect)f=1.0-f;
-    if(unreflect)f=1.0-f;
-    if(f<0.0)f=0.0;
-    if(f>1.0)f=1.0;
-    return f;
+    return avp_gpu_hires_wall_subcolumn(fraction,reflect,unreflect);
 }
 static int layer_window_edges(const LayerBuilder *b,unsigned idx,int col,
                               int top,int bottom,int unreflect,
@@ -166,6 +223,15 @@ static int layer_draw_hit(LayerBuilder *b,int frame_only)
     if(tx<0)tx=0;
     if(tx>127)tx=127;
     if(reflect)tx=127-tx;
+    AvpHiresLayoutR869 hg;
+    if(b->slot<AVP_WORLD_SCENE_PANELS&&avp_hr_layout_r869(b->scene->aperture_r869[b->slot],h->wall,h->open,h->texture_fraction,&hg)){
+        for(unsigned k=0;k<hg.count;k++){
+            const AvpHiresSpanR869 *sp=&hg.spans[k];
+            if(!layer_emit(b,avp_hr_edge_r869(b->base_y0,b->wall_height,sp->top),
+                avp_hr_edge_r869(b->base_y0,b->wall_height,sp->bottom),sp->col,sp->shift))return 0;
+        }
+        return 1;
+    }
     if(type==3u||type==13u||type==14u||type==15u){
         int wt,wb,mt,mb;unsigned idx;
         if(type==13u && !avp_gpu_maze2_singles_source_col(tx,reflect,&tx))return 1;
@@ -231,8 +297,8 @@ static int layer_draw_hit(LayerBuilder *b,int frame_only)
     }
     return layer_emit(b,top,bottom,tx,0);
 }
-int avp_vk_wall_layers_build(const AvpWorldScenePacket *scene,
-                             AvpVkWallLayers *out)
+static int wall_layers_build_impl(const AvpWorldScenePacket *scene,
+                             AvpVkWallLayers *out,BilinearWorldR786 *filtered)
 {
     AvpVkWallLayers candidate={0};
     if(!out||out->column_start||out->spans||out->rows||out->span_count||
@@ -243,23 +309,36 @@ int avp_vk_wall_layers_build(const AvpWorldScenePacket *scene,
        scene->hit_capacity_per_column>AVP_WORLD_SCENE_MAX_HITS||
        scene->hit_capacity_per_column==0u||
        !isfinite(scene->editor_pitch)||fabs(scene->editor_pitch)>2.0||
-       ((scene->filter_mask&(1u<<AVP_FILTER_GEOMETRY)) &&
-        (scene->filter_mode || scene->anisotropic_taps>1u)))return 0;
+       (filtered ? (filtered->commands ? avp_gl_direct_filter_r795(scene)<0 :
+          (!(scene->filter_mask&(1u<<AVP_FILTER_GEOMETRY)) ||
+          scene->filter_mode!=AVP_TEXFILTER_BILINEAR || scene->anisotropic_taps>1u)) :
+         ((scene->filter_mask&(1u<<AVP_FILTER_GEOMETRY)) &&
+          (scene->filter_mode || scene->anisotropic_taps>1u))))return 0;
     candidate.width=scene->width;candidate.height=scene->height;
-    candidate.column_start=(uint32_t*)calloc((size_t)scene->width+1u,sizeof(uint32_t));
-    if(!candidate.column_start)return 0;
+    if(filtered&&filtered->commands)
+        filtered->command_filter=avp_gl_native_filter_r803(scene)?2:avp_gl_direct_filter_r795(scene);
+    const int near_first=filtered&&(filtered->depth||(filtered->commands&&scene->occlusion_enabled));
+    const int pitch_shift=scene->editor_world_only?(int)(scene->editor_pitch*(double)scene->height*0.52):0;
+    if(!filtered){
+        candidate.column_start=(uint32_t*)calloc((size_t)scene->width+1u,sizeof(uint32_t));
+        if(!candidate.column_start)return 0;
+    }
     for(uint32_t x=0u;x<scene->width;x++){
         const AvpWorldRayColumn *col=&scene->columns[x];
-        candidate.column_start[x]=candidate.span_count;
+        if(!filtered)candidate.column_start[x]=candidate.span_count;
+        else if(filtered->depth)for(uint32_t y=0;y<scene->height;y++)filtered->depth[y]=FLT_MAX;
         if(!col->count)continue;
         /* The raycaster records nearest portal first, final opaque hit last. */
         const AvpWorldRayHit *base=&scene->hits[(size_t)x*scene->hit_capacity_per_column];
+        uint32_t ranks[AVP_WORLD_SCENE_MAX_HITS];
+        if(filtered&&filtered->commands)avp_gl_column_depth_ranks_r813(base,col->count,ranks);
         const uint32_t has_final=base[col->count-1u].is_final;
+        if(has_final>1u)goto fail;
         const uint32_t portal_count=col->count-has_final;
         /* A ray may legitimately leave the visible range after crossing
          * one or more windows: in that case there is NO final wall hit. */
         for(uint32_t order=0u;order<col->count;order++){
-            uint32_t hit_index=(has_final && order==0u) ? col->count-1u :
+            uint32_t hit_index=near_first?order:(has_final && order==0u) ? col->count-1u :
                  portal_count-1u-(order-has_final);
             const AvpWorldRayHit *h=&base[hit_index];
             if(h->wall>255u)goto fail;
@@ -271,7 +350,7 @@ int avp_vk_wall_layers_build(const AvpWorldScenePacket *scene,
                h->texture_fraction>1.0||h->wall>255u||h->open>255u||
                h->vertical>1u || h->clip_lo<0||h->clip_hi>(int)scene->height||
                h->clip_lo>h->clip_hi||
-               (has_final && order==0u ? !h->is_final:h->is_final)||
+               h->is_final!=(uint32_t)(has_final && hit_index==col->count-1u)||
                slot>=AVP_WORLD_SCENE_IMAGE_SLOTS ||
                scene->image[slot].encoding==AVP_WORLD_IMAGE_ABSENT||
                (scene->image[slot].encoding!=AVP_WORLD_IMAGE_CRY16_ALPHA8&&
@@ -281,12 +360,14 @@ int avp_vk_wall_layers_build(const AvpWorldScenePacket *scene,
                 goto fail;
             double depth=h->distance<0.001?0.001:h->distance;
             wall_h=avp_gpu_maze2_project_wall_height(depth,scene->height);
-            if(wall_h<=0 || wall_h>32768 ||
+            /* Native mip/AF consumes a signed 32-bit shape and normalized UV.
+             * At the supported height/depth bounds projected heights are <=
+             * ~4.6M, so the edge arithmetic is still safe. The legacy row
+             * and exact shader paths keep their existing 32768 limit. */
+            const int tall_native=filtered&&filtered->commands&&filtered->command_filter==2;
+            if(wall_h<=0 || wall_h>(tall_native?5000000:32768) ||
                !avp_gpu_maze2_centered_wall_bounds(scene->height,wall_h,&y0,&y1))goto fail;
-            if(scene->editor_world_only){
-                int shift=(int)(scene->editor_pitch*(double)scene->height*0.52);
-                y0+=shift;y1+=shift;
-            }
+            y0+=pitch_shift;y1+=pitch_shift;
             wall_h=y1-y0;
             shade=avp_host_fog_shade_delta(avp_gpu_retail_wall_intensity_delta(
                    avp_host_fog_distance(depth,(int)scene->fog_distance_mode)),
@@ -294,15 +375,17 @@ int avp_vk_wall_layers_build(const AvpWorldScenePacket *scene,
             if(shade< -255 || shade>255)goto fail;
             LayerBuilder builder={scene,&candidate,x,h,slot,type,
                 scene->image[slot].width,scene->image[slot].height,
-                scene->image[slot].encoding,y0,wall_h,shade};
-            if(!layer_draw_hit(&builder,!(has_final && order==0u)))goto fail;
+                scene->image[slot].encoding,y0,wall_h,shade,filtered,
+                (filtered&&filtered->commands)?ranks[hit_index]:0u};
+            if(!layer_draw_hit(&builder,!h->is_final))goto fail;
             if(type>=3u&&type<=15u){
                 if(type>=4u&&type<=11u)candidate.doorway_columns++;
                 else candidate.window_columns++;
             }
-            if(!(has_final && order==0u))candidate.portal_columns++;
+            if(!h->is_final)candidate.portal_columns++;
         }
     }
+    if(filtered)return 1;
     candidate.column_start[scene->width]=candidate.span_count;
     if(!avp_vk_wall_layers_validate(&candidate,scene))goto fail;
     *out=candidate;
@@ -310,6 +393,23 @@ int avp_vk_wall_layers_build(const AvpWorldScenePacket *scene,
 fail:
     avp_vk_wall_layers_dispose(&candidate);
     return 0;
+}
+int avp_vk_wall_layers_build(const AvpWorldScenePacket *scene,AvpVkWallLayers *out){
+    return wall_layers_build_impl(scene,out,NULL);
+}
+/* Internal staging helper; caller owns the candidate and discards it on
+ * failure. Not part of the nearest/Vulkan wire contract. */
+int avp_gl_wall_bilinear_overlay_r786(const AvpWorldScenePacket *scene,
+    const AvpGpuRgbImage *const *sources,AvpGLFlatBilinearR785 *world){
+    AvpVkWallLayers unused={0};BilinearWorldR786 ctx={0};ctx.world=world;
+    if(!scene||!sources||!world||!world->records||world->count!=(size_t)scene->width*scene->height)return 0;
+    memcpy(ctx.sources,sources,sizeof(ctx.sources));
+    if(scene->occlusion_enabled){
+        if(!scene->height||scene->height>AVP_WORLD_SCENE_MAX_HEIGHT)return 0;
+        ctx.depth=malloc((size_t)scene->height*sizeof(float));
+        if(!ctx.depth)return 0;
+    }
+    int ok=wall_layers_build_impl(scene,&unused,&ctx);free(ctx.depth);return ok;
 }
 int avp_vk_wall_layers_validate(const AvpVkWallLayers *s,
                                 const AvpWorldScenePacket *scene)
@@ -367,3 +467,13 @@ int avp_vk_wall_layers_lookup(const AvpVkWallLayers *s,uint32_t x,
     }
     return *slot!=AVP_VK_WALL_LAYER_NO_IMAGE;
 }
+
+/* Same MAZE2 emitter; no pixel color, row array, or per-pixel records. */
+int avp_gl_span_commands_uv_r819(const AvpWorldScenePacket *scene,AvpGLSpanCommandsR792 *out,int gpu_wall_x){
+    if(!out||out->spans||out->count||out->capacity||!scene)return 0;
+    AvpGLSpanCommandsR792 candidate={0};AvpVkWallLayers unused={0};BilinearWorldR786 ctx={0};ctx.commands=&candidate;ctx.gpu_wall_x=gpu_wall_x;
+    if(!wall_layers_build_impl(scene,&unused,&ctx)){free(candidate.spans);return 0;}
+    *out=candidate;return 1;
+}
+int avp_gl_span_commands_r792(const AvpWorldScenePacket *scene,AvpGLSpanCommandsR792 *out){return avp_gl_span_commands_uv_r819(scene,out,0);}
+void avp_gl_span_commands_dispose_r792(AvpGLSpanCommandsR792 *out){if(out){free(out->spans);memset(out,0,sizeof(*out));}}

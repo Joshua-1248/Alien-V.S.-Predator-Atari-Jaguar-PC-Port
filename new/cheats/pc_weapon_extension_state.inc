@@ -76,3 +76,7 @@ void avp_mazescrn_mp_stop_weapon_audio(void)
     wep_fire=0;
     wait_state=0;
 }
+
+/* Session-only scope; set by host for the player whose weapon is ticking. */
+static int host_rapid_fire;
+void avp_mazescrn_set_rapid_fire(int enabled){host_rapid_fire=!!enabled;}

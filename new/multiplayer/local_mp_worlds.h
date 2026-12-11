@@ -92,6 +92,7 @@ int avp_mp_session_move(AvpMpSession *s, unsigned player, unsigned new_level);
 int avp_mp_session_move_group(AvpMpSession *s,AvpMpActorMask mask,unsigned new_level);
 /* Render one separate player frame each, then reuse the Sweep 52 compositor.
  * On any renderer failure, the destination is NOT modified. */
+unsigned avp_mp_session_render_gpu_r805(AvpMpSession *s);
 unsigned avp_mp_session_compose(AvpMpSession *s, const AvpLocalMpOutputFrame *output,
                                 uint32_t clear_color);
 unsigned avp_mp_session_world_count(const AvpMpSession *s);

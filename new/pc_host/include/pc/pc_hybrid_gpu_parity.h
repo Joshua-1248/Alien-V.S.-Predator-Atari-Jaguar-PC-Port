@@ -7,6 +7,7 @@
 #include "pc/pc_hybrid_viewport.h"
 #include <stdint.h>
 #include "pc_scanlines.h"
+#include "pc_hybrid_postfx_r779.h"
 #include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +28,10 @@ int avp_hybrid_gpu_parity_compare_scanlines(const uint8_t *gpu,size_t gpu_bytes,
     uint32_t width,uint32_t height,uint32_t format,
     const AvpHybridViewport *viewport,const AvpHybridOverlay *overlay,
     const AvpPcScanlines *scanlines,uint32_t *mismatches);
+int avp_hybrid_gpu_parity_compare_postfx_r779(const uint8_t *gpu,size_t gpu_bytes,
+    uint32_t width,uint32_t height,uint32_t format,
+    const AvpHybridViewport *viewport,const AvpHybridOverlay *overlay,
+    const AvpPcScanlines *scanlines,const AvpHybridPostFx *effects,uint32_t *mismatches);
 #ifdef __cplusplus
 }
 #endif

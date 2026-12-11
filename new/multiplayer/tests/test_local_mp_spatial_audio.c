@@ -26,7 +26,7 @@ int main(void)
     CHECK(g.listener==0u && g.left==256u && g.right==256u);
     g=avp_mp_spatial_gain(15u,1u,8<<16,0,v);
     CHECK(g.listener==1u && g.left==256u && g.right==256u);
-    g=avp_mp_spatial_gain(36u,1u,0,0,v);
+    g=avp_mp_spatial_gain(68u,1u,0,0,v);
     CHECK(g.listener==4u && !g.left && !g.right);
     /* An AI-driven visible split-screen player IS a listener. Previously
      * AI-controlled P2-P4 were disabled, forcing their effects to fade by
@@ -74,20 +74,20 @@ int main(void)
     CHECK(g.listener==4u && !g.left && !g.right);
     g=avp_mp_spatial_gain(19u,2u,50<<16,2<<16,v);
     CHECK(g.listener==4u && !g.left && !g.right);
-    /* P36 has independent attribution; it cannot alias P4 or P20. */
-    v[0]=(AvpMpSpatialListener){1u,3u,50<<16,2<<16,0u,36u};
-    g=avp_mp_spatial_gain(35u,3u,50<<16,2<<16,v);
+    /* P68 has independent attribution; it cannot alias P4 or P20. */
+    v[0]=(AvpMpSpatialListener){1u,3u,50<<16,2<<16,0u,68u};
+    g=avp_mp_spatial_gain(67u,3u,50<<16,2<<16,v);
     CHECK(g.listener==0u && g.left==256u && g.right==256u);
-    g=avp_mp_spatial_gain(35u,4u,50<<16,2<<16,v);
+    g=avp_mp_spatial_gain(67u,4u,50<<16,2<<16,v);
     CHECK(g.listener==4u && !g.left && !g.right);
     /* Original lift and duct sounds use the same positional level gating. */
-    v[0]=(AvpMpSpatialListener){1u,3u,6<<16,4<<16,0u,36u};
+    v[0]=(AvpMpSpatialListener){1u,3u,6<<16,4<<16,0u,68u};
     v[1]=(AvpMpSpatialListener){1u,4u,6<<16,4<<16,0u,2u};
     g=avp_mp_spatial_world_gain(3u,6<<16,4<<16,v);
     CHECK(g.listener==0u && g.left==256u && g.right==256u);
     g=avp_mp_spatial_world_gain(4u,6<<16,4<<16,v);
     CHECK(g.listener==1u && g.left==256u && g.right==256u);
-    g=avp_mp_spatial_gain(35u,3u,6<<16,4<<16,v);
+    g=avp_mp_spatial_gain(67u,3u,6<<16,4<<16,v);
     CHECK(g.listener==0u && g.left==256u && g.right==256u);
     /* Switching P1's camera to P2 must make P2's own weapon direct. */
     v[0]=(AvpMpSpatialListener){1u,1u,12<<16,0,0u,2u};
