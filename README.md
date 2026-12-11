@@ -129,7 +129,7 @@ The earlier Jaguar prototypes contain **higher-quality versions of selected text
 
 Enable **F12 > Enhancements > Prototype Texture Restoration** to substitute up to 51 mapped panels while retaining retail maps, geometry and gameplay. Source priority is October 1993, August 18, 1993, April 8, 1994, then retail. Missing panels fall back to retail. The restoration is independent of the high-resolution replacement option: supplied high-resolution panels take precedence, with enabled prototype panels used where no suitable hi-res replacement exists.
 
-See [Prototype Texture Restoration — installation, source priority and verification](README_S105_PROTOTYPE_TEXTURE_RESTORATION.md). A local restoration pack uses `.prgb` panels (legacy `.rgb` supported), not the PNG naming convention used by the high-resolution pack. Use the included generator with your own prototype archives if you need to recreate the pack.
+See [Prototype Texture Restoration — installation, source priority and verification](README_S105_PROTOTYPE_TEXTURE_RESTORATION.md). A local restoration pack uses `.prgb` panels (legacy `.rgb` supported), not the PNG naming convention used by the high-resolution pack.
 
 ## Audio
 
@@ -230,7 +230,7 @@ ctest --test-dir build-gcc --output-on-failure
 | `third_party/` | Third-party dependencies and notices. |
 | `tests/`, `tools/` | Regression tests and developer/verification tools. |
 | `docs/` | Project documentation, verification and legal notices. |
-| `hi_res_textures/`, `prototype_texture_restoration/` | Optional artwork packs; do not add artwork without distribution rights. |
+| `hi_res_textures/`, `prototype_texture_restoration/` | Optional artwork packs. |
 
 Build outputs, ROMs, generated caches, personal settings, screenshots and historical log dumps must not be committed.
 
