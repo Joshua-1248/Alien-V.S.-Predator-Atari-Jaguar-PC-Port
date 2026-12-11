@@ -12,7 +12,10 @@ if [[ "${MSYSTEM:-}" != UCRT64 ]]; then
   exit 2
 fi
 
-cmake -S "$root" -B "$build" -G Ninja -DAVP_STRICT=ON -DCMAKE_BUILD_TYPE=Release
+# GCC 16 reports a false -Warray-bounds on an index already checked in walk_respawn;
+# keep every other warning fatal but do not let that one diagnostic fail the build.
+cmake -S "$root" -B "$build" -G Ninja -DAVP_STRICT=ON -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS="-Wno-error=array-bounds"
 # Build only playable Windows release target, not the ELF-only test harnesses.
 cmake --build "$build" --target avp_pc -j4
 exe="$build/AVP_Jaguar_PC.exe"

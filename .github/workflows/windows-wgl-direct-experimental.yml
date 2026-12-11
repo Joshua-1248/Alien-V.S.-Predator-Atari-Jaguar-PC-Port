@@ -37,7 +37,8 @@ jobs:
           cmake -S . -B build-wgl-direct -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DAVP_STRICT=ON \
             -DAVP_BUILD_JAG_REFERENCE=ON \
-            -DAVP_BUILD_WGL=ON -DAVP_BUILD_WGL_WORLD=ON
+            -DAVP_BUILD_WGL=ON -DAVP_BUILD_WGL_WORLD=ON \
+            -DCMAKE_C_FLAGS=-Wno-error=array-bounds
       - name: Compile the actual Windows executable
         shell: msys2 {0}
         run: cmake --build build-wgl-direct --parallel 4 --target avp_pc
