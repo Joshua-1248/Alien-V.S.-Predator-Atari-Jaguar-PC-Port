@@ -86,6 +86,8 @@
 #include <linux/joystick.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+/* invalidate_world_art_r891 uses this unconditionally, not only with XSHM. */
+#include "../../game_micro_optimization/static_world_reuse_r527.h"
 #ifdef AVP_HAVE_XSHM
 #include <sys/ipc.h>
 #include <sys/shm.h>

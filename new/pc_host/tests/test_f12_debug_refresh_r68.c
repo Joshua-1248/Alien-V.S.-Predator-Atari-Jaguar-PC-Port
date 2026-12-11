@@ -21,7 +21,9 @@ static ssize_t avp_test_readlink(const char *path,char *target,size_t cap)
 #define readlink avp_test_readlink
 #include "../src/pc_video_x11.c"
 #undef readlink
-s16 cur_level=1;
+s16 cur_level=1,player_type=0;
+u32 x_pos,y_pos,centre_angle;
+u64 avp_pc_now_ns(void){return 1000000000ull;}  /* host clock: linked from pc_time.c in the game, stubbed here */
 int avp_mm_select(AvpMapMaker *m,unsigned level){(void)m;(void)level;return 1;}
 int avp_mm_blank(AvpMapMaker *m){(void)m;return 1;}
 /* Host-map browser validator is dead-stripped by this menu-only test;

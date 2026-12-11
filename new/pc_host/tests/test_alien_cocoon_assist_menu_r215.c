@@ -20,6 +20,7 @@ static ssize_t avp_test_readlink(const char *path,char *target,size_t cap)
 }
 #define readlink avp_test_readlink
 #include "../src/pc_video_x11.c"
+u64 avp_pc_now_ns(void){return 1000000000ull;}  /* host clock: linked from pc_time.c in the game, stubbed here */
 #undef readlink
 void avp_mazescrn_set_facehug_shake_pain_sounds(int enabled){(void)enabled;}
 void avp_player_set_facehug_pain_sounds(int enabled){(void)enabled;}

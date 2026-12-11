@@ -112,7 +112,7 @@ static int benchmark(AvpAvpGpuState *s){
         for(unsigned r=0;r<5;r++)for(unsigned pass=0;pass<2;pass++){
             unsigned opt=(r+pass)&1u;double t=seconds();
             for(unsigned i=0;i<iterations;i++){
-                if(opt)draw_amp_layer(s,&a,0,0,1,0,0,1,120,zb,NULL,smooth,NULL,0);
+                if(opt)draw_amp_layer(s,&a,0,0,1,0,0,1,120,zb,NULL,smooth,NULL,0,NULL);
                 else draw_amp_layer_legacy(s,&a,0,0,1,0,0,1,120,zb,NULL,smooth,NULL,0);
             }
             (opt?now:old)[r]=(seconds()-t)*1e6/iterations;
@@ -180,7 +180,7 @@ int main(int argc,char **argv){(void)argv;
             for(unsigned i=0;i<w;i++)zb[i]=v==2&&i%13u==0?3.0:64.0;
             const double fx=v>=6?0.8:1.0,fy=v>=6?0.6:0.0;
             draw_amp_layer_legacy(s,&a,0,0,fx,fy,-fy,fx,w*0.5,zb,&oc,v&1u,v<8?ta:NULL,0);
-            draw_amp_layer(s,&b,0,0,fx,fy,-fy,fx,w*0.5,zb,&oc,v&1u,v<8?tb:NULL,0);
+            draw_amp_layer(s,&b,0,0,fx,fy,-fy,fx,w*0.5,zb,&oc,v&1u,v<8?tb:NULL,0,NULL);
             if(memcmp(a.pixels,b.pixels,n*4)||memcmp(ta,tb,n*4)){fprintf(stderr,"mismatch size=%u count=%u v=%u\n",z,count,v);return 1;}
             for(size_t i=0;i<n;i++)if(a.pixels[i]!=0x00123456){painted_cases++;break;}
             cases++; compared+=n;if(v<8)heat_compared+=n;

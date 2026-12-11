@@ -2999,7 +2999,7 @@ if(UNIX AND NOT APPLE)
     tests/test_pc_vulkan_probe_r320.c new/pc_host/src/pc_vulkan_probe.c)
   target_include_directories(test_pc_vulkan_probe_r320 PRIVATE include)
   target_compile_options(test_pc_vulkan_probe_r320 PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(test_pc_vulkan_probe_r320 PRIVATE ${CMAKE_DL_LIBS})
+  target_link_libraries(test_pc_vulkan_probe_r320 PRIVATE X11 ${CMAKE_DL_LIBS})
   add_test(NAME pc_vulkan_probe_r320_missing_driver COMMAND test_pc_vulkan_probe_r320)
   add_library(avp_test_vulkan_loader_r320 SHARED tests/mock_vulkan_loader_r320.c)
   set_target_properties(avp_test_vulkan_loader_r320 PROPERTIES

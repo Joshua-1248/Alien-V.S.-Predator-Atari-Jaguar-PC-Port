@@ -14,6 +14,8 @@ static uint64_t hash;
 static uint32_t rng=0x31415926;
 static uint32_t random32(void){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return rng;}
 static int hostile_amp_type(const AvpAmp*a){return a->creature<6;}
+/* Retail actor group: amp_dispatch_r520.inc takes its non-April path. */
+int avp_prototype_actor_group_r884(void){return 0;}
 static void noop(AvpAmp*a){hash+=cur_amp_no+(u16)a->oldenergy;}
 static void mutate(AvpAmp*a){
     const unsigned slot=cur_amp_no-1u;

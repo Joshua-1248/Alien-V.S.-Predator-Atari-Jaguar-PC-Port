@@ -252,7 +252,7 @@ int main(void)
         if(mask!=AVP_MP_ACTOR_BIT(p)){
             fprintf(stderr,"FAIL solo transfer actor slot %u: passenger mask lost\n",p);return 1;
         }
-        assert(walk_is_duct_transfer(from,&t->entering[p]));
+        assert(walk_is_duct_transfer(t,from,&t->entering[p]));
         avp_mp_life_begin(&t->vent_fade[p]);
         for(unsigned i=0;i<63;i++)assert(!avp_mp_life_display_step(&t->vent_fade[p]));
         assert(avp_mp_life_display_step(&t->vent_fade[p]));
