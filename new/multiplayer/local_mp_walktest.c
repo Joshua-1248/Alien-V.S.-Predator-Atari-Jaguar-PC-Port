@@ -7713,7 +7713,9 @@ static int walk_respawn(AvpMpWalkHost *t,unsigned p)
             avp_mp_cocoon_respawn_transfer(&t->session,p,&plan) :
             avp_mp_session_move(&t->session,p,plan.target_level);
          memset(&t->entering[p],0,sizeof(t->entering[p]));
-         t->entering_reset[p]=0;
+         /* p was bounds-checked on entry; the explicit test keeps newer GCC
+          * range analysis (-Werror=array-bounds) from inventing p==MAX. */
+         if(p<AVP_LOCAL_MP_MAX_ACTORS)t->entering_reset[p]=0;
          if(moved<=0)return moved;}
         a=(AvpMpActorNativeState *)t->session.player[p];
         goto respawn_committed;
